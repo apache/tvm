@@ -14,12 +14,12 @@
 # KIND, either express or implied.  See the License for the
 # specific language governing permissions and limitations
 # under the License.
-import tvm
-import tvm.testing
+import tvm_tirx
+import tvm_tirx.testing
 from tvm import relax
-from tvm.script import ir as I
-from tvm.script import relax as R
-from tvm.script import tirx as T
+from tvm.relax import script as R
+from tvm_tirx.script import ir as I
+from tvm_tirx.script import tirx as T
 
 
 @I.ir_module
@@ -157,12 +157,12 @@ class Expected:
 
 def test_single_attention():
     rewritten = relax.transform.AllocateWorkspace()(Module)
-    tvm.ir.assert_structural_equal(rewritten, Expected)
+    tvm_tirx.ir.assert_structural_equal(rewritten, Expected)
 
 
 @I.ir_module
 class NestedGlobalFunctions:
-    @T.prim_func
+    @T.function
     def add_one(A: T.Tensor((4,), "float32"), B: T.Tensor((4,), "float32")):
         for i in T.serial(4):
             B[i] = A[i] + T.float32(1)
@@ -192,7 +192,7 @@ class NestedGlobalFunctions:
             gv = R.call_tir(
                 cls.add_one,
                 (x,),
-                out_ty=R.Tensor((4,), dtype="float32"),
+                ty_args=R.Tensor((4,), dtype="float32"),
             )
             R.output(gv)
         return gv
@@ -200,8 +200,8 @@ class NestedGlobalFunctions:
 
 def test_nested_global_function_is_well_formed():
     rewritten = relax.transform.AllocateWorkspace()(NestedGlobalFunctions)
-    relax.analysis.well_formed(rewritten)
+    relax.analysis.check_well_formed(rewritten)
 
 
 if __name__ == "__main__":
-    tvm.testing.main()
+    tvm_tirx.testing.main()

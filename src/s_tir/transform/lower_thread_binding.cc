@@ -19,9 +19,11 @@
 
 #include <tvm/ffi/reflection/registry.h>
 #include <tvm/ir/prim/op.h>
+#include <tvm/s_tir/stmt.h>
 #include <tvm/s_tir/stmt_functor.h>
 #include <tvm/s_tir/transform.h>
-#include <tvm/tirx/builtin.h>
+#include <tvm/tirx/op/region.h>
+#include <tvm/tirx/stmt.h>
 
 namespace tvm {
 namespace s_tir {
@@ -34,7 +36,7 @@ class ThreadBindingLowerer : public StmtExprMutator {
   using StmtExprMutator::Mutate_;
 
  private:
-  UnchangedOr<Stmt> Mutate_(const SBlockNode* op, InplaceMode inplace_mode) final {
+  UnchangedOr<Stmt> Mutate_(const SBlockObj* op, InplaceMode inplace_mode) final {
     auto annotations = Mutate(op->annotations, inplace_mode)
                            .as_or_throw<UnchangedOr<ffi::Map<ffi::String, ffi::Any>>>();
     auto result = StmtExprMutator::Mutate_(op, inplace_mode);
@@ -44,8 +46,8 @@ class ThreadBindingLowerer : public StmtExprMutator {
     return block;
   }
 
-  UnchangedOr<Stmt> Mutate_(const ForNode* op, InplaceMode inplace_mode) final {
-    if (op->kind != ForKind::kThreadBinding) {
+  UnchangedOr<Stmt> Mutate_(const ForObj* op, InplaceMode inplace_mode) final {
+    if (!tvm::s_tir::GetThreadBinding(op).has_value()) {
       auto annotations = Mutate(op->annotations, inplace_mode)
                              .as_or_throw<UnchangedOr<ffi::Map<ffi::String, ffi::Any>>>();
       auto result = StmtExprMutator::Mutate_(op, inplace_mode);
@@ -54,44 +56,46 @@ class ThreadBindingLowerer : public StmtExprMutator {
       loop.CopyOnWrite()->annotations = std::move(annotations).ValueUnchecked();
       return loop;
     }
-    PrimExpr min = Mutate(op->min, inplace_mode).ValueOrUnchanged(op->min);
-    PrimExpr extent = Mutate(op->extent, inplace_mode).ValueOrUnchanged(op->extent);
-    TVM_FFI_ICHECK(is_zero(min)) << "Thread binding loops must start at zero";
-    TVM_FFI_ICHECK(op->thread_binding.has_value());
-    TVM_FFI_ICHECK(!op->annotations.count("loop_partition_hint") ||
-                   op->annotations.at("loop_partition_hint") == nullptr)
+    PrimExpr min = Mutate(op->begin, inplace_mode).ValueOrUnchanged(op->begin);
+    PrimExpr end = Mutate(op->end, inplace_mode).ValueOrUnchanged(op->end);
+    PrimExpr extent = Range::GetExtentFromBeginEnd(min, end);
+    TVM_FFI_ICHECK(IsZero(min)) << "Thread binding loops must start at zero";
+    TVM_FFI_ICHECK(tvm::s_tir::GetThreadBinding(op).has_value());
+    TVM_FFI_ICHECK(!op->annotations.count(tvm::s_tir::attr::kLoopPartitionHint.name) ||
+                   op->annotations.at(tvm::s_tir::attr::kLoopPartitionHint.name) == nullptr)
         << "Run LoopPartition before LowerThreadBinding";
-    PrimVar launch_var(op->loop_var->name, extent.ty());
-    auto previous_remap = VarRemapGet(op->loop_var);
-    VarRemapSet(op->loop_var, prim::cast(op->loop_var.ty(), launch_var));
+    PrimVar launch_var(op->var->name, extent.ty());
+    auto previous_remap = VarRemapGet(op->var);
+    VarRemapSet(op->var, prim::cast(launch_var, op->var.ty()));
     auto annotations = Mutate(op->annotations, inplace_mode)
                            .as_or_throw<UnchangedOr<ffi::Map<ffi::String, ffi::Any>>>()
                            .ValueOrUnchanged(op->annotations);
     Stmt body = Mutate(op->body, inplace_mode).ValueOrUnchanged(op->body);
-    VarRemapSet(op->loop_var, previous_remap);
+    VarRemapSet(op->var, previous_remap);
+    annotations.erase(tvm::s_tir::attr::kThreadBinding.name);
     if (!annotations.empty()) {
-      PrimType ty = op->loop_var.ty();
-      body = For(PrimVar("annotation", ty), IntImm(ty, 0), IntImm(ty, 1), ForKind::kSerial,
-                 std::move(body), std::nullopt, std::move(annotations), std::nullopt);
+      PrimType ty = op->var.ty();
+      body = For(PrimVar("annotation", ty), IntImm(ty, 0), IntImm(ty, 1), IntImm(ty, 1),
+                 ForKind::kDefault, std::move(body), std::move(annotations), op->loc);
     }
-    return RegionStmt(tirx::builtin::launch_thread(),
-                      {StringImm(op->thread_binding.value()->thread_tag), extent}, {launch_var},
-                      DictAttrs(), std::move(body), {}, op->span);
+    return RegionStmt(tirx::launch_thread_op(),
+                      {StringImm(tvm::s_tir::GetThreadBinding(op).value()), extent}, {launch_var},
+                      DictAttrs(), std::move(body), {}, op->loc);
   }
 };
 
 namespace transform {
 
 Pass LowerThreadBinding() {
-  auto pass_func = [](PrimFunc f, IRModule m, PassContext ctx) {
-    if (!f->body.has_value()) return f;
+  auto pass_func = [](Function f, IRModule m, PassContext ctx) {
+    if (f->GetAttr(tvm::attr::kDeclaration).value_or(false)) return f;
     auto lower = ffi::make_object<ThreadBindingLowerer>();
     auto fptr = f.CopyOnWrite();
-    fptr->body = lower->Mutate(fptr->body.value(), InplaceMode::kAllow)
-                     .ValueOrUnchanged(std::move(fptr->body).value());
+    fptr->body =
+        lower->Mutate(fptr->body, InplaceMode::kAllow).ValueOrUnchanged(std::move(fptr->body));
     return f;
   };
-  return CreatePrimFuncPass(pass_func, 0, "s_tir.LowerThreadBinding", {});
+  return CreateFunctionPass(pass_func, 0, "s_tir.LowerThreadBinding");
 }
 
 TVM_FFI_STATIC_INIT_BLOCK() {
