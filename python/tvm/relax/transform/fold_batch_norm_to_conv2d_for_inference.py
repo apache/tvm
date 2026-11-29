@@ -17,11 +17,12 @@
 # pylint: disable=invalid-name, unused-argument, redefined-argument-from-local
 """Relax Fold Batchnorm into Conv2D."""
 
-from tvm import relax, tirx
-from tvm.ir.module import IRModule
-from tvm.ir.transform import PassContext
+import tvm_tirx
+from tvm import relax
 from tvm.relax import Expr
 from tvm.relax.dpl import TupleGetItemPattern, is_const, is_op, rewrite_call, wildcard
+from tvm_tirx.ir.module import IRModule
+from tvm_tirx.ir.transform import PassContext
 
 from . import function_pass
 
@@ -82,7 +83,7 @@ class FoldBatchnormToConv2D:
 
             bn_variance = relax.op.add(
                 bn_variance,
-                relax.prim_value(tirx.FloatImm(bn_variance.ty.dtype, bn_attrs["epsilon"])),
+                relax.prim_value(tvm_tirx.ir.FloatImm(bn_variance.ty.dtype, bn_attrs["epsilon"])),
             )
             dino = relax.op.sqrt(bn_variance)
             wt = relax.op.divide(bn_weight, dino)
