@@ -17,59 +17,38 @@
  * under the License.
  */
 #include <tvm/ir/op.h>
+#include <tvm/s_tir/iter_var.h>
 #include <tvm/s_tir/stmt.h>
-
-#include "../../../tirx/script/printer/utils.h"
+#include <tvm/script/printer/doc_translator.h>
+#include <tvm/script/printer/support.h>
 
 namespace tvm {
 namespace script {
 namespace printer {
 namespace details {
+
+TVM_FFI_STATIC_INIT_BLOCK() { RegisterScriptRepr<s_tir::IterVarObj>(); }
 namespace {
 
-ffi::Optional<ExprDoc> CpAsyncRawDocTranslate(DocTranslatorObj* d, ffi::AnyView input,
-                                              const ffi::Object*) {
-  const auto* call =
-      ffi::details::AnyUnsafe::RawObjectPtrFromAnyViewAfterCheck<const CallNode>(input);
-  // This constructor takes an element dtype followed by the five stored operands.
-  // The dtype is carried by the Call itself, not derived from a pointer argument.
-  if (!CanTranslateExplicitResultCall(call) || call->args.size() != 5) {
-    return RawCall(d, call);
-  }
-  ffi::Array<ExprDoc> args = {TypeValue(d, call->ty)};
-  for (const Expr& arg : call->args) {
-    args.push_back(MaterializeCallArgument(d, arg, d->Translate(arg).value()));
-  }
-  return NamespaceDoc("tirx")->Attr("s_tir")->Attr("cp_async_raw")->Call(args);
-}
-
-ffi::Optional<ExprDoc> AsyncQueueDocTranslate(DocTranslatorObj* d, ffi::AnyView input,
-                                              const ffi::Object*) {
-  const auto* call =
-      ffi::details::AnyUnsafe::RawObjectPtrFromAnyViewAfterCheck<const CallNode>(input);
-  if (!CanTranslateExplicitResultCall(call) ||
-      !ffi::StructuralEqual()(call->ty, PrimType::Void())) {
-    return RawCall(d, call);
-  }
-  ffi::Array<ExprDoc> args;
-  for (const Expr& arg : call->args) {
-    args.push_back(MaterializeCallArgument(d, arg, d->Translate(arg).value()));
+ffi::Optional<ExprDoc> IterVarDocTranslate(DocTranslatorObj* d, ffi::AnyView input,
+                                           const ffi::Object*) {
+  const auto* iter =
+      ffi::detail::AnyUnsafe::RawObjectPtrFromAnyViewAfterCheck<const s_tir::IterVarObj>(input);
+  ExprDoc domain = d->Translate(iter->dom).value();
+  if (iter->dom.has_value()) {
+    domain.as_or_throw<CallDoc>()->callee = NamespaceDoc("tirx")->Attr("Range");
   }
   return NamespaceDoc("s_tir")
-      ->Attr(call->op.same_as(s_tir::async_commit()) ? "async_commit" : "async_wait")
-      ->Call(args);
+      ->Attr("iter_var")
+      ->Call({d->Translate(iter->var).value(), domain,
+              LiteralDoc::Str(s_tir::IterVarType2String(iter->iter_type), std::nullopt),
+              LiteralDoc::Str(iter->thread_tag, std::nullopt)});
 }
 
 TVM_FFI_STATIC_INIT_BLOCK() {
-  OpDef("s_tir.async_commit")
-      .set_attr<FDocTranslate>(kOpCallDocTranslate,
-                               FDocTranslate::FromNative<&AsyncQueueDocTranslate>());
-  OpDef("s_tir.async_wait")
-      .set_attr<FDocTranslate>(kOpCallDocTranslate,
-                               FDocTranslate::FromNative<&AsyncQueueDocTranslate>());
-  OpDef("tirx.s_tir.cp_async_raw")
-      .set_attr<FDocTranslate>(kOpCallDocTranslate,
-                               FDocTranslate::FromNative<&CpAsyncRawDocTranslate>());
+  ffi::reflection::TypeAttrDef<s_tir::IterVarObj>().attr(
+      tvm::script::printer::type_attr::kDocTranslate.name,
+      FDocTranslate::FromNative<&IterVarDocTranslate>());
 }
 
 }  // namespace

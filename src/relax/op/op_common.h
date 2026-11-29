@@ -27,7 +27,8 @@
 
 #include <tvm/ffi/cast.h>
 #include <tvm/ffi/extra/visit_error_context.h>
-#include <tvm/relax/op_attr_types.h>
+#include <tvm/relax/distributed/type.h>
+#include <tvm/relax/op_attr.h>
 #include <tvm/s_tir/data_layout.h>
 #include <tvm/sym/analyzer.h>
 
@@ -93,6 +94,16 @@ inline ffi::Array<TensorType> GetInputTensorType(const Call& call, const BlockBu
  * a tensor type.
  */
 inline TensorType GetUnaryInputTensorType(const Call& call) { return GetInputTensorType(call)[0]; }
+
+// Tensor-dependent context-free rules cannot infer unresolved nested expressions or
+// distributed placements. The Relax builder normalizes those inputs first.
+inline bool RequiresTensorInputNormalization(const Call& call) {
+  CheckNumArguments(call);
+  for (const Expr& arg : call->args) {
+    if (arg->ty.as<MissingTypeObj>() || arg->ty.as<distributed::DTensorTypeObj>()) return true;
+  }
+  return false;
+}
 inline TensorType GetUnaryInputTensorType(const Call& call, const BlockBuilder&) {
   return GetUnaryInputTensorType(call);
 }
@@ -188,6 +199,7 @@ std::tuple<ArgTypes...> GetArgType(const Call& call, const BlockBuilder&) {
  */
 template <bool require_float_dtype, typename FType>
 inline Type InferTypeUnary(const Call& call, FType f_compute_out_dtype) {
+  if (RequiresTensorInputNormalization(call)) return Type::Missing();
   TensorType input_ty = GetUnaryInputTensorType(call);
   if (require_float_dtype && !input_ty->IsUnknownDtype() &&
       !input_ty->dtype.value().MatchesCode(DLDataTypeCode::kDLFloat, DLDataTypeCode::kDLBfloat)) {
@@ -202,10 +214,10 @@ inline Type InferTypeUnary(const Call& call, FType f_compute_out_dtype) {
                      computed_dtype.value()->dtype == input_ty->dtype.value()->dtype);
   TensorType inferred = input_ty;
   if (!call->ty_args.empty() || !same_dtype) {
-    auto output_ty = ffi::make_object<TensorTypeNode>(*input_ty.get());
+    auto output_ty = ffi::make_object<TensorTypeObj>(*input_ty.get());
     output_ty->dtype = computed_dtype;
     if (call->ty_args.size() > 0) {
-      auto defined_ty = call->ty_args[0].as<TensorTypeNode>();
+      auto defined_ty = call->ty_args[0].as<TensorTypeObj>();
       TVM_FFI_ICHECK(defined_ty);
       auto shape = output_ty->GetShape();
       TVM_FFI_ICHECK(shape.has_value());
@@ -216,7 +228,7 @@ inline Type InferTypeUnary(const Call& call, FType f_compute_out_dtype) {
       inferred = TensorType(output_ty);
     }
   }
-  if (const auto* old = call->ty.as<TensorTypeNode>()) {
+  if (const auto* old = call->ty.as<TensorTypeObj>()) {
     auto same_optional_ref = [](const auto& lhs, const auto& rhs) {
       return lhs.has_value() == rhs.has_value() &&
              (!lhs.has_value() || lhs.value().same_as(rhs.value()));
@@ -266,7 +278,7 @@ Type ReturnTypeFromArg(const Call& call, const BlockBuilder& ctx) {
 }
 
 template <int arg_index>
-Type ReturnTypeFromArgContextFree(const CallNode* call_node) {
+Type ReturnTypeFromArgContextFree(const CallObj* call_node) {
   Call call = ffi::GetRef<Call>(call_node);
   Op op = call->op.as_or_throw<Op>();
   CheckNumArguments(call);
@@ -276,7 +288,7 @@ Type ReturnTypeFromArgContextFree(const CallNode* call_node) {
         << op << " op has only " << n_input << "arguments, but try to get the arg with index "
         << arg_index;
   }
-  return GetType(call->args[arg_index]);
+  return call->args[arg_index]->ty;
 }
 
 /*!
@@ -294,7 +306,7 @@ Type InferTypeUnaryArith(const Call& call, const BlockBuilder& ctx) {
 }
 
 template <bool require_float_dtype>
-Type InferTypeUnaryArithContextFree(const CallNode* call_node) {
+Type InferTypeUnaryArithContextFree(const CallObj* call_node) {
   Call call = ffi::GetRef<Call>(call_node);
   return InferTypeUnary<require_float_dtype>(
       call, [](const TensorType& input_ty) { return input_ty->dtype; });
@@ -319,9 +331,9 @@ InferLayoutOutput InferLayoutUnaryEwise(
  * \throw Throw exception if the Type doesn't have an element type.
  */
 inline std::optional<PrimType> GetElementDType(const Type& ty) {
-  if (const auto* prim = ty.as<PrimTypeNode>()) {
+  if (const auto* prim = ty.as<PrimTypeObj>()) {
     return ffi::GetRef<PrimType>(prim);
-  } else if (const auto* tensor = ty.as<TensorTypeNode>()) {
+  } else if (const auto* tensor = ty.as<TensorTypeObj>()) {
     if (tensor->dtype.has_value()) {
       return tensor->dtype.value();
     } else {
@@ -350,7 +362,7 @@ inline ffi::Optional<PrimType> InferBinaryArithOpOutDtype(const Call& call, cons
   // and reenter the same inference hook before the exception is thrown.
   auto opt_lhs_dtype = GetElementDType(lhs_ty);
   if (!opt_lhs_dtype) {
-    if (const auto* lhs_tensor = lhs_ty.as<TensorTypeNode>()) {
+    if (const auto* lhs_tensor = lhs_ty.as<TensorTypeObj>()) {
       if (lhs_tensor->IsUnknownDtype()) return std::nullopt;
     }
     TVM_FFI_VISIT_THROW(TypeError, call)
@@ -362,7 +374,7 @@ inline ffi::Optional<PrimType> InferBinaryArithOpOutDtype(const Call& call, cons
 
   auto opt_rhs_dtype = GetElementDType(rhs_ty);
   if (!opt_rhs_dtype) {
-    if (const auto* rhs_tensor = rhs_ty.as<TensorTypeNode>()) {
+    if (const auto* rhs_tensor = rhs_ty.as<TensorTypeObj>()) {
       if (rhs_tensor->IsUnknownDtype()) return std::nullopt;
     }
     TVM_FFI_VISIT_THROW(TypeError, call)
@@ -399,7 +411,7 @@ inline ffi::Optional<PrimType> InferBinaryArithOpOutDtype(const Call& call, cons
 inline ffi::Optional<VDevice> InferBinaryArithOpOutVDevice(const Call& call, const Type& lhs_ty,
                                                            const Type& rhs_ty) {
   auto get_vdevice = [&](const Type& ty) -> ffi::Optional<VDevice> {
-    if (const auto* tensor = ty.as<TensorTypeNode>()) {
+    if (const auto* tensor = ty.as<TensorTypeObj>()) {
       return tensor->vdevice;
     } else {
       return std::nullopt;
@@ -418,10 +430,10 @@ inline ffi::Optional<VDevice> InferBinaryArithOpOutVDevice(const Call& call, con
   auto lhs_vdevice = get_vdevice(lhs_ty);
   auto rhs_vdevice = get_vdevice(rhs_ty);
 
-  if (!lhs_vdevice.has_value() || !lhs_vdevice.value()->target.defined()) {
+  if (!lhs_vdevice.has_value() || !lhs_vdevice.value()->target.has_value()) {
     return rhs_vdevice;
   }
-  if (!rhs_vdevice.has_value() || !rhs_vdevice.value()->target.defined()) {
+  if (!rhs_vdevice.has_value() || !rhs_vdevice.value()->target.has_value()) {
     return lhs_vdevice;
   }
 
@@ -537,7 +549,7 @@ bool IsIdentityPermutation(const std::vector<int>& permutation);
  */
 inline ffi::Array<IntImm> ConvertIntImmToInt64(const ffi::Array<IntImm>& int_imms) {
   return int_imms.Map(
-      [](const IntImm& i) { return cast(PrimType::Int(64), i).as_or_throw<IntImm>(); });
+      [](const IntImm& i) { return cast(i, PrimType::Int(64)).as_or_throw<IntImm>(); });
 }
 
 /************ Utilities for NN operators ************/
@@ -630,14 +642,15 @@ inline std::pair<tirx::SLayout, tirx::SBijectiveLayout> CheckTensorLayout(
     const ffi::String& tensor_name) {
   tvm::PrimType i64_ty = tvm::PrimType::Int(64);
   tirx::SLayout _tensor_layout(tensor_layout, i64_ty);
-  tirx::SBijectiveLayout tensor2tgt(_tensor_layout, tirx::SLayout(tgt_layout, i64_ty));
-  if (!tensor2tgt.defined()) {
+  auto tensor2tgt =
+      tirx::SBijectiveLayout::Create(_tensor_layout, tirx::SLayout(tgt_layout, i64_ty));
+  if (!tensor2tgt.has_value()) {
     TVM_FFI_VISIT_THROW(ValueError, call)
         << call->op << " requires the given " << tensor_name << " layout to be convertible from "
         << tgt_layout << " layout. However, the given layout " << tensor_layout
         << " is not convertible.";
   }
-  return {_tensor_layout, tensor2tgt};
+  return {_tensor_layout, tensor2tgt.value()};
 }
 
 inline std::pair<tirx::SLayout, tirx::SBijectiveLayout> CheckTensorLayout(
@@ -663,7 +676,7 @@ inline ffi::Optional<ShapeExpr> CheckNdimPerLayoutAndGetShape(const Call& call,
         << "In " << call->op << ", layout " << layout << " requires the input to be "
         << layout.ndim() << "-dim tensor. However, the given input has ndim " << ty->ndim;
   }
-  if (const auto* shape_expr = ty->shape.as<ShapeExprNode>()) {
+  if (const auto* shape_expr = ty->shape.as<ShapeExprObj>()) {
     return ffi::GetRef<ShapeExpr>(shape_expr);
   }
   return std::nullopt;
@@ -699,7 +712,8 @@ ffi::Array<Expr> GetCallArgs(const Call& call);
  * \param shape array
  * \return true or false depending on the compatibility
  */
-bool CanProveLayoutTransform(const SLayout& input_layout, const SLayout& desired_layout,
+bool CanProveLayoutTransform(const ffi::Optional<SLayout>& input_layout,
+                             const ffi::Optional<SLayout>& desired_layout,
                              ffi::Array<PrimExpr> shape);
 
 }  // namespace relax

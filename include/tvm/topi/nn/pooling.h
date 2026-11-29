@@ -24,6 +24,7 @@
 #ifndef TVM_TOPI_NN_POOLING_H_
 #define TVM_TOPI_NN_POOLING_H_
 
+#include <tvm/s_tir/stmt.h>
 #include <tvm/sym/analyzer.h>
 #include <tvm/topi/detail/pad_utils.h>
 #include <tvm/topi/nn.h>
@@ -100,10 +101,10 @@ inline Tensor pool_grad_impl(const Tensor& out_grad, const Tensor& x,
   out_shape.Set(height_axis, out_height);
   out_shape.Set(width_axis, out_width);
 
-  const auto* padding_h0 = pad_top.as<IntImmNode>();
-  const auto* padding_w0 = pad_left.as<IntImmNode>();
-  const auto* padding_h1 = pad_bottom.as<IntImmNode>();
-  const auto* padding_w1 = pad_right.as<IntImmNode>();
+  const auto* padding_h0 = pad_top.as<IntImmObj>();
+  const auto* padding_w0 = pad_left.as<IntImmObj>();
+  const auto* padding_h1 = pad_bottom.as<IntImmObj>();
+  const auto* padding_w1 = pad_right.as<IntImmObj>();
   const bool do_pad =
       ((padding_h0 && padding_h0->value != 0) || (padding_w0 && padding_w0->value != 0)) ||
       ((padding_h1 && padding_h1->value != 0) || (padding_w1 && padding_w1->value != 0));
@@ -345,7 +346,7 @@ inline Tensor adaptive_pool_impl(const Tensor& x, const ffi::Array<PrimExpr>& ou
   auto get_iter_vars = [=](const ffi::Array<PrimVar>& output, bool reduce_indices) {
     ffi::Array<PrimExpr> indices;
     for (size_t i = 0; i < output.size(); ++i) indices.push_back(output[i]);
-    ffi::Array<tirx::IterVar> reduce_axes;
+    ffi::Array<s_tir::IterVar> reduce_axes;
     for (size_t i = 0; i < n_dim; ++i) {
       auto i_start = start_index(output[axes[i]], out_size[i], in_size[i]);
       auto i_end = end_index(output[axes[i]], out_size[i], in_size[i]);
@@ -361,23 +362,25 @@ inline Tensor adaptive_pool_impl(const Tensor& x, const ffi::Array<PrimExpr>& ou
 
   ffi::Map<ffi::String, ffi::Any> attrs;
   if (pool_type == kMaxPool) {
-    attrs.Set("schedule_rule", tvm::ffi::String("meta_schedule.adaptive_pool_max"));
+    attrs.Set(tvm::s_tir::attr::kScheduleRule.name,
+              tvm::ffi::String("meta_schedule.adaptive_pool_max"));
     return tvm::te::compute(
         out_shape,
         [&](const ffi::Array<PrimVar>& output) {
           ffi::Array<PrimExpr> indices;
-          ffi::Array<tirx::IterVar> reduce_axes;
+          ffi::Array<s_tir::IterVar> reduce_axes;
           std::tie(indices, reduce_axes) = get_iter_vars(output, true);
           return tvm::max(x(indices), reduce_axes);  // NOLINT(*)
         },
         "adaptive_pool_max", "adaptive_pool_max", attrs);
   } else if (pool_type == kAvgPool) {
-    attrs.Set("schedule_rule", tvm::ffi::String("meta_schedule.adaptive_pool_avg"));
+    attrs.Set(tvm::s_tir::attr::kScheduleRule.name,
+              tvm::ffi::String("meta_schedule.adaptive_pool_avg"));
     auto pool_sum = tvm::te::compute(
         out_shape,
         [&](const ffi::Array<PrimVar>& output) {
           ffi::Array<PrimExpr> indices;
-          ffi::Array<tirx::IterVar> reduce_axes;
+          ffi::Array<s_tir::IterVar> reduce_axes;
           std::tie(indices, reduce_axes) = get_iter_vars(output, true);
           return tvm::prim::sum(x(indices), reduce_axes);
         },
@@ -387,12 +390,13 @@ inline Tensor adaptive_pool_impl(const Tensor& x, const ffi::Array<PrimExpr>& ou
         out_shape,
         [&](const ffi::Array<PrimVar>& output) {
           ffi::Array<PrimExpr> indices;
-          ffi::Array<tirx::IterVar> reduce_axes;
+          ffi::Array<s_tir::IterVar> reduce_axes;
           std::tie(indices, reduce_axes) = get_iter_vars(output, false);
 
-          PrimExpr divide_factor = tvm::prim::cast(PrimType(x->dtype), 1);
+          PrimExpr divide_factor = tvm::prim::cast(1, PrimType(x->dtype));
           for (size_t i = 0; i < n_dim; ++i) {
-            divide_factor *= tvm::prim::cast(PrimType::Int(32), reduce_axes[i]->dom->extent);
+            divide_factor *=
+                tvm::prim::cast(reduce_axes[i]->dom.value()->extent, PrimType::Int(32));
           }
 
           return div(pool_sum(indices), divide_factor);
@@ -555,8 +559,8 @@ inline Tensor pool_impl_nd(const Tensor& x, const ffi::Array<PrimExpr>& kernel_s
       pad_tail[i] += offset[i];
     }
 
-    const auto* padding0 = pad_head[i].as<IntImmNode>();
-    const auto* padding1 = pad_tail[i].as<IntImmNode>();
+    const auto* padding0 = pad_head[i].as<IntImmObj>();
+    const auto* padding1 = pad_tail[i].as<IntImmObj>();
     do_pad = do_pad || (padding0 && padding0->value != 0) || (padding1 && padding1->value != 0);
 
     daxis.push_back(tvm::te::reduce_axis(Range(0, kernel[i]), "rv" + std::to_string(i)));
@@ -587,7 +591,7 @@ inline Tensor pool_impl_nd(const Tensor& x, const ffi::Array<PrimExpr>& kernel_s
     auto temp =
         do_pad ? pad(x, pad_before, pad_after, tvm::prim::min_value(PrimType(x->dtype)), "pad_temp")
                : x;
-    attrs.Set("schedule_rule", tvm::ffi::String("meta_schedule.pool_max"));
+    attrs.Set(tvm::s_tir::attr::kScheduleRule.name, tvm::ffi::String("meta_schedule.pool_max"));
     return tvm::te::compute(
         out_shape,
         [&](const ffi::Array<PrimVar>& output) {
@@ -602,7 +606,7 @@ inline Tensor pool_impl_nd(const Tensor& x, const ffi::Array<PrimExpr>& kernel_s
         },
         "pool_max", "pool_max", attrs);
   } else if (pool_type == kAvgPool) {
-    attrs.Set("schedule_rule", tvm::ffi::String("meta_schedule.pool_avg"));
+    attrs.Set(tvm::s_tir::attr::kScheduleRule.name, tvm::ffi::String("meta_schedule.pool_avg"));
     // Pad the inputs
     auto temp = do_pad ? pad(x, pad_before, pad_after, 0, "pad_temp") : x;
 

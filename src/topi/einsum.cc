@@ -104,8 +104,8 @@ EinsumEquation EinsumEquation::FromString(const std::string& equation) {
 }
 
 PrimExpr GetBroadcastedExtent(const PrimExpr& extent1, const PrimExpr& extent2) {
-  const IntImmNode* extent1_imm = extent1.as<IntImmNode>();
-  const IntImmNode* extent2_imm = extent2.as<IntImmNode>();
+  const IntImmObj* extent1_imm = extent1.as<IntImmObj>();
+  const IntImmObj* extent2_imm = extent2.as<IntImmObj>();
   if (extent1_imm != nullptr && extent2_imm != nullptr) {
     if (extent1_imm->value == extent2_imm->value) {
       return extent1;
@@ -127,7 +127,7 @@ PrimExpr GetIndexForBroadcastedDim(const PrimVar& index, const PrimExpr& extent,
                                    const PrimExpr& broadcasted_extent) {
   // Check if current dimension is being broadcasted to `broadcasted_extent` (symbolic shape is
   // handled)
-  if (is_one(extent) && !is_one(broadcasted_extent)) {
+  if (IsOne(extent) && !IsOne(broadcasted_extent)) {
     return IntImm(index.ty(), 0);
   }
   return index;

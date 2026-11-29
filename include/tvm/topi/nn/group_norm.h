@@ -121,7 +121,7 @@ inline Tensor group_norm(const Tensor& data, const ffi::Optional<Tensor>& gamma,
   };
 
   auto temp_x_x2 =
-      tvm::te::compute(target_shape, compute, data->op->name + "_red_temp", kCommReduce);
+      tvm::te::compute(target_shape, compute, data->op.value()->name + "_red_temp", kCommReduce);
 
   auto temp_x = temp_x_x2[0];
   auto temp_x2 = temp_x_x2[1];
@@ -141,8 +141,8 @@ inline Tensor group_norm(const Tensor& data, const ffi::Optional<Tensor>& gamma,
     gamma_indices = {indices[channel_axis], indices[channel_axis + 1]};
     auto mean = temp_x(non_reduce_indices) / reduce_extent;
     auto var = temp_x2(non_reduce_indices) / reduce_extent - mean * mean;
-    PrimExpr group_norm = (data_reshaped(indices) - mean) *
-                          tvm::prim::rsqrt(var + MakeConst(PrimType(data->dtype), epsilon));
+    PrimExpr group_norm =
+        (data_reshaped(indices) - mean) * tvm::prim::rsqrt(var + MakeConst(var.ty(), epsilon));
     if (is_float16) {
       group_norm = prim::Cast(PrimType::Float(16), group_norm);
     }

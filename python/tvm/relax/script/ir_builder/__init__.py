@@ -17,7 +17,11 @@
 # pylint: disable=redefined-builtin, wrong-import-order, no-member, invalid-name
 """Public exports for the Relax builder."""
 
-from tvm.script.ir_builder.ir import constexpr
+import sys as _sys
+
+from tvm_tirx.script.ir_builder.ir import constexpr
+from tvm_tirx.script.parser import register_namespace as _register_namespace
+from tvm_tirx.tirx.script.ir_builder import expose_script_op as _expose_script_op
 
 from . import distributed as dist
 from . import ir as _native
@@ -28,53 +32,21 @@ from .op import *
 from .parser_protocol import *
 from .parser_protocol import (
     __tvm_value_if__,
-    _check_module_well_formed,
     supports_mutable_declarations,
 )
 
 __all__ = [*_native.__all__, *_op.__all__, *_protocol.__all__, "constexpr", "dist"]
 
-
-def _register_printer_names():
-    import types  # pylint: disable=import-outside-toplevel
-
-    from tvm.ir import Op, register_op_attr  # pylint: disable=import-outside-toplevel
-
-    active = set()
-
-    def register(value, path):
-        # These constructors use specialized out_ty/argument conventions.
-        if not callable(value) or path.rsplit(".", 1)[-1].startswith("call_tir"):
-            return
-        try:
-            op = Op.get(path)
-        except AttributeError:
-            return
-        if op.has_attr("TScriptPrinterName") and op.get_attr("TScriptPrinterName") == path:
-            return
-        register_op_attr(path, "TScriptPrinterName", path)
-
-    def visit(value, path):
-        if id(value) in active:
-            return
-        active.add(id(value))
-        register(value, path)
-        for name in getattr(value, "__all__", dir(value)):
-            if name.startswith("_"):
-                continue
-            try:
-                member = getattr(value, name)
-            except AttributeError:
-                continue
-            member_path = f"{path}.{name}"
-            if isinstance(member, types.ModuleType) and member.__name__.startswith("tvm.relax.op."):
-                visit(member, member_path)
-            elif callable(member):
-                register(member, member_path)
-        active.remove(id(value))
-
-    visit(_op, "relax")
-    visit(dist, "relax.dist")
-
-
-_register_printer_names()
+# Install explicit builders before requesting generated inspection operators.
+_register_namespace("relax", _sys.modules[__name__])
+for _name in (
+    "tensor_dtype_code",
+    "tensor_dtype_bits",
+    "tensor_dtype_lanes",
+    "tensor_ndim",
+    "tensor_byte_offset",
+    "tensor_elem_offset",
+    "tensor_shape_i",
+    "tensor_stride_i",
+):
+    _expose_script_op(f"relax.inspect.{_name}")
