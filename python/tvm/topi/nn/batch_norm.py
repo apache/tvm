@@ -18,6 +18,7 @@
 
 from functools import reduce
 
+import tvm_tirx
 from tvm import te, topi
 
 
@@ -107,6 +108,9 @@ def batch_norm(
     if momentum is None:
         momentum = 0.1
 
+    # Python float scalars would become float32 constants and promote float16 inputs.
+    epsilon = tvm_tirx.tirx.const(epsilon, data.dtype)
+
     shape = [1] * len(data.shape)
     shape[axis] = data.shape[axis]
     data_mean = None
@@ -135,10 +139,12 @@ def batch_norm(
 
     if training:
         assert 0 <= momentum <= 1, "the valid momentum range is [0, 1]."
+        keep = tvm_tirx.tirx.const(1 - momentum, data.dtype)
+        momentum = tvm_tirx.tirx.const(momentum, data.dtype)
         return [
             out,
-            (1 - momentum) * moving_mean + momentum * data_mean,
-            (1 - momentum) * moving_var + momentum * data_var,
+            keep * moving_mean + momentum * data_mean,
+            keep * moving_var + momentum * data_var,
         ]
 
     # Moving mean and var aren't updated during test. To avoid
