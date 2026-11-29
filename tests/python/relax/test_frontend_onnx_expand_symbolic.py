@@ -100,6 +100,6 @@ def test_broadcast_to_matching_symbolic_axes_preserves_ir(with_singleton):
     else:
         input_shape, output_shape = (n, n), (1, 1, n, n)
     data = te.placeholder(input_shape, dtype="float32", name="data")
-    expected = te.create_prim_func([data, topi_cpp.broadcast_to(data, output_shape)])
-    actual = te.create_prim_func([data, topi.broadcast_to(data, output_shape)])
+    expected = te.create_function([data, topi_cpp.broadcast_to(data, output_shape)])
+    actual = te.create_function([data, topi.broadcast_to(data, output_shape)])
     tvm_tirx.ir.assert_structural_equal(actual, expected)
