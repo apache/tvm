@@ -203,10 +203,12 @@ class TCPEventHandler(tornado_util.TCPHandler):
         if len(message) != 4:
             logger.warning("Invalid connection from %s", self.name())
             self.close()
+            return
         magic = struct.unpack("<i", message)[0]
         if magic != RPC_TRACKER_MAGIC:
             logger.warning("Invalid magic from %s", self.name())
             self.close()
+            return
         self.write_message(struct.pack("<i", RPC_TRACKER_MAGIC), binary=True)
         self._init_req_nbytes = 0
 
