@@ -3753,7 +3753,9 @@ class Expand(OnnxOpConverter):
             new_shape = shape.value.numpy().tolist()
             # ONNX Expand operator requires preserving target rank and broadcasting
             # according to standard rules. Dimensions are right-aligned.
-            data_shape = [dim.value for dim in data.ty.shape]
+            data_shape = [
+                dim.value if isinstance(dim, tvm_tirx.ir.IntImm) else dim for dim in data.ty.shape
+            ]
             original_data_shape = data_shape.copy()
             original_new_shape = new_shape.copy()
 
@@ -3768,6 +3770,11 @@ class Expand(OnnxOpConverter):
                 if new_shape[i] == -1:
                     # -1 means preserve the input dimension
                     new_shape[i] = data_shape[i]
+                elif not isinstance(data_shape[i], int):
+                    # As in the ShapeExpr path, defer unknown extents to broadcast_to.
+                    # A singleton target must preserve the input extent.
+                    if new_shape[i] == 1:
+                        new_shape[i] = data_shape[i]
                 elif data_shape[i] == 1:
                     # Input dimension is 1, can broadcast to any target dimension >= 1
                     if new_shape[i] < 1:
