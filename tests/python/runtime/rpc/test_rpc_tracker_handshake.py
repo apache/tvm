@@ -14,7 +14,7 @@
 # KIND, either express or implied.  See the License for the
 # specific language governing permissions and limitations
 # under the License.
-"""Unit tests for the RPC tracker handshake."""
+"""Regression tests for RPC tracker handshakes."""
 
 import struct
 from unittest.mock import Mock
