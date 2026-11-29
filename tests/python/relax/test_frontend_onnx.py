@@ -14829,9 +14829,10 @@ def test_dequantizelinear_scale_dtype(opset):
         ) -> R.Tensor((2, 3), dtype="float16"):
             R.func_attr({"num_input": 3})
             with R.dataflow():
-                gv: R.Tensor((2, 3), dtype="float16") = R.dequantize(
-                    x, scale, zero_point, out_dtype="float16", axis=1
+                lv: R.Tensor((2, 3), dtype="float32") = R.dequantize(
+                    x, scale, zero_point, out_dtype="float32", axis=1
                 )
+                gv: R.Tensor((2, 3), dtype="float16") = R.astype(lv, "float16")
                 R.output(gv)
             return gv
 
