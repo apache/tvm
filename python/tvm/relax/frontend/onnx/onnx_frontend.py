@@ -5615,9 +5615,12 @@ class SkipLayerNormalization(OnnxOpConverter):
 
         output = relax.op.nn.layer_norm(data, gamma, beta, axes=-1, epsilon=epsilon)
 
-        # Expects three outputs though only the first is used. Construct a placeholder for others.
+        # Preserve placeholders for the currently unsupported statistics outputs.
         placeholder = relax.const(0, dtype="float32")
-        return relax.Tuple([output, placeholder, placeholder])
+        outputs = [output, placeholder, placeholder]
+        if attr["tvm_custom"]["num_outputs"] == 4:
+            outputs.append(data)
+        return relax.Tuple(outputs)
 
 
 class EmbedLayerNormalization(OnnxOpConverter):
