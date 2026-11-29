@@ -16,6 +16,8 @@
 # under the License.
 """Broadcast operators"""
 
+import tvm_ffi
+
 from tvm import te
 from tvm_tirx import ir, tirx
 
@@ -41,10 +43,12 @@ def broadcast_to(data, shape):
     ret : tvm.te.Tensor
     """
     output = _cpp.broadcast_to(data, shape)
-    if all(isinstance(dim, ir.IntImm) for dim in data.shape):
-        return output
-
     offset = len(output.shape) - len(data.shape)
+    if all(
+        isinstance(dim, ir.IntImm) or tvm_ffi.structural_equal(dim, output.shape[offset + i])
+        for i, dim in enumerate(data.shape)
+    ):
+        return output
 
     def compute(*indices):
         input_indices = [

@@ -27,8 +27,9 @@ import onnxruntime
 
 import tvm
 import tvm_tirx
-from tvm import relax
+from tvm import relax, te, topi
 from tvm.relax.frontend.onnx import from_onnx
+from tvm.topi import cpp as topi_cpp
 
 
 def make_expand(input_shape, target_shape, output_shape):
@@ -86,3 +87,19 @@ def test_expand_static_incompatible_input():
     model = make_expand([2, 2], [2, 3], [2, 3])
     with pytest.raises(ValueError, match="Cannot broadcast"):
         from_onnx(model, keep_params_in_input=False)
+
+
+@pytest.mark.parametrize("with_singleton", [False, True])
+def test_broadcast_to_matching_symbolic_axes_preserves_ir(with_singleton):
+    n = tvm_tirx.tirx.Var("n", "int64")
+    m = tvm_tirx.tirx.Var("m", "int64")
+    if with_singleton:
+        a = tvm_tirx.tirx.Var("a", "int64")
+        c = tvm_tirx.tirx.Var("c", "int64")
+        input_shape, output_shape = (n, 1, m), (a, n, c, m)
+    else:
+        input_shape, output_shape = (n, n), (1, 1, n, n)
+    data = te.placeholder(input_shape, dtype="float32", name="data")
+    expected = te.create_prim_func([data, topi_cpp.broadcast_to(data, output_shape)])
+    actual = te.create_prim_func([data, topi.broadcast_to(data, output_shape)])
+    tvm_tirx.ir.assert_structural_equal(actual, expected)
