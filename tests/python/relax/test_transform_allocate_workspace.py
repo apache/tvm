@@ -192,7 +192,7 @@ class NestedGlobalFunctions:
             gv = R.call_tir(
                 cls.add_one,
                 (x,),
-                ty_args=R.Tensor((4,), dtype="float32"),
+                ty_args=[R.Tensor((4,), dtype="float32")],
             )
             R.output(gv)
         return gv
