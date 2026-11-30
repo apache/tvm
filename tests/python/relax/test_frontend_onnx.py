@@ -6732,12 +6732,17 @@ def test_simplified_layer_norm():
         )
         tvm_tirx.ir.assert_structural_equal(tvm_model, expected)
 
+    with pytest.raises(ValueError, match="Cannot broadcast symbolic dimension"):
+        verify_simplified_layer_norm([2, 32], -1, scale_shape=["s"])
+
     # Static input test cases
     verify_simplified_layer_norm([2, 8, 32], -1, 1e-5, "float32")
     verify_simplified_layer_norm([4, 16], 1, 1e-6, "float32")
     verify_simplified_layer_norm([1, 3, 224, 224], -1, 1e-7, "float16")
     verify_simplified_layer_norm([1, 3, 16, 16, 256], 2, 1e-9, "float32")
     verify_simplified_layer_norm([2, 3, 4], 1, scale_shape=[4])
+    verify_simplified_layer_norm([2, 32], -1, scale_shape=[1])
+    verify_simplified_layer_norm([2, 32], -1, scale_shape=[32])
     # Dynamic input test cases
     verify_simplified_layer_norm(["batch", "seq_len", 48], -1, 1e-8, "float32")
     verify_simplified_layer_norm(["batch", "dim_1", "dim_2", 512], 1, 1e-6, "float32")
@@ -6801,9 +6806,7 @@ def _verify_simplified_layer_norm_execution(shape, axis, in_dtype, scale_dtype, 
 
         assert out_inv_std.numpy().shape == tuple(inv_std_shape)
         assert out_inv_std.numpy().dtype == np.dtype(np.float32)
-        tvm_tirx.testing.assert_allclose(
-            out_inv_std.numpy(), inv_std, rtol=1e-5, atol=1e-5
-        )
+        tvm_tirx.testing.assert_allclose(out_inv_std.numpy(), inv_std, rtol=1e-5, atol=1e-5)
 
 
 @pytest.mark.parametrize("shape, axis", [([2, 8, 32], -1), ([2, 8, 32], 1), ([4, 16], 0)])
@@ -7289,7 +7292,7 @@ def test_skipsimplifiedlayernormalization():
     verify_skipsimplifiedlayernormalization(shape=["batch", "seq_len", 128], has_bias=False)
     verify_skipsimplifiedlayernormalization(shape=["batch", "seq_len", 256], has_bias=True)
     verify_skipsimplifiedlayernormalization(shape=["batch", "hidden_dim"], has_bias=True)
-    
+
 
 def _verify_skip_simplified_layer_norm_execution(shape, dtype, has_bias, with_residual_output):
     proto = TensorProto.FLOAT16 if dtype == "float16" else TensorProto.FLOAT
@@ -7297,9 +7300,7 @@ def _verify_skip_simplified_layer_norm_execution(shape, dtype, has_bias, with_re
     gamma_shape = [shape[-1]]
 
     input_names = ["input", "skip", "gamma"] + (["bias"] if has_bias else [])
-    output_names = (
-        ["output", "", "", "input_skip_bias_sum"] if with_residual_output else ["output"]
-    )
+    output_names = ["output", "", "", "input_skip_bias_sum"] if with_residual_output else ["output"]
 
     node = helper.make_node(
         "SkipSimplifiedLayerNormalization",
@@ -7365,9 +7366,7 @@ def _verify_skip_simplified_layer_norm_execution(shape, dtype, has_bias, with_re
 @pytest.mark.parametrize("has_bias", [False, True])
 @pytest.mark.parametrize("with_residual_output", [False, True])
 def test_skip_simplified_layer_norm_execution(dtype, has_bias, with_residual_output):
-    _verify_skip_simplified_layer_norm_execution(
-        [2, 8, 32], dtype, has_bias, with_residual_output
-    )
+    _verify_skip_simplified_layer_norm_execution([2, 8, 32], dtype, has_bias, with_residual_output)
 
 
 def test_embedlayernormalization():
