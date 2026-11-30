@@ -1292,8 +1292,9 @@ def searchsorted(sorted_sequence, values, right=False, out_dtype="int64", *, tar
         elements of `values` if they are inserted in `sorted_sequence`.
     """
     if len(sorted_sequence.shape) > 1:
+        ana = tvm_tirx.sym.Analyzer()
         for i in range(len(values.shape) - 1):
-            assert values.shape[i] == sorted_sequence.shape[i], (
+            assert ana.can_prove_equal(values.shape[i], sorted_sequence.shape[i]), (
                 "Outer dimensions of sorted_sequence and values must match for N-D searchsorted"
             )
 

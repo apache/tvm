@@ -7752,6 +7752,31 @@ def test_searchsorted_numerically(right, out_int32, side):
     v2 = torch.tensor([[0.5, -3.0, 6.0], [2.0, -4.0, 7.0]], dtype=torch.float32)
     verify_model_numerically(SearchSorted(), (s2, v2), dynamic_shapes=dynamic_shapes)
 
+    # Case 5: Tests shape-derived primitive scalar query
+    class SearchSortedShapeQuery(Module):
+        def forward(self, s, x):
+            return torch.searchsorted(s, x.shape[0], right=right, out_int32=out_int32, side=side)
+
+    s4 = torch.tensor([1, 2, 3, 4], dtype=torch.int64)
+    x4 = torch.zeros(2, 3)
+    verify_model_numerically(
+        SearchSortedShapeQuery(),
+        (s4, x4),
+        dynamic_shapes={"s": None, "x": {0: batch}},
+    )
+
+    # Case 6: Tests 0-D float64 tensor query promoted to float32 sequence dtype
+    s5 = torch.tensor([1.0, 2.0], dtype=torch.float32)
+    v5 = torch.tensor(1.00000001, dtype=torch.float64)
+    verify_model_numerically(SearchSorted(), (s5, v5))
+
+    # Case 7: Tests bool boundary promotion with integer scalar query
+    class SearchSortedBoolSeq(Module):
+        def forward(self, s):
+            return torch.searchsorted(s, 2, right=right, out_int32=out_int32, side=side)
+
+    verify_model_numerically(SearchSortedBoolSeq(), (torch.tensor([False, True]),))
+
 
 def test_argsort():
     class Argsort(Module):

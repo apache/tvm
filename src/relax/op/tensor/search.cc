@@ -134,8 +134,8 @@ Expr searchsorted(Expr sorted_sequence, Expr values, bool out_int32, bool right)
   attrs->out_int32 = std::move(out_int32);
   attrs->right = std::move(right);
   static const Op op = Op::Get("relax.searchsorted");
-  return Call(Type::Missing(), op, {std::move(sorted_sequence), std::move(values)},
-              Attrs(attrs), {});
+  return Call(Type::Missing(), op, {std::move(sorted_sequence), std::move(values)}, Attrs(attrs),
+              {});
 }
 
 TVM_FFI_STATIC_INIT_BLOCK() {
@@ -145,6 +145,7 @@ TVM_FFI_STATIC_INIT_BLOCK() {
 
 Type InferTypeSearchSorted(const CallObj* call_node) {
   const Call call = ffi::GetRef<Call>(call_node);
+  if (RequiresTensorInputNormalization(call)) return Type::Missing();
   ffi::Array<TensorType> input_ty = GetInputTensorType(call);
   TensorType sorted_sequence_info = input_ty[0];
   TensorType values_info = input_ty[1];
@@ -166,7 +167,7 @@ Type InferTypeSearchSorted(const CallObj* call_node) {
         static_cast<int>(values_shape->values.size()) == sorted_sequence_info->ndim) {
       sym::Analyzer analyzer;
       for (int i = 0; i + 1 < sorted_sequence_info->ndim; ++i) {
-        if (analyzer->CanProve(sequence_shape->values[i] != values_shape->values[i])) {
+        if (!analyzer->CanProveEqual(sequence_shape->values[i], values_shape->values[i])) {
           TVM_FFI_VISIT_THROW(ValueError, call)
               << "SearchSorted requires matching outer dimensions, but got "
               << sequence_shape->values[i] << " and " << values_shape->values[i] << " at axis "
@@ -183,13 +184,12 @@ Type InferTypeSearchSorted(const CallObj* call_node) {
   }
 
   // Output shape is identical to values.shape
-  const auto* data_shape = values_info->shape.as<ShapeExprObj>();
-  if (data_shape) {
-    return TensorType(ShapeExpr(data_shape->values), out_dtype, values_info->vdevice);
+  auto vdevice = InferBinaryArithOpOutVDevice(call, sorted_sequence_info, values_info);
+  if (values_info->shape.has_value()) {
+    return TensorType(values_info->shape.value(), out_dtype, vdevice);
   }
-  return TensorType(out_dtype, values_info->ndim, values_info->vdevice);
+  return TensorType(out_dtype, values_info->ndim, vdevice);
 }
-
 TVM_FFI_STATIC_INIT_BLOCK() {
   OpDef("relax.searchsorted")
       .signature(sig::arg("sorted_sequence",
@@ -330,11 +330,11 @@ Type InferTypeArgmaxArgmin(const CallObj* call_node) {
   PrimType out_dtype = PrimType::Int(64);
   // The inference rule for reduction operator output shapes:
   // - axes is None, keepdims is false -> return the zero-rank shape;
-  // - axes is None, keepdims is true -> return the shape whose ndim is the same as input and every
-  // value is 1.
+  // - axes is None, keepdims is true -> return the shape whose ndim is the same as input and
+  // every value is 1.
   // - axes is not None, keepdims is false -> the returned shape does not contain the input axes.
-  // - axes is not None, keepdims is true -> the returned shape has value 1 at the positions of the
-  // input axes
+  // - axes is not None, keepdims is true -> the returned shape has value 1 at the positions of
+  // the input axes
   const auto* data_shape = data_ty->shape.as<ShapeExprObj>();
   if (data_shape == nullptr) {
     if (!attrs->axis.has_value() && attrs->keepdims && out_ndim != kUnknownNDim) {

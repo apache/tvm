@@ -156,6 +156,7 @@ def test_dispatch_searchsorted():
 
 
 @pytest.mark.parametrize("right", [False, True])
+@pytest.mark.skipif(not tvm_tirx.testing.env.has_llvm(), reason="LLVM is not enabled")
 def test_searchsorted_nan_numerical(right):
     """NaN queries must map to len(sorted_sequence) regardless of right setting."""
     seq_np = np.array([[1.0, 2.0, 3.0]], dtype="float32")

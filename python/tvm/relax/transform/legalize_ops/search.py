@@ -58,4 +58,8 @@ def _searchsorted(bb, call):
     values = call.args[1]
     right = call.attrs.right
     out_dtype = "int32" if call.attrs.out_int32 else "int64"
+    if bb.target is not None and "gpu" in bb.target.keys:
+        return bb.call_te(
+            topi.gpu.searchsorted, sorted_sequence, values, right, out_dtype, target=bb.target
+        )
     return bb.call_te(topi.searchsorted, sorted_sequence, values, right, out_dtype)

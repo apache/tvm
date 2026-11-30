@@ -6082,6 +6082,16 @@ def test_searchsorted():
 
     verify_model(SearchSorted(), [([5], "float32"), ([2, 7], "float32")], {}, Expected)
 
+    class SearchSortedOut(Module):
+        def forward(self, sorted_sequence, values, out):
+            return torch.searchsorted(sorted_sequence, values, out=out)
+
+    with pytest.raises(NotImplementedError):
+        from_fx(
+            fx.symbolic_trace(SearchSortedOut()),
+            [([5], "float32"), ([2, 7], "float32"), ([2, 7], "int64")],
+        )
+
 
 def test_argsort():
     class Argsort(Module):
