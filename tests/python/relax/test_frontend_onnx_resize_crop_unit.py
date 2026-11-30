@@ -88,18 +88,19 @@ def test_resize_crop_unit_extent(method, size, roi):
 
 @pytest.mark.parametrize("target_width", [1, 2, 5])
 def test_resize_crop_symbolic_coordinate(target_width):
-    width = tvm_tirx.tirx.Var("width", "int32")
-    expression = get_inx(
-        tvm_tirx.tirx.const(0, "int32"),
-        tvm_tirx.tirx.const(7, "int32"),
-        width,
-        "tf_crop_and_resize",
-        start_x=0.2,
-        end_x=0.8,
+    symbolic_coordinate = tvm_tirx.ir.LambdaExpr(
+        ["int32"],
+        lambda width: get_inx(
+            tvm_tirx.tirx.const(0, "int32"),
+            tvm_tirx.tirx.const(7, "int32"),
+            width,
+            "tf_crop_and_resize",
+            start_x=0.2,
+            end_x=0.8,
+        ),
     )
-    expression = tvm_tirx.tirx.stmt_functor.substitute(
-        expression, {width: tvm_tirx.tirx.const(target_width, "int32")}
-    )
-    coordinate = tvm_tirx.arith.Analyzer().simplify(expression)
+    expression = symbolic_coordinate.apply([tvm_tirx.tirx.const(target_width, "int32")])
+    coordinate = tvm_tirx.sym.Analyzer().simplify(expression)
     expected = 3.0 if target_width == 1 else 1.2
-    np.testing.assert_allclose(float(coordinate), expected, rtol=1e-6)
+    assert isinstance(coordinate, tvm_tirx.ir.FloatImm)
+    np.testing.assert_allclose(coordinate.value, expected, rtol=1e-6)
