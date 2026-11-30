@@ -1218,7 +1218,7 @@ def test_gemv_falls_back_for_non_unit_outer_spatial_tile():
         output: T.Tensor((1, 1, 3, 9), "float32"),
     ):
         T.func_attr({"tirx.noalias": True})
-        padded = Ts.sblock_alloc_buffer((1, 1, 3, 10), "float32")
+        padded = Ts.sblock_alloc_tensor((1, 1, 3, 10), "float32")
         for i0, i1, i2, i3 in T.grid(1, 1, 3, 10):
             with Ts.sblock("pad"):
                 v0, v1, v2, v3 = Ts.axis.remap("SSSS", [i0, i1, i2, i3])
