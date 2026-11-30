@@ -5648,14 +5648,19 @@ class SimplifiedLayerNormalization(OnnxOpConverter):
         scale_dtype = scale.ty.dtype.dtype
 
         # Broadcast scale to the normalized shape if necessary
-        decompose_scale = False
-        if isinstance(data.ty.shape, relax.ShapeExpr):
+        decompose_scale = True
+        if isinstance(data.ty.shape, relax.ShapeExpr) and isinstance(
+            scale.ty.shape, relax.ShapeExpr
+        ):
             normalized_shape = relax.ShapeExpr(data.ty.shape.values[axis:])
-            if not tvm_ffi.structural_equal(scale.ty.shape, normalized_shape):
-                if len(scale.ty.shape) <= len(normalized_shape):
-                    scale = relax.op.broadcast_to(scale, normalized_shape)
-                else:
-                    decompose_scale = True
+            if tvm_ffi.structural_equal(scale.ty.shape, normalized_shape):
+                decompose_scale = False
+            elif len(scale.ty.shape) <= len(normalized_shape):
+                compute_broadcast_shape(scale.ty.shape.values, normalized_shape.values)
+                scale = relax.op.broadcast_to(scale, normalized_shape)
+                decompose_scale = False
+            else:
+                compute_broadcast_shape(scale.ty.shape.values, data.ty.shape.values)
 
         # stash_type == 1 computes in float32
         compute_dtype = "float32"
@@ -5669,24 +5674,27 @@ class SimplifiedLayerNormalization(OnnxOpConverter):
 
         num_outputs = attr.get("tvm_custom", {}).get("num_outputs", 1)
         full_reduce = len(axes) == ndim
-        use_decomposed = full_reduce or decompose_scale
+        use_decomposed = full_reduce or decompose_scale or num_outputs > 1
 
-        if use_decomposed or num_outputs > 1:
+        if use_decomposed:
             mean_square = relax.op.mean(
                 relax.op.multiply(data_compute, data_compute), axis=axes, keepdims=True
             )
             inv_std = relax.op.rsqrt(
                 relax.op.add(mean_square, relax.const(epsilon, dtype=compute_dtype))
             )
-
-        if use_decomposed:
             # Decompose to avoid the TOPI rms_norm 0-dim indexing bug
             output = relax.op.multiply(relax.op.multiply(data_compute, inv_std), scale_compute)
         else:
             output = relax.op.nn.rms_norm(data_compute, scale_compute, axes, epsilon)
 
         if bias is not None:
-            output = relax.op.add(output, relax.op.astype(bias, compute_dtype))
+            bias_compute = (
+                bias
+                if bias.ty.dtype.dtype == compute_dtype
+                else relax.op.astype(bias, compute_dtype)
+            )
+            output = relax.op.add(output, bias_compute)
 
         if compute_dtype != scale_dtype:
             output = relax.op.astype(output, scale_dtype)
@@ -5736,7 +5744,7 @@ class SkipSimplifiedLayerNormalization(OnnxOpConverter):
             # Output 4 - input_skip_bias_sum
             return relax.Tuple([output, placeholder, placeholder, data])
         if num_outputs == 1:
-             return output
+            return output
 
         return relax.Tuple([output, placeholder, placeholder])
 
