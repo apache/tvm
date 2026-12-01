@@ -6488,6 +6488,66 @@ def test_layer_norm_numerical_stability():
     tvm_tirx.testing.assert_allclose(tvm_output.numpy(), expected)
 
 
+def test_layer_norm_large_offset_mean():
+    """Float32 mean of a large shared offset. See apache/tvm#21082."""
+    # Same 1/128 grid as the reported input: one 1, then 2..32 four times, then three 33s.
+    steps = [1] + [k for k in range(2, 33) for _ in range(4)] + [33, 33, 33]
+    base = (np.asarray(steps, dtype=np.float32) / np.float32(128)).reshape(1, 1, 128)
+    shifted = (base.astype(np.float64) + np.float64(80000)).astype(np.float32)
+    assert np.array_equal(shifted, np.float32(base + np.float32(80000)))
+
+    node = helper.make_node(
+        "LayerNormalization",
+        ["input", "scale", "bias"],
+        ["Y", "Mean", "InvStdDev"],
+        axis=-1,
+        epsilon=1e-5,
+    )
+    graph = helper.make_graph(
+        [node],
+        "layer_norm_large_offset_mean",
+        inputs=[
+            helper.make_tensor_value_info("input", TensorProto.FLOAT, [1, 1, 128]),
+            helper.make_tensor_value_info("scale", TensorProto.FLOAT, [128]),
+            helper.make_tensor_value_info("bias", TensorProto.FLOAT, [128]),
+        ],
+        outputs=[
+            helper.make_tensor_value_info("Y", TensorProto.FLOAT, [1, 1, 128]),
+            helper.make_tensor_value_info("Mean", TensorProto.FLOAT, [1, 1, 1]),
+            helper.make_tensor_value_info("InvStdDev", TensorProto.FLOAT, [1, 1, 1]),
+        ],
+    )
+    model = helper.make_model(graph, producer_name="layer_norm_large_offset_mean")
+    scale = np.ones(128, dtype=np.float32)
+    bias = np.zeros(128, dtype=np.float32)
+
+    def two_pass(data):
+        data64 = data.astype(np.float64)
+        mean64 = data64.mean(axis=-1, keepdims=True)
+        var64 = ((data64 - mean64) ** 2).mean(axis=-1, keepdims=True)
+        inv64 = 1.0 / np.sqrt(var64 + 1e-5)
+        y64 = (data64 - mean64) * inv64
+        return (
+            y64.astype(np.float32),
+            mean64.astype(np.float32),
+            inv64.astype(np.float32),
+        )
+
+    for data in (shifted, base):
+        expected_y, expected_mean, expected_inv = two_pass(data)
+        actual = run_in_tvm(
+            model,
+            inputs={"input": data, "scale": scale, "bias": bias},
+            ir_version=9,
+            opset=17,
+        )
+        y, mean, inv = (value.numpy() for value in actual)
+        # The reported mean is the correctly rounded float32 value of the float64 mean.
+        np.testing.assert_array_equal(mean, expected_mean)
+        tvm_tirx.testing.assert_allclose(inv, expected_inv, rtol=1e-5, atol=1e-5)
+        tvm_tirx.testing.assert_allclose(y, expected_y, rtol=1e-5, atol=1e-5)
+
+
 def test_rms_norm():
     # Basic test: default axis=-1
     rms_norm_node = helper.make_node("RMSNormalization", ["input", "scale"], ["Y"], epsilon=1e-05)
