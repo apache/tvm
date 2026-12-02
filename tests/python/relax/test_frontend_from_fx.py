@@ -3645,7 +3645,7 @@ def test_interpolate():
                     layout="NCHW",
                     method="nearest_neighbor",
                     coordinate_transformation_mode="asymmetric",
-                    rounding_method="round",
+                    rounding_method="floor",
                     cubic_alpha=-0.75,
                     cubic_exclude=0,
                     extrapolation_value=0,
@@ -3847,6 +3847,27 @@ def test_interpolate():
     verify_model(Interpolate8(), input_info_5d, {}, expected8)
 
 
+def test_interpolate_nearest_numerics():
+    class Interpolate(Module):
+        def __init__(self, size, mode):
+            super().__init__()
+            self.size = size
+            self.mode = mode
+
+        def forward(self, input):
+            return F.interpolate(input, size=self.size, mode=self.mode)
+
+    x = torch.arange(30, dtype=torch.float32).reshape(1, 1, 5, 6)
+    for mode in ["nearest", "nearest-exact"]:
+        for size in [(10, 12), (7, 9), (3, 4)]:
+            model = Interpolate(size, mode).eval()
+            mod = from_fx(fx.symbolic_trace(model), [(x.shape, "float32")])
+            ex = relax.build(mod, target="llvm")
+            vm = relax.VirtualMachine(ex, tvm_tirx.cpu())
+            actual = vm["main"](tvm_tirx.runtime.tensor(x.numpy())).numpy()
+            tvm_tirx.testing.assert_allclose(actual, model(x).numpy())
+
+
 def test_interpolate_nhwc_layout():
     input_info = [([1, 10, 10, 3], "float32")]
 
@@ -3869,7 +3890,7 @@ def test_interpolate_nhwc_layout():
                     layout="NHWC",
                     method="nearest_neighbor",
                     coordinate_transformation_mode="asymmetric",
-                    rounding_method="round",
+                    rounding_method="floor",
                     cubic_alpha=-0.75,
                     cubic_exclude=0,
                     extrapolation_value=0,

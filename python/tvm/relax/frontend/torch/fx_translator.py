@@ -544,6 +544,7 @@ class TorchFXImporter(BaseFXGraphImporter):
                     int(shape[i].value * scale_factor) for i in range(spatial_start, spatial_end)
                 )
 
+        nearest_exact = method == "nearest-exact"
         if method.startswith("nearest"):
             method = "nearest_neighbor"
         elif method.startswith("bi"):
@@ -551,8 +552,11 @@ class TorchFXImporter(BaseFXGraphImporter):
         elif method.startswith("tri"):
             method = method[3:]
 
+        rounding = {}
         if method == "nearest_neighbor":
-            coord_trans = "asymmetric"
+            # PyTorch picks floor(dst * scale), or floor((dst + 0.5) * scale) for nearest-exact
+            coord_trans = "half_pixel" if nearest_exact else "asymmetric"
+            rounding = {"rounding_method": "round_prefer_ceil" if nearest_exact else "floor"}
         elif align_corners is True:
             coord_trans = "align_corners"
         else:
@@ -571,6 +575,7 @@ class TorchFXImporter(BaseFXGraphImporter):
                     layout=layout_3d,
                     method=method,
                     coordinate_transformation_mode=coord_trans,
+                    **rounding,
                 )
             )
         else:
@@ -581,6 +586,7 @@ class TorchFXImporter(BaseFXGraphImporter):
                     layout=self.default_image_layout,
                     method=method,
                     coordinate_transformation_mode=coord_trans,
+                    **rounding,
                 )
             )
 
