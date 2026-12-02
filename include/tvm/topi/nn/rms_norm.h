@@ -59,7 +59,7 @@ inline Tensor rms_norm(const Tensor& data, const Tensor& weight, const ffi::Arra
   const auto& weight_fp32 = cast(weight, PrimType::Float(32));
 
   auto square = multiply(data_fp32, data_fp32);
-  auto square_sum = sum(square, axis, /*keepdims=*/false, /*atleast1d=*/true);
+  auto square_sum = sum(square, axis, /*keepdims=*/false, /*atleast1d=*/false);
 
   auto ndim = data_fp32->shape.size();
   TVM_FFI_ICHECK_NE(ndim, 0) << "Cannot reduce a 0 dim Tensor";
