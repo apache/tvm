@@ -47,9 +47,9 @@ def test_nll_loss_backward():
             for i0, i1, i2 in T.grid(T.int64(2), T.int64(4), T.int64(5)):
                 with Ts.sblock("all_weights"):
                     v_i0, v_i1, v_i2 = Ts.axis.remap("SSS", [i0, i1, i2])
-                    Ts.reads(rxplaceholder_3[rxplaceholder_2[v_i0, v_i1, v_i2]], rxplaceholder_2[v_i0, v_i1, v_i2])
+                    Ts.reads(rxplaceholder_2[v_i0, v_i1, v_i2], rxplaceholder_3[rxplaceholder_2[v_i0, v_i1, v_i2]])
                     Ts.writes(all_weights[v_i0, v_i1, v_i2])
-                    all_weights[v_i0, v_i1, v_i2] = rxplaceholder_3[rxplaceholder_2[v_i0, v_i1, v_i2]]
+                    all_weights[v_i0, v_i1, v_i2] = T.if_then_else(rxplaceholder_2[v_i0, v_i1, v_i2] == T.int64(-1), T.float32(0), rxplaceholder_3[rxplaceholder_2[v_i0, v_i1, v_i2]])
             for ax0, ax1, ax2 in T.grid(T.int64(2), T.int64(4), T.int64(5)):
                 with Ts.sblock("T_broadcast_to"):
                     v_ax0, v_ax1, v_ax2 = Ts.axis.remap("SSS", [ax0, ax1, ax2])
@@ -117,9 +117,9 @@ def test_nll_loss_backward_no_weight():
             for i0, i1, i2 in T.grid(T.int64(2), T.int64(4), T.int64(5)):
                 with Ts.sblock("all_weights"):
                     v_i0, v_i1, v_i2 = Ts.axis.remap("SSS", [i0, i1, i2])
-                    Ts.reads(T_full[rxplaceholder_2[v_i0, v_i1, v_i2]], rxplaceholder_2[v_i0, v_i1, v_i2])
+                    Ts.reads(rxplaceholder_2[v_i0, v_i1, v_i2], T_full[rxplaceholder_2[v_i0, v_i1, v_i2]])
                     Ts.writes(all_weights[v_i0, v_i1, v_i2])
-                    all_weights[v_i0, v_i1, v_i2] = T_full[rxplaceholder_2[v_i0, v_i1, v_i2]]
+                    all_weights[v_i0, v_i1, v_i2] = T.if_then_else(rxplaceholder_2[v_i0, v_i1, v_i2] == T.int64(-1), T.float32(0), T_full[rxplaceholder_2[v_i0, v_i1, v_i2]])
             for ax0, ax1, ax2 in T.grid(T.int64(2), T.int64(4), T.int64(5)):
                 with Ts.sblock("T_broadcast_to"):
                     v_ax0, v_ax1, v_ax2 = Ts.axis.remap("SSS", [ax0, ax1, ax2])
@@ -184,9 +184,9 @@ def test_nll_loss_backward_no_batch():
             T_divide = Ts.sblock_alloc_tensor(())
             with Ts.sblock("all_weights"):
                 vi = Ts.axis.spatial(T.int64(1), T.int64(0))
-                Ts.reads(rxplaceholder_3[rxplaceholder_2[()]], rxplaceholder_2[()])
+                Ts.reads(rxplaceholder_2[()], rxplaceholder_3[rxplaceholder_2[()]])
                 Ts.writes(all_weights[()])
-                all_weights[()] = rxplaceholder_3[rxplaceholder_2[()]]
+                all_weights[()] = T.if_then_else(rxplaceholder_2[()] == T.int64(-1), T.float32(0), rxplaceholder_3[rxplaceholder_2[()]])
             with Ts.sblock("T_broadcast_to"):
                 vi = Ts.axis.spatial(T.int64(1), T.int64(0))
                 Ts.reads(rxplaceholder[()])
