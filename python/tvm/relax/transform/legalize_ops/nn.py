@@ -500,13 +500,19 @@ def _nn_prelu(bb: BlockBuilder, call: Call) -> Expr:
 def _nn_gelu(bb: BlockBuilder, call: Call) -> Expr:
     def te_gelu(x: te.Tensor):
         dtype = x.dtype
-        erf_inp = x * tirx.const(0.5**0.5, dtype)
 
         if dtype == "float16":
-            erf = topi.math.cast(topi.erf(topi.math.cast(erf_inp, "float32")), "float16")
-        else:
-            erf = topi.erf(erf_inp)
+            # Widening only the erf call is not enough: rounding the erf
+            # result to float16 loses so much precision that small inputs
+            # produce zero. Compute the whole expression in float32 and
+            # cast once at the end.
+            xf = topi.math.cast(x, "float32")
+            erf = topi.erf(xf * tirx.const(0.5**0.5, "float32"))
+            result = xf * (tirx.const(0.5, "float32") + erf * tirx.const(0.5, "float32"))
+            return topi.math.cast(result, "float16")
 
+        erf_inp = x * tirx.const(0.5**0.5, dtype)
+        erf = topi.erf(erf_inp)
         return x * (tirx.const(0.5, dtype) + erf * tirx.const(0.5, dtype))
 
     return bb.call_te(te_gelu, call.args[0], function_name_hint="gelu")

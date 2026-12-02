@@ -16,10 +16,15 @@
 # under the License.
 # ruff: noqa: E501, F821, F841
 
+import math
+
+import numpy as np
 import pytest
 
+import tvm
 import tvm_tirx
 import tvm_tirx.testing
+from tvm import relax
 from tvm.relax import script as R
 from tvm.relax.transform import LegalizeOps
 from tvm.s_tir import script as Ts
@@ -1603,6 +1608,36 @@ def test_gelu_symbolic():
 
     mod = LegalizeOps()(Gelu)
     tvm_tirx.ir.assert_structural_equal(mod, Expected)
+
+
+def test_gelu_float16_precision():
+    """float16 gelu must keep nonzero results for small inputs.
+
+    Regression test for https://github.com/apache/tvm/issues/21106.
+    The legalization used to round the erf result back to float16
+    before the final multiply, which flushed small outputs to zero.
+    The whole expression is now computed in float32 and cast once.
+    """
+
+    @tvm_tirx.script.ir_module
+    class GeluFp16:
+        @R.function
+        def main(x: R.Tensor((7,), "float16")) -> R.Tensor((7,), "float16"):
+            gv: R.Tensor((7,), "float16") = R.nn.gelu(x)
+            return gv
+
+    mod = LegalizeOps()(GeluFp16)
+
+    x = np.array([-5.0, -4.0, -3.0, -1.0, 0.0, 1.0, 3.0], dtype="float16")
+    expected = np.array(
+        [v * 0.5 * (1.0 + math.erf(v / math.sqrt(2.0))) for v in x.astype("float64")],
+        dtype="float64",
+    )
+
+    vm = relax.VirtualMachine(tvm.compile(mod, target="llvm"), tvm_tirx.cpu())
+    actual = vm["main"](tvm_tirx.runtime.tensor(x)).numpy()
+    assert actual.dtype == np.float16
+    np.testing.assert_allclose(actual.astype("float64"), expected, rtol=1e-2, atol=1e-5)
 
 
 def test_gelu_tanh():
