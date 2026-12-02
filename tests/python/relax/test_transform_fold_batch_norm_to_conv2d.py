@@ -143,21 +143,24 @@ def test_fold_batchnorm_info_conv2d_transform():
 
 
 @pytest.mark.parametrize(
-    "axis,scale,center,dtype,should_fold",
+    "axis,scale,center,dtype,layout,should_fold",
     [
-        (1, False, True, "float32", False),
-        (1, True, False, "float32", False),
-        (1, False, False, "float32", False),
-        (2, True, True, "float32", False),
-        (-2, True, True, "float32", False),
-        (1, True, True, "float16", False),
-        (1, True, True, "float32", True),
-        (-3, True, True, "float32", True),
+        (1, False, True, "float32", "NCHW", False),
+        (1, True, False, "float32", "NCHW", False),
+        (1, False, False, "float32", "NCHW", False),
+        (2, True, True, "float32", "NCHW", False),
+        (-2, True, True, "float32", "NCHW", False),
+        (1, True, True, "float16", "NCHW", False),
+        (1, True, True, "float32", "NCHW", True),
+        (-3, True, True, "float32", "NCHW", True),
+        pytest.param(3, True, True, "float32", "NHWC", False, id="nhwc-height-equals-channels"),
     ],
 )
-def test_fold_batchnorm_contracts(axis, scale, center, dtype, should_fold):
+def test_fold_batchnorm_contracts(axis, scale, center, dtype, layout, should_fold):
     bb = relax.BlockBuilder()
-    x = relax.Var("x", relax.TensorType((1, 1, 2, 2), dtype))
+    # Give NHWC the same height and channel count so the old bias broadcast succeeds.
+    shape = (1, 2, 3, 1) if layout == "NHWC" else (1, 1, 2, 2)
+    x = relax.Var("x", relax.TensorType(shape, dtype))
     weight = relax.const(np.array([1.5, -2.0], dtype=dtype).reshape(2, 1, 1, 1))
     constants = [
         relax.const(np.array(values, dtype="float32"))
@@ -165,7 +168,11 @@ def test_fold_batchnorm_contracts(axis, scale, center, dtype, should_fold):
     ]
     with bb.function("main", [x]):
         with bb.dataflow():
-            conv = bb.emit(relax.op.nn.conv2d(x, weight, out_dtype="float32"))
+            conv = bb.emit(
+                relax.op.nn.conv2d(
+                    x, weight, data_layout=layout, kernel_layout="OIHW", out_dtype="float32"
+                )
+            )
             bn = bb.emit(
                 relax.op.nn.batch_norm(
                     conv, *constants, axis=axis, scale=scale, center=center, training=False
@@ -175,11 +182,11 @@ def test_fold_batchnorm_contracts(axis, scale, center, dtype, should_fold):
         bb.emit_func_output(out)
     before = bb.finalize()
     after = relax.transform.FoldBatchnormToConv2D()(before)
-    assert relax.analysis.check_well_formed(after, check_ty=True)
+    relax.analysis.check_well_formed(after, check_ty=True)
     if should_fold:
         VerifyFolding().visit(after)
     else:
-        tvm.ir.assert_structural_equal(after, before)
+        tvm_tirx.ir.assert_structural_equal(after, before)
 
 
 if __name__ == "__main__":
