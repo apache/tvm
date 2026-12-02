@@ -2847,6 +2847,22 @@ def test_batch_norm_symbolic():
     tvm_tirx.ir.assert_structural_equal(mod, Expected)
 
 
+@pytest.mark.parametrize("training", [False, True])
+def test_batch_norm_fp16_keeps_dtype(training):
+    # fmt: off
+    @tvm_tirx.script.ir_module
+    class BatchNorm:
+        @R.function
+        def main(x: R.Tensor((2, 3, 4, 4), "float16"), gamma: R.Tensor((3,), "float16"), beta: R.Tensor((3,), "float16"), moving_mean: R.Tensor((3,), "float16"), moving_var: R.Tensor((3,), "float16")):
+            gv = R.nn.batch_norm(x, gamma, beta, moving_mean, moving_var, axis=1, training=training)
+            return gv
+    # fmt: on
+
+    mod = LegalizeOps()(BatchNorm)
+    tvm_tirx.ir.assert_structural_equal(mod["main"].ret_ty, BatchNorm["main"].ret_ty)
+    assert "float32" not in mod["batch_norm"].script()
+
+
 def test_layer_norm():
     # fmt: off
     @tvm_tirx.script.ir_module
