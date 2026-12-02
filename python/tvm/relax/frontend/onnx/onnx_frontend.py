@@ -3076,6 +3076,18 @@ class Mean(MultiInputBase):
     binary_op = relax.op.add
 
     @classmethod
+    def _impl_v1(cls, bb, inputs, attr, params):
+        if inputs[0].ty.dtype != "float16" or all(
+            isinstance(inp, tvm_tirx.ir.GenericConst) for inp in inputs
+        ):
+            return super()._impl_v1(bb, inputs, attr, params)
+
+        # Keep the sum and division in float32: the sum can overflow even
+        # when the mean is representable in float16.
+        inputs = [bb.normalize(relax.op.astype(inp, "float32")) for inp in inputs]
+        return relax.op.astype(super()._impl_v1(bb, inputs, attr, params), "float16")
+
+    @classmethod
     def _impl_dynamic(cls, bb, inputs):
         total = super()._impl_dynamic(bb, inputs)
         return relax.op.divide(total, relax.const(len(inputs), inputs[0].ty.dtype))
