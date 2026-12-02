@@ -294,6 +294,18 @@ void RegisterArgsort() {
       } else {
         TVM_FFI_THROW(InternalError) << "Unsupported output dtype: " << out_dtype;
       }
+    } else if (data_dtype == "uint64") {
+      if (out_dtype == "int32") {
+        argsort<uint64_t, int32_t>(input, output, axis, is_ascend);
+      } else if (out_dtype == "int64") {
+        argsort<uint64_t, int64_t>(input, output, axis, is_ascend);
+      } else if (out_dtype == "float32") {
+        argsort<uint64_t, float>(input, output, axis, is_ascend);
+      } else if (out_dtype == "float64") {
+        argsort<uint64_t, double>(input, output, axis, is_ascend);
+      } else {
+        TVM_FFI_THROW(InternalError) << "Unsupported output dtype: " << out_dtype;
+      }
     } else if (data_dtype == "float16") {
       if (out_dtype == "int32") {
         argsort<float16, int32_t>(input, output, axis, is_ascend);
@@ -350,6 +362,8 @@ void RegisterSort() {
       sort<int32_t>(input, output, axis, is_ascend);
     } else if (data_dtype == "int64") {
       sort<int64_t>(input, output, axis, is_ascend);
+    } else if (data_dtype == "uint64") {
+      sort<uint64_t>(input, output, axis, is_ascend);
     } else if (data_dtype == "float16") {
       sort<float16>(input, output, axis, is_ascend);
     } else {
@@ -554,6 +568,18 @@ void RegisterTopk() {
         topk<int64_t, float>(input, values_out, indices_out, k, axis, is_ascend);
       } else if (out_dtype == "float64") {
         topk<int64_t, double>(input, values_out, indices_out, k, axis, is_ascend);
+      } else {
+        TVM_FFI_THROW(InternalError) << "Unsupported output dtype: " << out_dtype;
+      }
+    } else if (data_dtype == "uint64") {
+      if (out_dtype == "int32") {
+        topk<uint64_t, int32_t>(input, values_out, indices_out, k, axis, is_ascend);
+      } else if (out_dtype == "int64") {
+        topk<uint64_t, int64_t>(input, values_out, indices_out, k, axis, is_ascend);
+      } else if (out_dtype == "float32") {
+        topk<uint64_t, float>(input, values_out, indices_out, k, axis, is_ascend);
+      } else if (out_dtype == "float64") {
+        topk<uint64_t, double>(input, values_out, indices_out, k, axis, is_ascend);
       } else {
         TVM_FFI_THROW(InternalError) << "Unsupported output dtype: " << out_dtype;
       }

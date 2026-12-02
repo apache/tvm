@@ -19,6 +19,7 @@
 
 # pylint: disable=invalid-name
 import numpy as np
+import pytest
 
 import tvm
 import tvm_tirx
@@ -104,6 +105,33 @@ def test_sort_none_index_dtype_defaults_to_float32():
     top_indices = topi.topk(data, k=2, ret_type="indices", dtype=None)
     assert indices.dtype == "float32"
     assert top_indices.dtype == "float32"
+
+
+@pytest.mark.parametrize("op", ["sort", "argsort", "topk"])
+def test_sort_uint64(op):
+    """Tests CPU sort kernels on uint64 values above the int64 range"""
+    np_data = np.array([[3, 2**63 + 1, 0, 2**64 - 1, 7]], dtype="uint64")
+    data = te.placeholder(np_data.shape, name="data", dtype="uint64")
+    if op == "sort":
+        outs = [topi.sort(data, axis=-1, is_ascend=True)]
+        expected = [np.sort(np_data, axis=-1)]
+    elif op == "argsort":
+        outs = [topi.argsort(data, axis=-1, is_ascend=True, dtype="int64")]
+        expected = [np.argsort(np_data, axis=-1)]
+    else:
+        outs = topi.topk(data, k=2, axis=-1, ret_type="both", is_ascend=False, dtype="int64")
+        expected = [np.array([[2**64 - 1, 2**63 + 1]], dtype="uint64"), np.array([[3, 1]])]
+
+    dev = tvm_tirx.cpu(0)
+    f = tvm.compile(te.create_function([data, *outs]), target="llvm")
+    a = tvm_tirx.runtime.tensor(np_data, dev)
+    results = [
+        tvm_tirx.runtime.tensor(np.zeros([int(d) for d in out.shape], dtype=out.dtype.dtype), dev)
+        for out in outs
+    ]
+    f(a, *results)
+    for result, ref in zip(results, expected):
+        np.testing.assert_array_equal(result.numpy(), ref)
 
 
 if __name__ == "__main__":
