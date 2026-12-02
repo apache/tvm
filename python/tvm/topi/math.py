@@ -557,7 +557,7 @@ def rsqrt(x):
     y : tvm.te.Tensor
         The result.
     """
-    if x.dtype.matches_code(DataTypeCode.INT):
+    if x.dtype.matches_code(DataTypeCode.INT, DataTypeCode.UINT):
         x = te.compute(x.shape, lambda *i: x(*i).astype("float32"))
     return te.compute(x.shape, lambda *i: te.rsqrt(x(*i)))
 
