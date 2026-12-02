@@ -5102,6 +5102,27 @@ class GroupNormalization(OnnxOpConverter):
         return output
 
 
+def _reduce_extremum(data, axes, keepdims, reduce):
+    ty = data.ty
+    if ty.dtype != "bool":
+        return reduce(data, axes, keepdims)
+
+    data = relax.op.astype(data, "uint8")
+    if ty.ndim > 0:
+        pad_width = [0] * (2 * ty.ndim)
+        reduced_axes = range(ty.ndim) if axes is None else axes
+        for axis in reduced_axes:
+            if not -ty.ndim <= axis < ty.ndim:
+                continue
+            extent = ty.shape[axis] if ty.shape is not None else None
+            if not isinstance(extent, tvm_tirx.ir.IntImm) or extent.value == 0:
+                pad_width[2 * (axis % ty.ndim) + 1] = 1
+        if any(pad_width):
+            # Keep possibly empty reductions nonempty by padding with the identity.
+            data = relax.op.nn.pad(data, pad_width, pad_value=int(reduce is relax.op.min))
+    return relax.op.astype(reduce(data, axes, keepdims), "bool")
+
+
 class ReduceMax(OnnxOpConverter):
     """Converts an onnx ReduceMax node into an equivalent Relax expression."""
 
@@ -5127,15 +5148,9 @@ class ReduceMax(OnnxOpConverter):
             )
             axes = axes_const.value.numpy().tolist()
 
-        # If axes is empty and noop_with_empty_axes is False, reduce all dims
-        if not axes and not noop_with_empty_axes:
-            return relax.op.max(data, None, keepdims)
-        # If axes is empty and noop_with_empty_axes is True, return input unchanged
-        elif not axes and noop_with_empty_axes:
+        if not axes and noop_with_empty_axes:
             return data
-        # Otherwise reduce over specified axes
-        else:
-            return relax.op.max(data, axes, keepdims)
+        return _reduce_extremum(data, axes or None, keepdims, relax.op.max)
 
 
 class ReduceMin(OnnxOpConverter):
@@ -5163,15 +5178,9 @@ class ReduceMin(OnnxOpConverter):
             )
             axes = axes_const.value.numpy().tolist()
 
-        # If axes is empty and noop_with_empty_axes is False, reduce all dims
-        if not axes and not noop_with_empty_axes:
-            return relax.op.min(data, None, keepdims)
-        # If axes is empty and noop_with_empty_axes is True, return input unchanged
-        elif not axes and noop_with_empty_axes:
+        if not axes and noop_with_empty_axes:
             return data
-        # Otherwise reduce over specified axes
-        else:
-            return relax.op.min(data, axes, keepdims)
+        return _reduce_extremum(data, axes or None, keepdims, relax.op.min)
 
 
 class ReduceSum(OnnxOpConverter):
