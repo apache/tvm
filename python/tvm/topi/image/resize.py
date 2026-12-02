@@ -163,10 +163,12 @@ def get_inx(
     elif coordinate_transformation_mode == "tf_half_pixel_for_nn":
         in_x = (x + 0.5) * scale_x
     elif coordinate_transformation_mode == "tf_crop_and_resize":
+        # Both branches are built eagerly, even for a unit output extent.
+        denominator = te.max(target_width - 1, 1)
         in_x = te.if_then_else(
             target_width > 1,
             start_x * (image_width - 1)
-            + x * (end_x - start_x) * (image_width - 1).astype("float") / (target_width - 1),
+            + x * (end_x - start_x) * (image_width - 1).astype("float") / denominator,
             0.5 * (start_x + end_x) * (image_width - 1),
         )
     else:
