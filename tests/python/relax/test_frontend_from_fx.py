@@ -1665,6 +1665,237 @@ def test_adaptive_avgpool3d():
     verify_model(AdaptiveAvgPool3d1(), input_info, {}, expected1)
 
 
+def test_adaptive_avgpool1d_unbatched():
+    input_info = [([3, 16], "float32")]
+
+    class AdaptiveAvgPool1dScaleMod(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.pool = torch.nn.AdaptiveAvgPool1d(8)
+
+        def forward(self, input):
+            return self.pool(input) * 2.0
+
+    class AdaptiveAvgPool1dScaleFunc(torch.nn.Module):
+        def forward(self, input):
+            return torch.nn.functional.adaptive_avg_pool1d(input, 8) * 2.0
+
+    @tvm_tirx.script.ir_module
+    class expected_scale:
+        @R.function
+        def main(input_1: R.Tensor((3, 16), dtype="float32")) -> R.Tensor((3, 8), dtype="float32"):
+            with R.dataflow():
+                lv: R.Tensor((1, 3, 16), dtype="float32") = R.expand_dims(input_1, axis=[0])
+                lv1: R.Tensor((1, 3, 8), dtype="float32") = R.nn.adaptive_avg_pool1d(
+                    lv, output_size=[8], layout="NCW", out_layout="NCW"
+                )
+                lv2: R.Tensor((3, 8), dtype="float32") = R.squeeze(lv1, axis=[0])
+                lv3: R.Tensor((3, 8), dtype="float32") = R.multiply(lv2, R.const(2.0, "float32"))
+                gv: R.Tensor((3, 8), dtype="float32") = lv3
+                R.output(gv)
+            return gv
+
+    verify_model(AdaptiveAvgPool1dScaleMod(), input_info, {}, expected_scale)
+    verify_model(AdaptiveAvgPool1dScaleFunc(), input_info, {}, expected_scale)
+
+    class AdaptiveAvgPool1dMaxMod(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.pool = torch.nn.AdaptiveAvgPool1d(8)
+
+        def forward(self, x, y):
+            return torch.max(self.pool(x), self.pool(y))
+
+    class AdaptiveAvgPool1dMaxFunc(torch.nn.Module):
+        def forward(self, x, y):
+            return torch.max(
+                torch.nn.functional.adaptive_avg_pool1d(x, 8),
+                torch.nn.functional.adaptive_avg_pool1d(y, 8),
+            )
+
+    @tvm_tirx.script.ir_module
+    class expected_max:
+        @R.function
+        def main(
+            x: R.Tensor((3, 16), dtype="float32"),
+            y: R.Tensor((3, 16), dtype="float32"),
+        ) -> R.Tensor((3, 8), dtype="float32"):
+            with R.dataflow():
+                lv: R.Tensor((1, 3, 16), dtype="float32") = R.expand_dims(x, axis=[0])
+                lv1: R.Tensor((1, 3, 8), dtype="float32") = R.nn.adaptive_avg_pool1d(
+                    lv, output_size=[8], layout="NCW", out_layout="NCW"
+                )
+                lv2: R.Tensor((3, 8), dtype="float32") = R.squeeze(lv1, axis=[0])
+                lv3: R.Tensor((1, 3, 16), dtype="float32") = R.expand_dims(y, axis=[0])
+                lv4: R.Tensor((1, 3, 8), dtype="float32") = R.nn.adaptive_avg_pool1d(
+                    lv3, output_size=[8], layout="NCW", out_layout="NCW"
+                )
+                lv5: R.Tensor((3, 8), dtype="float32") = R.squeeze(lv4, axis=[0])
+                lv6: R.Tensor((3, 8), dtype="float32") = R.maximum(lv2, lv5)
+                gv: R.Tensor((3, 8), dtype="float32") = lv6
+                R.output(gv)
+            return gv
+
+    verify_model(AdaptiveAvgPool1dMaxMod(), input_info * 2, {}, expected_max)
+    verify_model(AdaptiveAvgPool1dMaxFunc(), input_info * 2, {}, expected_max)
+
+
+def test_adaptive_avgpool2d_unbatched():
+    input_info = [([3, 10, 10], "float32")]
+
+    class AdaptiveAvgPool2dScaleMod(Module):
+        def __init__(self):
+            super().__init__()
+            self.pool = torch.nn.AdaptiveAvgPool2d([5, 5])
+
+        def forward(self, input):
+            return self.pool(input) * 2.0
+
+    class AdaptiveAvgPool2dScaleFunc(Module):
+        def forward(self, input):
+            return torch.nn.functional.adaptive_avg_pool2d(input, [5, 5]) * 2.0
+
+    @tvm_tirx.script.ir_module
+    class expected_scale:
+        @R.function
+        def main(input_1: R.Tensor((3, 10, 10), dtype="float32")) -> R.Tensor(
+            (3, 5, 5), dtype="float32"
+        ):
+            with R.dataflow():
+                lv: R.Tensor((1, 3, 10, 10), dtype="float32") = R.expand_dims(input_1, axis=[0])
+                lv1: R.Tensor((1, 3, 5, 5), dtype="float32") = R.nn.adaptive_avg_pool2d(
+                    lv, output_size=[5, 5], layout="NCHW", out_layout="NCHW"
+                )
+                lv2: R.Tensor((3, 5, 5), dtype="float32") = R.squeeze(lv1, axis=[0])
+                lv3: R.Tensor((3, 5, 5), dtype="float32") = R.multiply(lv2, R.const(2.0, "float32"))
+                gv: R.Tensor((3, 5, 5), dtype="float32") = lv3
+                R.output(gv)
+            return gv
+
+    verify_model(AdaptiveAvgPool2dScaleMod(), input_info, {}, expected_scale)
+    verify_model(AdaptiveAvgPool2dScaleFunc(), input_info, {}, expected_scale)
+
+    class AdaptiveAvgPool2dMaxMod(Module):
+        def __init__(self):
+            super().__init__()
+            self.pool = torch.nn.AdaptiveAvgPool2d([5, 5])
+
+        def forward(self, x, y):
+            return torch.max(self.pool(x), self.pool(y))
+
+    class AdaptiveAvgPool2dMaxFunc(Module):
+        def forward(self, x, y):
+            return torch.max(
+                torch.nn.functional.adaptive_avg_pool2d(x, [5, 5]),
+                torch.nn.functional.adaptive_avg_pool2d(y, [5, 5]),
+            )
+
+    @tvm_tirx.script.ir_module
+    class expected_max:
+        @R.function
+        def main(
+            x: R.Tensor((3, 10, 10), dtype="float32"),
+            y: R.Tensor((3, 10, 10), dtype="float32"),
+        ) -> R.Tensor((3, 5, 5), dtype="float32"):
+            with R.dataflow():
+                lv: R.Tensor((1, 3, 10, 10), dtype="float32") = R.expand_dims(x, axis=[0])
+                lv1: R.Tensor((1, 3, 5, 5), dtype="float32") = R.nn.adaptive_avg_pool2d(
+                    lv, output_size=[5, 5], layout="NCHW", out_layout="NCHW"
+                )
+                lv2: R.Tensor((3, 5, 5), dtype="float32") = R.squeeze(lv1, axis=[0])
+                lv3: R.Tensor((1, 3, 10, 10), dtype="float32") = R.expand_dims(y, axis=[0])
+                lv4: R.Tensor((1, 3, 5, 5), dtype="float32") = R.nn.adaptive_avg_pool2d(
+                    lv3, output_size=[5, 5], layout="NCHW", out_layout="NCHW"
+                )
+                lv5: R.Tensor((3, 5, 5), dtype="float32") = R.squeeze(lv4, axis=[0])
+                lv6: R.Tensor((3, 5, 5), dtype="float32") = R.maximum(lv2, lv5)
+                gv: R.Tensor((3, 5, 5), dtype="float32") = lv6
+                R.output(gv)
+            return gv
+
+    verify_model(AdaptiveAvgPool2dMaxMod(), input_info * 2, {}, expected_max)
+    verify_model(AdaptiveAvgPool2dMaxFunc(), input_info * 2, {}, expected_max)
+
+
+def test_adaptive_avgpool3d_unbatched():
+    input_info = [([3, 8, 8, 8], "float32")]
+
+    class AdaptiveAvgPool3dScaleMod(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.pool = torch.nn.AdaptiveAvgPool3d((4, 4, 4))
+
+        def forward(self, input):
+            return self.pool(input) * 2.0
+
+    class AdaptiveAvgPool3dScaleFunc(torch.nn.Module):
+        def forward(self, input):
+            return torch.nn.functional.adaptive_avg_pool3d(input, (4, 4, 4)) * 2.0
+
+    @tvm_tirx.script.ir_module
+    class expected_scale:
+        @R.function
+        def main(input_1: R.Tensor((3, 8, 8, 8), dtype="float32")) -> R.Tensor(
+            (3, 4, 4, 4), dtype="float32"
+        ):
+            with R.dataflow():
+                lv: R.Tensor((1, 3, 8, 8, 8), dtype="float32") = R.expand_dims(input_1, axis=[0])
+                lv1: R.Tensor((1, 3, 4, 4, 4), dtype="float32") = R.nn.adaptive_avg_pool3d(
+                    lv, output_size=[4, 4, 4], layout="NCDHW", out_layout="NCDHW"
+                )
+                lv2: R.Tensor((3, 4, 4, 4), dtype="float32") = R.squeeze(lv1, axis=[0])
+                lv3: R.Tensor((3, 4, 4, 4), dtype="float32") = R.multiply(
+                    lv2, R.const(2.0, "float32")
+                )
+                gv: R.Tensor((3, 4, 4, 4), dtype="float32") = lv3
+                R.output(gv)
+            return gv
+
+    verify_model(AdaptiveAvgPool3dScaleMod(), input_info, {}, expected_scale)
+    verify_model(AdaptiveAvgPool3dScaleFunc(), input_info, {}, expected_scale)
+
+    class AdaptiveAvgPool3dMaxMod(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.pool = torch.nn.AdaptiveAvgPool3d((4, 4, 4))
+
+        def forward(self, x, y):
+            return torch.max(self.pool(x), self.pool(y))
+
+    class AdaptiveAvgPool3dMaxFunc(torch.nn.Module):
+        def forward(self, x, y):
+            return torch.max(
+                torch.nn.functional.adaptive_avg_pool3d(x, (4, 4, 4)),
+                torch.nn.functional.adaptive_avg_pool3d(y, (4, 4, 4)),
+            )
+
+    @tvm_tirx.script.ir_module
+    class expected_max:
+        @R.function
+        def main(
+            x: R.Tensor((3, 8, 8, 8), dtype="float32"),
+            y: R.Tensor((3, 8, 8, 8), dtype="float32"),
+        ) -> R.Tensor((3, 4, 4, 4), dtype="float32"):
+            with R.dataflow():
+                lv: R.Tensor((1, 3, 8, 8, 8), dtype="float32") = R.expand_dims(x, axis=[0])
+                lv1: R.Tensor((1, 3, 4, 4, 4), dtype="float32") = R.nn.adaptive_avg_pool3d(
+                    lv, output_size=[4, 4, 4], layout="NCDHW", out_layout="NCDHW"
+                )
+                lv2: R.Tensor((3, 4, 4, 4), dtype="float32") = R.squeeze(lv1, axis=[0])
+                lv3: R.Tensor((1, 3, 8, 8, 8), dtype="float32") = R.expand_dims(y, axis=[0])
+                lv4: R.Tensor((1, 3, 4, 4, 4), dtype="float32") = R.nn.adaptive_avg_pool3d(
+                    lv3, output_size=[4, 4, 4], layout="NCDHW", out_layout="NCDHW"
+                )
+                lv5: R.Tensor((3, 4, 4, 4), dtype="float32") = R.squeeze(lv4, axis=[0])
+                lv6: R.Tensor((3, 4, 4, 4), dtype="float32") = R.maximum(lv2, lv5)
+                gv: R.Tensor((3, 4, 4, 4), dtype="float32") = lv6
+                R.output(gv)
+            return gv
+
+    verify_model(AdaptiveAvgPool3dMaxMod(), input_info * 2, {}, expected_max)
+    verify_model(AdaptiveAvgPool3dMaxFunc(), input_info * 2, {}, expected_max)
+
+
 def test_flatten():
     input_info = [([1, 3, 10, 10], "float32")]
 
