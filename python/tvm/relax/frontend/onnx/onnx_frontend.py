@@ -3749,6 +3749,10 @@ class Expand(OnnxOpConverter):
                                 f"the same value or one of them to be 1."
                             )
                         # For dynamic shapes, let broadcast_to handle it
+                elif isinstance(data_shape[i], tvm_tirx.ir.IntImm) and data_shape[i].value != 1:
+                    # A symbolic target can be one at runtime, in which case it
+                    # must preserve the non-unit input extent.
+                    target_shape[i] = tirx.Select(s == 1, data_shape[i], s)
             if target_shape == data_shape and len(target_shape) == data_ndim:
                 return data
             return relax.op.broadcast_to(data, relax.ShapeExpr(target_shape))
