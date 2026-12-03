@@ -7684,6 +7684,42 @@ def test_topk(axis: int, largest: int):
     check_correctness(model, check_dtypes=True)
 
 
+@pytest.mark.parametrize("use_local_function", [False, True])
+def test_onnx_local_function_named_add(use_local_function):
+    domain = "example.local"
+    opsets = [helper.make_opsetid("", 18)]
+    functions = []
+    if use_local_function:
+        functions.append(
+            helper.make_function(
+                domain,
+                "Add",
+                ["A", "B"],
+                ["C"],
+                [helper.make_node("Sub", ["A", "B"], ["C"])],
+                opsets,
+            )
+        )
+        opsets = [*opsets, helper.make_opsetid(domain, 1)]
+
+    graph = helper.make_graph(
+        [
+            helper.make_node("Add", ["a", "b"], ["builtin"]),
+            helper.make_node(
+                "Add", ["a", "b"], ["result"], domain=domain if use_local_function else ""
+            ),
+        ],
+        "local_add",
+        [helper.make_tensor_value_info(n, TensorProto.FLOAT, [2]) for n in ("a", "b")],
+        [helper.make_tensor_value_info(n, TensorProto.FLOAT, [2]) for n in ("builtin", "result")],
+    )
+    model = helper.make_model(graph, opset_imports=opsets, functions=functions, ir_version=10)
+    original = model.SerializeToString()
+    inputs = {"a": np.array([18, 10], dtype="float32"), "b": np.array([3, 7], dtype="float32")}
+    check_correctness(model, inputs=inputs, opset=18, ir_version=10)
+    assert model.SerializeToString() == original
+
+
 def test_expand():
     def _assert_expand_ir(name, input_shape, target_shape, output_shape, expected):
         shape_array = np.array(target_shape)
