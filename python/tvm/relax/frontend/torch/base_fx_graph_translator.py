@@ -2081,6 +2081,35 @@ class BaseFXGraphImporter(metaclass=abc.ABCMeta):
         condition = self.env[node.args[0]]
         x = self.env[node.args[1]]
         y = self.env[node.args[2]]
+        x_si = getattr(x, "ty", None)
+        y_si = getattr(y, "ty", None)
+        if (
+            isinstance(x_si, relax.TensorType)
+            and isinstance(y_si, relax.TensorType)
+            and x_si.dtype is not None
+            and y_si.dtype is not None
+            and x_si.dtype != y_si.dtype
+        ):
+            import torch  # type: ignore
+
+            x_torch = getattr(torch, str(x_si.dtype), None)
+            y_torch = getattr(torch, str(y_si.dtype), None)
+            if isinstance(x_torch, torch.dtype) and isinstance(y_torch, torch.dtype):
+                if x_si.ndim >= 0 and y_si.ndim >= 0:
+                    x_meta = torch.empty(
+                        () if x_si.ndim == 0 else (1,), dtype=x_torch, device="meta"
+                    )
+                    y_meta = torch.empty(
+                        () if y_si.ndim == 0 else (1,), dtype=y_torch, device="meta"
+                    )
+                    promoted = torch.result_type(x_meta, y_meta)
+                else:
+                    promoted = torch.promote_types(x_torch, y_torch)
+                target_dtype = self._convert_data_type(promoted)
+                if x_si.dtype != target_dtype:
+                    x = self.block_builder.emit(relax.op.astype(x, target_dtype))
+                if y_si.dtype != target_dtype:
+                    y = self.block_builder.emit(relax.op.astype(y, target_dtype))
         return self.block_builder.emit(relax.op.where(condition, x, y))
 
     def _bucketize(self, node: fx.Node) -> relax.Var:

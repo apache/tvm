@@ -7660,6 +7660,132 @@ def test_where():
     verify_model(Where(), (condition, x, y), {}, Expected)
 
 
+@pytest.mark.parametrize(
+    "x_dtype, y_dtype",
+    [
+        (torch.int64, torch.float32),
+        (torch.float32, torch.int64),
+        (torch.bool, torch.float32),
+        (torch.float32, torch.bool),
+        (torch.uint8, torch.int8),
+        (torch.int8, torch.uint8),
+        (torch.float16, torch.float32),
+        (torch.float32, torch.float16),
+        (torch.int32, torch.int64),
+        (torch.int64, torch.int32),
+        (torch.int32, torch.float64),
+        (torch.float64, torch.int32),
+    ],
+)
+def test_where_dtype_promotion_cpu(x_dtype, y_dtype):
+    class Where(Module):
+        def forward(self, condition, x, y):
+            return torch.where(condition, x, y)
+
+    def _make_tensor(dtype, is_first):
+        if dtype == torch.bool:
+            return torch.tensor([True, False, True, False], dtype=torch.bool)
+        if dtype == torch.uint8:
+            vals = [1, 2, 200, 4] if is_first else [5, 10, 15, 250]
+            return torch.tensor(vals, dtype=dtype)
+        if dtype.is_floating_point:
+            vals = [1.25, -2.5, 3.5, 0.5] if is_first else [0.5, 1.5, -4.25, 2.0]
+            return torch.tensor(vals, dtype=dtype)
+        vals = [1, -2, 3, 4] if is_first else [-5, 6, -7, 8]
+        return torch.tensor(vals, dtype=dtype)
+
+    condition = torch.tensor([True, False, True, False], dtype=torch.bool)
+    x = _make_tensor(x_dtype, True)
+    y = _make_tensor(y_dtype, False)
+
+    model = Where()
+    with torch.no_grad():
+        expected_np = model(condition, x, y).numpy()
+
+    ep = export(model, args=(condition, x, y))
+    mod = from_exported_program(ep)
+    ex = tvm.compile(mod, target="llvm")
+    vm = relax.VirtualMachine(ex, tvm_tirx.cpu())
+    tvm_out = vm["main"](*[tvm_tirx.runtime.tensor(t.numpy()) for t in (condition, x, y)])
+    tvm_out_np = tvm_out[0].numpy()
+
+    assert tvm_out_np.dtype == expected_np.dtype
+    tvm_tirx.testing.assert_allclose(tvm_out_np, expected_np)
+
+
+@pytest.mark.parametrize(
+    "x_shape, x_dtype, y_shape, y_dtype",
+    [
+        ((4,), torch.float32, (), torch.float64),
+        ((), torch.float64, (4,), torch.float32),
+        ((4,), torch.int32, (), torch.int64),
+        ((), torch.int64, (4,), torch.int32),
+        ((4,), torch.float16, (), torch.float32),
+        ((), torch.float32, (4,), torch.float16),
+        ((4,), torch.int32, (), torch.float64),
+    ],
+)
+def test_where_rank_aware_dtype_promotion_cpu(x_shape, x_dtype, y_shape, y_dtype):
+    class Where(Module):
+        def forward(self, condition, x, y):
+            return torch.where(condition, x, y)
+
+    condition = torch.tensor([True, False, True, False], dtype=torch.bool)
+    x = (
+        torch.tensor(3.5 if x_dtype.is_floating_point else 3, dtype=x_dtype)
+        if x_shape == ()
+        else torch.tensor(
+            [1.25, -2.5, 3.5, 0.5] if x_dtype.is_floating_point else [1, -2, 3, 4],
+            dtype=x_dtype,
+        )
+    )
+    y = (
+        torch.tensor(2.25 if y_dtype.is_floating_point else 7, dtype=y_dtype)
+        if y_shape == ()
+        else torch.tensor(
+            [0.5, 1.5, -4.25, 2.0] if y_dtype.is_floating_point else [-5, 6, -7, 8],
+            dtype=y_dtype,
+        )
+    )
+
+    model = Where()
+    with torch.no_grad():
+        expected_np = model(condition, x, y).numpy()
+
+    ep = export(model, args=(condition, x, y))
+    mod = from_exported_program(ep)
+    ex = tvm.compile(mod, target="llvm")
+    vm = relax.VirtualMachine(ex, tvm_tirx.cpu())
+    tvm_out = vm["main"](*[tvm_tirx.runtime.tensor(t.numpy()) for t in (condition, x, y)])
+    tvm_out_np = tvm_out[0].numpy()
+
+    assert tvm_out_np.dtype == expected_np.dtype
+    tvm_tirx.testing.assert_allclose(tvm_out_np, expected_np)
+
+
+def test_where_select_scatter_mixed_dtype():
+    class SelectScatter(Module):
+        def forward(self, x, src):
+            return torch.select_scatter(x, src, 0, 1)
+
+    x = torch.tensor([[0.5, 1.5, 2.5], [3.5, 4.5, 5.5]], dtype=torch.float32)
+    src = torch.tensor([10, 20, 30], dtype=torch.int64)
+
+    model = SelectScatter()
+    with torch.no_grad():
+        expected_np = model(x, src).numpy()
+
+    ep = export(model, args=(x, src))
+    mod = from_exported_program(ep)
+    ex = tvm.compile(mod, target="llvm")
+    vm = relax.VirtualMachine(ex, tvm_tirx.cpu())
+    tvm_out = vm["main"](tvm_tirx.runtime.tensor(x.numpy()), tvm_tirx.runtime.tensor(src.numpy()))
+    tvm_out_np = tvm_out[0].numpy()
+
+    assert tvm_out_np.dtype == expected_np.dtype
+    tvm_tirx.testing.assert_allclose(tvm_out_np, expected_np)
+
+
 def test_bucketize():
     class Bucketize(Module):
         def forward(self, input_tensor, boundaries):
