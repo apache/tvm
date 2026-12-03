@@ -7806,6 +7806,30 @@ def test_expand():
     )
 
 
+@pytest.mark.parametrize("target_height, symbolic", [(1, False), (1, True), (3, True)])
+def test_expand_preserves_input_extent_with_symbolic_target(target_height, symbolic):
+    graph = helper.make_graph(
+        [
+            helper.make_node("Shape", ["z"], ["target"]),
+            helper.make_node("Expand", ["x", "target"], ["y"]),
+        ],
+        "expand_symbolic_target",
+        [
+            helper.make_tensor_value_info("x", TensorProto.FLOAT, [3, 1]),
+            helper.make_tensor_value_info(
+                "z", TensorProto.FLOAT, ["height" if symbolic else target_height, 2]
+            ),
+        ],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT, [3, 2])],
+    )
+    model = helper.make_model(graph)
+    inputs = {
+        "x": np.arange(1, 4, dtype="float32").reshape(3, 1),
+        "z": np.zeros((target_height, 2), dtype="float32"),
+    }
+    check_correctness(model, inputs=inputs, opset=13)
+
+
 def test_expand_incompatible_broadcasting():
     """
     This test case reproduces the error where input tensor shape at dim 1 is 25
