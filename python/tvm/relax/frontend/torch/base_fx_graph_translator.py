@@ -248,13 +248,12 @@ class BaseFXGraphImporter(metaclass=abc.ABCMeta):
         return x
 
     @staticmethod
-    def _promote_common_dtype(lhs_dtype: str | None, rhs_dtype: str | None) -> str | None:
-        """Return the promoted dtype following PyTorch rules, or None if unsupported."""
+    def _promote_common_dtype(*dtypes: str | None) -> str | None:
+        """Return the common PyTorch dtype, or None if promotion is unnecessary or unsupported."""
         import torch  # type: ignore
 
-        lhs_dtype = None if lhs_dtype is None else str(lhs_dtype)
-        rhs_dtype = None if rhs_dtype is None else str(rhs_dtype)
-        if lhs_dtype is None or rhs_dtype is None or lhs_dtype == rhs_dtype:
+        dtype_names = [str(dtype) for dtype in dtypes]
+        if len(set(dtype_names)) <= 1:
             return None
 
         tvm_to_torch = {
@@ -266,17 +265,19 @@ class BaseFXGraphImporter(metaclass=abc.ABCMeta):
             "int32": torch.int32,
             "int16": torch.int16,
             "int8": torch.int8,
+            "uint64": torch.uint64,
+            "uint32": torch.uint32,
+            "uint16": torch.uint16,
             "uint8": torch.uint8,
             "bool": torch.bool,
         }
         torch_to_tvm = {v: k for k, v in tvm_to_torch.items()}
 
-        lhs_torch = tvm_to_torch.get(lhs_dtype)
-        rhs_torch = tvm_to_torch.get(rhs_dtype)
-        if lhs_torch is None or rhs_torch is None:
+        torch_dtypes = [tvm_to_torch.get(name) for name in dtype_names]
+        if None in torch_dtypes:
             return None
 
-        promoted = torch.promote_types(lhs_torch, rhs_torch)
+        promoted = reduce(torch.promote_types, torch_dtypes)
         return torch_to_tvm.get(promoted, None)
 
     @staticmethod
@@ -2111,8 +2112,16 @@ class BaseFXGraphImporter(metaclass=abc.ABCMeta):
 
     def _cat(self, node: fx.Node) -> relax.Var:
         args = self.retrieve_args(node)
+        tensors = args[0]
         axis = args[1] if len(node.args) > 1 else node.kwargs.get("dim", 0)
-        return self.block_builder.emit(relax.op.concat(args[0], axis=axis))
+        if isinstance(tensors, list | tuple):
+            dtype = self._promote_common_dtype(*(x.ty.dtype for x in tensors))
+            if dtype is not None:
+                tensors = [
+                    self.block_builder.emit(relax.op.astype(x, dtype)) if x.ty.dtype != dtype else x
+                    for x in tensors
+                ]
+        return self.block_builder.emit(relax.op.concat(tensors, axis=axis))
 
     def _chunk(self, node: fx.Node) -> relax.Var:
         x = self.env[node.args[0]]

@@ -5017,6 +5017,31 @@ def test_cat():
     verify_model(Cat1(), example_args, {}, Expected2)
 
 
+@pytest.mark.skipif(not device_enabled("llvm"), reason="llvm not enabled")
+@pytest.mark.parametrize(
+    "dtypes",
+    [
+        (torch.int64, torch.bool),
+        (torch.int64, torch.float32),
+        (torch.uint16, torch.float32),
+        (torch.bool, torch.int64, torch.float32),
+    ],
+)
+def test_cat_mixed_dtypes(dtypes):
+    class Cat(Module):
+        def forward(self, *inputs):
+            return torch.cat(inputs, dim=1)
+
+    inputs = tuple(torch.tensor([[0], [2]], dtype=dtype) for dtype in dtypes)
+    expected = Cat()(*inputs).numpy()
+    mod = from_exported_program(export(Cat(), args=inputs))
+    executable = relax.build(mod, tvm_tirx.target.Target("llvm"))
+    vm = relax.VirtualMachine(executable, tvm_tirx.cpu())
+    actual = vm["main"](*(tvm_tirx.runtime.tensor(x.numpy()) for x in inputs))[0].numpy()
+    assert actual.dtype == expected.dtype
+    np.testing.assert_array_equal(actual, expected)
+
+
 def test_cumsum():
     class Cumsum(Module):
         def forward(self, input):
