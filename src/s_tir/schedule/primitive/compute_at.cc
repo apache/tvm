@@ -863,6 +863,16 @@ void ComputeAtOrReverseComputeAtImpl(ScheduleState self, const StmtSRef& block_s
       /*producer_srefs=*/producer_srefs,
       /*consumer_srefs=*/consumer_srefs, /*block2realize=*/&block2realize,
       /*index=*/index);
+  // Check condition 6): in reverse-compute-at, no consumer outside the loop may execute before it.
+  // This is implied by the producer check when the block has producers, but not otherwise.
+  if (!is_compute_at && !consumer_srefs.empty()) {
+    std::vector<SBlock> consumers_before_loop =
+        FindConsumersBeforeLoop(scope_root->body, loop, consumer_srefs);
+    if (!consumers_before_loop.empty()) {
+      throw MakeScheduleError<ConsumerBeforeLoopError>(self->mod, ffi::GetRef<SBlock>(block),
+                                                       consumers_before_loop);
+    }
+  }
   // Step 4. Calculate the region provided by a single execution instance of `block`,
   // as well as the region required by dependent blocks under `loop`.
   // Here is the definition of `provide` and `require`:
