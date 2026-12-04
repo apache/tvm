@@ -16,6 +16,11 @@
 # under the License.
 """Broadcast operators"""
 
+import tvm_ffi
+
+from tvm import te
+from tvm_tirx import ir, tirx
+
 from . import cpp as _cpp
 
 
@@ -37,7 +42,23 @@ def broadcast_to(data, shape):
     -------
     ret : tvm.te.Tensor
     """
-    return _cpp.broadcast_to(data, shape)
+    output = _cpp.broadcast_to(data, shape)
+    offset = len(output.shape) - len(data.shape)
+    if all(
+        isinstance(dim, ir.IntImm) or tvm_ffi.structural_equal(dim, output.shape[offset + i])
+        for i, dim in enumerate(data.shape)
+    ):
+        return output
+
+    def compute(*indices):
+        input_indices = [
+            tirx.if_then_else(dim == 1, 0, indices[offset + i]) for i, dim in enumerate(data.shape)
+        ]
+        return data[tuple(input_indices)]
+
+    # A symbolic input extent may be one at runtime, even when it cannot
+    # be proven to be a singleton while constructing the broadcast.
+    return te.compute(output.shape, compute, name=output.op.name, tag=output.op.tag)
 
 
 def add(lhs, rhs):
