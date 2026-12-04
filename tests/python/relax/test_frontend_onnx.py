@@ -14563,8 +14563,10 @@ def test_split_to_sequence_keepdims_ignored_when_split_provided():
 def test_split_to_sequence_uneven_last_chunk():
     """Spec: last chunk may be smaller if dim is not divisible by scalar split."""
 
-    def verify_split_to_sequence_uneven_last_chunk(axis: int, shape: list[int], expected):
-        split_node = make_constant_node("split", TensorProto.INT64, (), [2])
+    def verify_split_to_sequence_uneven_last_chunk(
+        axis: int, shape: list[int], chunk_size: int, expected
+    ):
+        split_node = make_constant_node("split", TensorProto.INT64, (), [chunk_size])
         split_to_seq_node = helper.make_node(
             "SplitToSequence", ["data", "split"], ["output"], axis=axis, keepdims=1
         )
@@ -14594,7 +14596,7 @@ def test_split_to_sequence_uneven_last_chunk():
                     R.Tensor((2, 4), dtype="float32"),
                     R.Tensor((2, 4), dtype="float32"),
                     R.Tensor((1, 4), dtype="float32"),
-                ) = R.split(data, indices_or_sections=3, axis=0)
+                ) = R.split(data, indices_or_sections=[2, 4], axis=0)
                 R.output(gv)
             return gv
 
@@ -14602,24 +14604,22 @@ def test_split_to_sequence_uneven_last_chunk():
     class ExpectedUnevenAxis1:
         @R.function
         def main(
-            data: R.Tensor((3, 5), dtype="float32"),
+            data: R.Tensor((3, 6), dtype="float32"),
         ) -> R.Tuple(
+            R.Tensor((3, 4), dtype="float32"),
             R.Tensor((3, 2), dtype="float32"),
-            R.Tensor((3, 2), dtype="float32"),
-            R.Tensor((3, 1), dtype="float32"),
         ):
             R.func_attr({"num_input": 1})
             with R.dataflow():
                 gv: R.Tuple(
+                    R.Tensor((3, 4), dtype="float32"),
                     R.Tensor((3, 2), dtype="float32"),
-                    R.Tensor((3, 2), dtype="float32"),
-                    R.Tensor((3, 1), dtype="float32"),
-                ) = R.split(data, indices_or_sections=3, axis=1)
+                ) = R.split(data, indices_or_sections=[4], axis=1)
                 R.output(gv)
             return gv
 
-    verify_split_to_sequence_uneven_last_chunk(0, [5, 4], ExpectedUnevenAxis0)
-    verify_split_to_sequence_uneven_last_chunk(1, [3, 5], ExpectedUnevenAxis1)
+    verify_split_to_sequence_uneven_last_chunk(1, [3, 6], 4, ExpectedUnevenAxis1)
+    verify_split_to_sequence_uneven_last_chunk(0, [5, 4], 2, ExpectedUnevenAxis0)
 
 
 def test_quantizelinear_singleton_qparams_opset10():
