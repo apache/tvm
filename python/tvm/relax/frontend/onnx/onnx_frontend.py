@@ -444,6 +444,14 @@ class QuantizeLinear(OnnxOpConverter):
 
 
 class DequantizeLinear(OnnxOpConverter):
+    @staticmethod
+    def _dequantize(x, scale, zp, axis, out_dtype):
+        if out_dtype == "float16":
+            # ONNX requires floating overflow, not Relax's saturating fp16 conversion.
+            result = relax.op.dequantize(x, scale, zp, axis=axis, out_dtype="float32")
+            return relax.op.astype(result, out_dtype)
+        return relax.op.dequantize(x, scale, zp, axis=axis, out_dtype=out_dtype)
+
     @classmethod
     def _impl_v10(cls, bb, inputs, attr, params):
         x, scale = inputs[0], inputs[1]
@@ -476,7 +484,7 @@ class DequantizeLinear(OnnxOpConverter):
         out_dtype = scale.ty.dtype.dtype
         if zp is None:
             zp = relax.const(0, x.ty.dtype.dtype)
-        return relax.op.dequantize(x, scale, zp, axis=axis, out_dtype=out_dtype)
+        return cls._dequantize(x, scale, zp, axis, out_dtype)
 
     @classmethod
     def _impl_v21(cls, bb, inputs, attr, params):
@@ -490,7 +498,7 @@ class DequantizeLinear(OnnxOpConverter):
         out_dtype = scale.ty.dtype.dtype
         if zp is None:
             zp = relax.const(0, x.ty.dtype.dtype)
-        return relax.op.dequantize(x, scale, zp, axis=axis, out_dtype=out_dtype)
+        return cls._dequantize(x, scale, zp, axis, out_dtype)
 
     @classmethod
     def _impl_v23(cls, bb, inputs, attr, params):
@@ -505,7 +513,7 @@ class DequantizeLinear(OnnxOpConverter):
         out_dtype = get_type(output_dtype) if output_dtype else scale.ty.dtype.dtype
         if zp is None:
             zp = relax.const(0, x.ty.dtype.dtype)
-        return relax.op.dequantize(x, scale, zp, axis=axis, out_dtype=out_dtype)
+        return cls._dequantize(x, scale, zp, axis, out_dtype)
 
 
 class DynamicQuantizeLinear(OnnxOpConverter):
