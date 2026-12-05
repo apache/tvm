@@ -1955,8 +1955,9 @@ class Elu(OnnxOpConverter):
     @classmethod
     def _impl_v1(cls, bb, inputs, attr, params):
         alpha = float(attr.get("alpha", 1.0))
-        return relax.expr.const(-alpha) * relax.op.nn.relu(
-            relax.expr.const(1.0) - relax.op.exp(inputs[0])
+        dtype = inputs[0].ty.dtype
+        return relax.expr.const(-alpha, dtype) * relax.op.nn.relu(
+            relax.expr.const(1.0, dtype) - relax.op.exp(inputs[0])
         ) + relax.op.nn.relu(inputs[0])
 
 
@@ -1983,8 +1984,10 @@ class Selu(OnnxOpConverter):
     def _impl_v1(cls, bb, inputs, attr, params):
         alpha = attr.get("alpha", 1.67326319217681884765625)
         gamma = attr.get("gamma", 1.05070102214813232421875)
-        return relax.const(gamma) * (
-            relax.const(-alpha) * relax.op.nn.relu(relax.const(1.0) - relax.op.exp(inputs[0]))
+        dtype = inputs[0].ty.dtype
+        return relax.const(gamma, dtype) * (
+            relax.const(-alpha, dtype)
+            * relax.op.nn.relu(relax.const(1.0, dtype) - relax.op.exp(inputs[0]))
             + relax.op.nn.relu(inputs[0])
         )
 
@@ -4628,9 +4631,10 @@ class LocalResponseNormalization(OnnxOpConverter):
         )
         data_squeezed = relax.op.squeeze(data_avgpool, axis=1)
 
-        const_alpha = relax.const(alpha, dtype="float32")
-        const_bias = relax.const(bias, dtype="float32")
-        const_beta = relax.const(beta, dtype="float32")
+        dtype = data.ty.dtype
+        const_alpha = relax.const(alpha, dtype=dtype)
+        const_bias = relax.const(bias, dtype=dtype)
+        const_beta = relax.const(beta, dtype=dtype)
 
         scale = relax.op.multiply(data_squeezed, const_alpha)
         scale = relax.op.add(scale, const_bias)
