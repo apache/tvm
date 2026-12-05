@@ -4150,11 +4150,28 @@ class Resize(OnnxOpConverter):
             sizes = sizes[2:]
         else:
             if isinstance(sizes, tvm_tirx.ir.GenericConst):
-                sizes = sizes.value.numpy().astype("int64").tolist()[2:]
+                sizes = sizes.value.numpy().astype("int64").tolist()
             elif isinstance(sizes, relax.expr.ShapeExpr):
-                sizes = [int(val.value) for val in sizes.values][2:]
+                sizes = [int(val.value) for val in sizes.values]
             else:
                 raise ValueError(f"Type {type(sizes)} for size is currently unsupported.")
+
+            axes = attr.get("axes")
+            if axes is not None:
+                axes = [axis + ndims if axis < 0 else axis for axis in axes]
+                if len(axes) != len(sizes):
+                    raise ValueError("Resize axes and sizes must have the same length.")
+                if len(set(axes)) != len(axes) or any(axis < 0 or axis >= ndims for axis in axes):
+                    raise ValueError("Resize axes must be unique and within the input rank.")
+                if any(axis < 2 for axis in axes):
+                    raise NotImplementedError("Resize sizes with axes only support spatial axes.")
+                if coord_mode == "tf_crop_and_resize":
+                    raise NotImplementedError("Resize with axes-scoped ROI is not supported yet.")
+                full_sizes = list(x.ty.shape)
+                for axis, size in zip(axes, sizes):
+                    full_sizes[axis] = size
+                sizes = full_sizes
+            sizes = sizes[2:]
 
         if use_dynamic_roi:
             return _emit_resize_topi_dynamic_roi(
