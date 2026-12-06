@@ -2089,28 +2089,36 @@ class BaseFXGraphImporter(metaclass=abc.ABCMeta):
                     x = self.block_builder.emit(relax.op.broadcast_to(x, output_shape))
                 if not tvm_ffi.structural_equal(self.shape_of(mask), output_shape):
                     mask = self.block_builder.emit(relax.op.broadcast_to(mask, output_shape))
+        # With an empty mask or an empty source nothing can be scattered, so the result is x.
+        # Returning early also keeps the scan and gather away from zero-length axes.
+        if any(self._static_dim(d) == 0 for d in mask.ty.shape) or any(
+            self._static_dim(d) == 0 for d in source.ty.shape
+        ):
+            return x
         ndim = len(mask.ty.shape)
-        zero = relax.const(0, "int32")
         one = relax.const(1, "int32")
-        # take(mode="fast") does no bounds checking. Positions before the first True
-        # in the mask would index -1; those lanes are discarded by `where`, but the
-        # read itself must stay in bounds, so clamp the index at 0.
+        # mode="clip" keeps every read in bounds. Lanes before the first True get index -1,
+        # and a mask that selects more elements than source holds would index past its end.
+        # torch raises in the second case; the importer cannot, so those lanes read the last
+        # source element instead of out of bounds. Either way `where` discards unselected lanes.
         if ndim == 1:
             index = self.block_builder.emit(relax.op.cumsum(mask, 0, dtype="int32"))
             index = self.block_builder.emit(relax.op.subtract(index, one))
-            index = self.block_builder.emit(relax.op.maximum(index, zero))
             # torch consumes source in flattened order, whatever its rank
             if len(source.ty.shape) != 1:
                 source = self.block_builder.emit(relax.op.reshape(source, [-1]))
-            gathered_source = self.block_builder.emit(relax.op.take(source, index, axis=0))
+            gathered_source = self.block_builder.emit(
+                relax.op.take(source, index, axis=0, mode="clip")
+            )
         else:
             f_mask = self.block_builder.emit(relax.op.reshape(mask, [-1]))
             index = self.block_builder.emit(relax.op.cumsum(f_mask, 0, dtype="int32"))
             index = self.block_builder.emit(relax.op.subtract(index, one))
-            index = self.block_builder.emit(relax.op.maximum(index, zero))
             # torch consumes source in flattened order, whatever its rank
             f_source = self.block_builder.emit(relax.op.reshape(source, [-1]))
-            gathered_source = self.block_builder.emit(relax.op.take(f_source, index, axis=0))
+            gathered_source = self.block_builder.emit(
+                relax.op.take(f_source, index, axis=0, mode="clip")
+            )
             gathered_source = self.block_builder.emit(relax.op.reshape(gathered_source, x.ty.shape))
         return self.block_builder.emit(relax.op.where(mask, gathered_source, x))
 

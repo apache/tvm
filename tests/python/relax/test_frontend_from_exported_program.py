@@ -9241,5 +9241,27 @@ def test_masked_scatter(x_shape, mask_shape, source_shape, leading_false):
     verify_model_numerically(MaskedScatter(), (x, mask, source))
 
 
+@pytest.mark.skipif(not device_enabled("llvm"), reason="llvm not enabled")
+@pytest.mark.parametrize(
+    "x_shape, source_shape",
+    [
+        ((0,), (0,)),  # empty input
+        ((2, 0), (3,)),  # empty N-D input
+        ((4,), (0,)),  # all-False mask, empty source
+        ((2, 2), (0,)),  # all-False mask, empty source, N-D
+    ],
+)
+def test_masked_scatter_empty(x_shape, source_shape):
+    class MaskedScatter(Module):
+        def forward(self, x, mask, source):
+            return x.masked_scatter(mask, source)
+
+    x = torch.randn(*x_shape)
+    # All-False, so torch accepts an empty source and nothing is scattered.
+    mask = torch.zeros(*x_shape, dtype=torch.bool)
+    source = torch.randn(*source_shape)
+    verify_model_numerically(MaskedScatter(), (x, mask, source))
+
+
 if __name__ == "__main__":
     tvm_tirx.testing.main()
