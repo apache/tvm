@@ -9208,10 +9208,7 @@ def test_affine_grid_numerically():
     tvm_tirx.testing.assert_allclose(tvm_output_np, pytorch_output.numpy(), rtol=1e-5, atol=1e-5)
 
 
-if __name__ == "__main__":
-    tvm_tirx.testing.main()
-
-
+@pytest.mark.skipif(not device_enabled("llvm"), reason="llvm not enabled")
 @pytest.mark.parametrize(
     "x_shape, source_shape",
     [
@@ -9238,3 +9235,7 @@ def test_masked_scatter(x_shape, source_shape, leading_false):
     source = torch.randn(*source_shape)
 
     verify_model_numerically(MaskedScatter(), (x, mask, source))
+
+
+if __name__ == "__main__":
+    tvm_tirx.testing.main()
