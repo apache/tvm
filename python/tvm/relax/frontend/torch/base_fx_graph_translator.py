@@ -2079,6 +2079,16 @@ class BaseFXGraphImporter(metaclass=abc.ABCMeta):
 
     def _masked_scatter(self, node: fx.Node) -> relax.Var:
         x, mask, source = self.retrieve_args(node)[:3]
+        # torch broadcasts x and mask to a common shape before it consumes source, so the
+        # prefix sum below has to run on the broadcast mask: each broadcast row then takes
+        # its own source elements instead of reusing the first row's.
+        if not tvm_ffi.structural_equal(self.shape_of(x), self.shape_of(mask)):
+            output_shape = self.block_builder.normalize(relax.op.where(mask, x, x)).ty.shape
+            if output_shape is not None:
+                if not tvm_ffi.structural_equal(self.shape_of(x), output_shape):
+                    x = self.block_builder.emit(relax.op.broadcast_to(x, output_shape))
+                if not tvm_ffi.structural_equal(self.shape_of(mask), output_shape):
+                    mask = self.block_builder.emit(relax.op.broadcast_to(mask, output_shape))
         ndim = len(mask.ty.shape)
         zero = relax.const(0, "int32")
         one = relax.const(1, "int32")
@@ -2099,8 +2109,6 @@ class BaseFXGraphImporter(metaclass=abc.ABCMeta):
             f_source = self.block_builder.emit(relax.op.reshape(source, source_shape))
             gathered_source = self.block_builder.emit(relax.op.take(f_source, index, axis=0))
             gathered_source = self.block_builder.emit(relax.op.reshape(gathered_source, x.ty.shape))
-        if ndim != len(x.ty.shape):
-            mask = self.block_builder.emit(relax.op.broadcast_to(mask, x.ty.shape))
         return self.block_builder.emit(relax.op.where(mask, gathered_source, x))
 
     def _where(self, node: fx.Node) -> relax.Var:

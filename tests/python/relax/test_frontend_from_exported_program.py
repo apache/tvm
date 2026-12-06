@@ -9210,28 +9210,30 @@ def test_affine_grid_numerically():
 
 @pytest.mark.skipif(not device_enabled("llvm"), reason="llvm not enabled")
 @pytest.mark.parametrize(
-    "x_shape, source_shape",
+    "x_shape, mask_shape, source_shape",
     [
-        ((8,), (8,)),  # 1-D mask
-        ((2, 5), (3, 5)),  # source has more rows than the mask selects
-        ((2, 3, 4), (24,)),  # flat source, 3-D mask
-        ((2, 3, 4), (2, 3, 4)),  # source shaped like x
+        ((8,), (8,), (8,)),  # 1-D mask
+        ((2, 5), (2, 5), (3, 5)),  # source has more rows than the mask selects
+        ((2, 3, 4), (2, 3, 4), (24,)),  # flat source, 3-D mask
+        ((2, 3, 4), (2, 3, 4), (2, 3, 4)),  # source shaped like x
+        ((2, 3), (3,), (6,)),  # mask broadcast along rows
+        ((3,), (2, 3), (6,)),  # x broadcast up to the mask shape
     ],
 )
 @pytest.mark.parametrize("leading_false", [False, True])
-def test_masked_scatter(x_shape, source_shape, leading_false):
+def test_masked_scatter(x_shape, mask_shape, source_shape, leading_false):
     class MaskedScatter(Module):
         def forward(self, x, mask, source):
             return x.masked_scatter(mask, source)
 
     torch.manual_seed(0)
     x = torch.randn(*x_shape)
-    mask = torch.rand(*x_shape) > 0.5
-    if leading_false:
-        # No True before position 0, so the cumsum index there is -1 and must be
-        # clamped: take(mode="fast") does not bounds-check.
-        mask.view(-1)[0] = False
-        mask.view(-1)[-1] = True
+    mask = torch.rand(*mask_shape) > 0.5
+    # Pin both ends so the mask always selects something (an all-False mask would make the
+    # test vacuous). With leading_false the first position is False, so its cumsum index is
+    # -1 and must be clamped: take(mode="fast") does not bounds-check.
+    mask.view(-1)[0] = not leading_false
+    mask.view(-1)[-1] = True
     source = torch.randn(*source_shape)
 
     verify_model_numerically(MaskedScatter(), (x, mask, source))
