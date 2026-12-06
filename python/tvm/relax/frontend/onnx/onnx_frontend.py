@@ -2943,11 +2943,11 @@ def _broadcast_shape_dims(ai: int | tirx.Expr, bi: int | tirx.Expr) -> int | tir
     bi_is_expr = isinstance(bi, TvmExpr)
 
     if not ai_is_expr and not bi_is_expr:
-        # Both are constants: unchanged from original
-        if ai == bi or ai == 1 or bi == 1:
-            return max(ai, bi)
-        else:
-            raise ValueError(f"Cannot broadcast {ai} and {bi}")
+        if ai == 1:
+            return bi
+        if ai == bi or bi == 1:
+            return ai
+        raise ValueError(f"Cannot broadcast {ai} and {bi}")
     elif ai_is_expr and bi_is_expr:
         # Both are symbolic: Check if they're the same variable
         # If so, return one of them; otherwise, cannot determine at import time
