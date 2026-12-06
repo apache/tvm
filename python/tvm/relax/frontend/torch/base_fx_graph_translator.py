@@ -2099,14 +2099,17 @@ class BaseFXGraphImporter(metaclass=abc.ABCMeta):
             index = self.block_builder.emit(relax.op.cumsum(mask, 0, dtype="int32"))
             index = self.block_builder.emit(relax.op.subtract(index, one))
             index = self.block_builder.emit(relax.op.maximum(index, zero))
+            # torch consumes source in flattened order, whatever its rank
+            if len(source.ty.shape) != 1:
+                source = self.block_builder.emit(relax.op.reshape(source, [-1]))
             gathered_source = self.block_builder.emit(relax.op.take(source, index, axis=0))
         else:
             f_mask = self.block_builder.emit(relax.op.reshape(mask, [-1]))
             index = self.block_builder.emit(relax.op.cumsum(f_mask, 0, dtype="int32"))
             index = self.block_builder.emit(relax.op.subtract(index, one))
             index = self.block_builder.emit(relax.op.maximum(index, zero))
-            source_shape = [-1] + [s for idx, s in enumerate(source.ty.shape) if idx >= ndim]
-            f_source = self.block_builder.emit(relax.op.reshape(source, source_shape))
+            # torch consumes source in flattened order, whatever its rank
+            f_source = self.block_builder.emit(relax.op.reshape(source, [-1]))
             gathered_source = self.block_builder.emit(relax.op.take(f_source, index, axis=0))
             gathered_source = self.block_builder.emit(relax.op.reshape(gathered_source, x.ty.shape))
         return self.block_builder.emit(relax.op.where(mask, gathered_source, x))

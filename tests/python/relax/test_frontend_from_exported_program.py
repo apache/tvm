@@ -9218,6 +9218,8 @@ def test_affine_grid_numerically():
         ((2, 3, 4), (2, 3, 4), (2, 3, 4)),  # source shaped like x
         ((2, 3), (3,), (6,)),  # mask broadcast along rows
         ((3,), (2, 3), (6,)),  # x broadcast up to the mask shape
+        ((2, 2), (2, 2), (2, 2, 2)),  # ranked source, consumed in flattened order
+        ((4,), (4,), (2, 3)),  # 1-D mask with a 2-D source
     ],
 )
 @pytest.mark.parametrize("leading_false", [False, True])
