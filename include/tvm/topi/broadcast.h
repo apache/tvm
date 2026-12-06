@@ -274,7 +274,17 @@ TOPI_DEFINE_BCAST_OP(floor_divide, {
  *
  * \return The computed log-sum-exp result.
  */
-TOPI_DEFINE_BCAST_OP(log_add_exp, { return tirx::logaddexp(a, b); });
+TOPI_DEFINE_BCAST_OP(log_add_exp, {
+  TVM_FFI_ICHECK(a.ty().MatchesCode(DLDataTypeCode::kDLFloat)) << a;
+  TVM_FFI_ICHECK(b.ty().MatchesCode(DLDataTypeCode::kDLFloat)) << b;
+  // Compute max(a, b) + log(1 + exp(-|a - b|)) so that exp cannot overflow. An underflow
+  // of exp to 0 is harmless, as such a small term is lost in 1 + exp(...) anyway.
+  // The distance is zero when a == b, so that equal infinities do not produce inf - inf = NaN.
+  // It takes the type of a - b, so that mixed float types are promoted as in tirx::logaddexp.
+  PrimExpr diff = a - b;
+  PrimExpr distance = tvm::prim::Select(a == b, prim::MakeConst(diff.ty(), 0), prim::abs(diff));
+  return tvm::max(a, b) + prim::log(1 + prim::exp(-distance));
+});
 
 /*!
  * \fn trunc divide
