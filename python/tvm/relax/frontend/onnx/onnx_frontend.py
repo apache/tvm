@@ -5676,11 +5676,13 @@ class SimplifiedLayerNormalization(OnnxOpConverter):
         epsilon = attr.get("epsilon", 1e-05)
         stash_type = attr.get("stash_type", 1)
 
-        if stash_type != 1:
+        stash_type_map = {1: "float32", 11: "float64"}
+        if stash_type not in stash_type_map:
             raise ValueError(
-                f"SimplifiedLayerNormalization currently only supports stash_type=1 (FLOAT), "
-                f"but got stash_type={stash_type}."
+                "SimplifiedLayerNormalization currently only supports stash_type=1 (FLOAT), "
+                f"or stash_type=11 (DOUBLE), but got stash_type={stash_type}."
             )
+        compute_dtype = stash_type_map[stash_type]
 
         ndim = _get_known_tensor_rank(data)
         if ndim is None:
@@ -5700,14 +5702,8 @@ class SimplifiedLayerNormalization(OnnxOpConverter):
             if tvm_ffi.structural_equal(scale.ty.shape, normalized_shape):
                 decompose_scale = False
             elif len(scale.ty.shape) <= len(normalized_shape):
-                compute_broadcast_shape(scale.ty.shape.values, normalized_shape.values)
                 scale = relax.op.broadcast_to(scale, normalized_shape)
                 decompose_scale = False
-            else:
-                compute_broadcast_shape(scale.ty.shape.values, data.ty.shape.values)
-
-        # stash_type == 1 computes in float32
-        compute_dtype = "float32"
 
         data_compute = (
             data if input_dtype == compute_dtype else relax.op.astype(data, compute_dtype)
@@ -5718,7 +5714,9 @@ class SimplifiedLayerNormalization(OnnxOpConverter):
 
         num_outputs = attr.get("tvm_custom", {}).get("num_outputs", 1)
         full_reduce = len(axes) == ndim
-        use_decomposed = full_reduce or decompose_scale or num_outputs > 1
+        use_decomposed = (
+            full_reduce or decompose_scale or num_outputs > 1 or compute_dtype != "float32"
+        )
 
         if use_decomposed:
             mean_square = relax.op.mean(
@@ -5752,6 +5750,21 @@ class SimplifiedLayerNormalization(OnnxOpConverter):
 class SkipSimplifiedLayerNormalization(OnnxOpConverter):
     """Converts a microsoft contrib SkipSimplifiedLayerNormalization node into a Relax expression."""
 
+    @staticmethod
+    def _refine_1d_param(bb, param, norm_dim, norm_shape):
+        param = bb.normalize(param)
+        if not (isinstance(param.ty, relax.TensorType) and param.ty.ndim == 1):
+            return param
+        if isinstance(param.ty.shape, relax.ShapeExpr):
+            param_dim = param.ty.shape.values[0]
+            if tvm_ffi.structural_equal(param_dim, norm_dim):
+                return param
+            if isinstance(param_dim, tvm_tirx.ir.IntImm) and isinstance(
+                norm_dim, tvm_tirx.ir.IntImm
+            ):
+                return param
+        return bb.match_cast(param, relax.TensorType(norm_shape, param.ty.dtype.dtype))
+
     @classmethod
     def _impl_v1(cls, bb, inputs, attr, params):
         data = inputs[0]
@@ -5771,7 +5784,15 @@ class SkipSimplifiedLayerNormalization(OnnxOpConverter):
             if bias is not None:
                 bias = relax.op.astype(bias, "float32")
 
-        data = relax.op.add(data, skip)
+        data = bb.normalize(relax.op.add(data, skip))
+
+        if isinstance(data.ty.shape, relax.ShapeExpr):
+            norm_dim = data.ty.shape.values[-1]
+            norm_shape = relax.ShapeExpr([norm_dim])
+            gamma = cls._refine_1d_param(bb, gamma, norm_dim, norm_shape)
+            if bias is not None:
+                bias = cls._refine_1d_param(bb, bias, norm_dim, norm_shape)
+
         if bias is not None:
             data = relax.op.add(data, bias)
 

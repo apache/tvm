@@ -6705,7 +6705,7 @@ def test_simplified_layer_norm():
             "SimplifiedLayerNormalization",
             inputs=["input", "scale"],
             outputs=["y"],
-            domain="",
+            domain="com.microsoft",
             axis=axis,
             epsilon=epsilon,
         )
@@ -6732,8 +6732,8 @@ def test_simplified_layer_norm():
         )
         tvm_tirx.ir.assert_structural_equal(tvm_model, expected)
 
-    with pytest.raises(ValueError, match="Cannot broadcast symbolic dimension"):
-        verify_simplified_layer_norm([2, 32], -1, scale_shape=["s"])
+    with pytest.raises(ValueError):
+        verify_simplified_layer_norm([2, 32], -1, scale_shape=[16])
 
     # Static input test cases
     verify_simplified_layer_norm([2, 8, 32], -1, 1e-5, "float32")
@@ -6747,11 +6747,22 @@ def test_simplified_layer_norm():
     verify_simplified_layer_norm(["batch", "seq_len", 48], -1, 1e-8, "float32")
     verify_simplified_layer_norm(["batch", "dim_1", "dim_2", 512], 1, 1e-6, "float32")
     verify_simplified_layer_norm(["n", 8, 32, 1, 1], -1, 1e-12, "float16")
+    verify_simplified_layer_norm([2, 32], -1, scale_shape=["s"])
+    verify_simplified_layer_norm(["batch", "h"], -1, scale_shape=[32])
 
 
-def _verify_simplified_layer_norm_execution(shape, axis, in_dtype, scale_dtype, num_outputs=1):
-    proto_in = TensorProto.FLOAT16 if in_dtype == "float16" else TensorProto.FLOAT
-    proto_scale = TensorProto.FLOAT16 if scale_dtype == "float16" else TensorProto.FLOAT
+def _verify_simplified_layer_norm_execution(
+    shape, axis, in_dtype, scale_dtype, num_outputs=1, stash_type=1
+):
+    dtype_to_proto = {
+        "float16": TensorProto.FLOAT16,
+        "float32": TensorProto.FLOAT,
+        "float64": TensorProto.DOUBLE,
+    }
+    proto_in = dtype_to_proto[in_dtype]
+    proto_scale = dtype_to_proto[scale_dtype]
+    stats_proto = TensorProto.DOUBLE if stash_type == 11 else TensorProto.FLOAT
+    stats_dtype = np.float64 if stash_type == 11 else np.float32
 
     norm_axis = axis if axis >= 0 else len(shape) + axis
     scale_shape = shape[norm_axis:]
@@ -6762,14 +6773,15 @@ def _verify_simplified_layer_norm_execution(shape, axis, in_dtype, scale_dtype, 
         "SimplifiedLayerNormalization",
         inputs=["x", "scale"],
         outputs=output_names,
-        domain="",
+        domain="com.microsoft",
         axis=axis,
         epsilon=1e-5,
+        stash_type=stash_type,
     )
     graph_outputs = [helper.make_tensor_value_info("y", proto_scale, shape)]
     if num_outputs > 1:
         graph_outputs.append(
-            helper.make_tensor_value_info("inv_std_var", TensorProto.FLOAT, inv_std_shape)
+            helper.make_tensor_value_info("inv_std_var", stats_proto, inv_std_shape)
         )
 
     graph = helper.make_graph(
@@ -6790,23 +6802,25 @@ def _verify_simplified_layer_norm_execution(shape, axis, in_dtype, scale_dtype, 
     scale = rg.standard_normal(scale_shape).astype(scale_dtype)
 
     red_axes = tuple(range(norm_axis, len(shape)))
-    mean_sq = np.mean(x.astype(np.float32) ** 2, axis=red_axes, keepdims=True)
-    inv_std = 1.0 / np.sqrt(mean_sq + 1e-5)
-    expected_y = ((x.astype(np.float32) * inv_std) * scale.astype(np.float32)).astype(scale_dtype)
+    mean_sq = np.mean(x.astype(stats_dtype) ** 2, axis=red_axes, keepdims=True)
+    inv_std = 1.0 / np.sqrt(mean_sq + stats_dtype(1e-5))
+    expected_y = ((x.astype(stats_dtype) * inv_std) * scale.astype(stats_dtype)).astype(scale_dtype)
 
     tvm_out = run_in_tvm(model, inputs={"x": x, "scale": scale})
+    out_tol = 1e-10 if stash_type == 11 and scale_dtype == "float64" else 1e-3
+    inv_tol = 1e-10 if stash_type == 11 else 1e-5
 
     if num_outputs == 1:
         assert tvm_out.numpy().dtype == np.dtype(scale_dtype)
-        tvm_tirx.testing.assert_allclose(tvm_out.numpy(), expected_y, rtol=1e-3, atol=1e-3)
+        tvm_tirx.testing.assert_allclose(tvm_out.numpy(), expected_y, rtol=out_tol, atol=out_tol)
     else:
         out_y, out_inv_std = tvm_out
         assert out_y.numpy().dtype == np.dtype(scale_dtype)
-        tvm_tirx.testing.assert_allclose(out_y.numpy(), expected_y, rtol=1e-3, atol=1e-3)
+        tvm_tirx.testing.assert_allclose(out_y.numpy(), expected_y, rtol=out_tol, atol=out_tol)
 
         assert out_inv_std.numpy().shape == tuple(inv_std_shape)
-        assert out_inv_std.numpy().dtype == np.dtype(np.float32)
-        tvm_tirx.testing.assert_allclose(out_inv_std.numpy(), inv_std, rtol=1e-5, atol=1e-5)
+        assert out_inv_std.numpy().dtype == np.dtype(stats_dtype)
+        tvm_tirx.testing.assert_allclose(out_inv_std.numpy(), inv_std, rtol=inv_tol, atol=inv_tol)
 
 
 @pytest.mark.parametrize("shape, axis", [([2, 8, 32], -1), ([2, 8, 32], 1), ([4, 16], 0)])
@@ -6823,6 +6837,15 @@ def test_simplified_layer_norm_output_dtype(shape, axis, in_dtype, scale_dtype):
 def test_simplified_layer_norm_inv_std_output(shape, axis, in_dtype, scale_dtype):
     """Verify 2-output SLN: importer accepts 2 outputs, and inv_std_var shape and values match."""
     _verify_simplified_layer_norm_execution(shape, axis, in_dtype, scale_dtype, num_outputs=2)
+
+
+@pytest.mark.parametrize("num_outputs", [1, 2])
+@pytest.mark.parametrize("in_dtype, scale_dtype", [("float64", "float64"), ("float32", "float32")])
+def test_simplified_layer_norm_stash_type_double(num_outputs, in_dtype, scale_dtype):
+    """Verify stash_type=11 (DOUBLE) computes statistics and inv_std_var in float64."""
+    _verify_simplified_layer_norm_execution(
+        [2, 8, 32], -1, in_dtype, scale_dtype, num_outputs=num_outputs, stash_type=11
+    )
 
 
 def _make_group_norm_expected_ir(
@@ -7294,10 +7317,13 @@ def test_skipsimplifiedlayernormalization():
     verify_skipsimplifiedlayernormalization(shape=["batch", "hidden_dim"], has_bias=True)
 
 
-def _verify_skip_simplified_layer_norm_execution(shape, dtype, has_bias, with_residual_output):
+def _verify_skip_simplified_layer_norm_execution(
+    shape, dtype, has_bias, with_residual_output, onnx_shape=None
+):
     proto = TensorProto.FLOAT16 if dtype == "float16" else TensorProto.FLOAT
     epsilon = 1e-5
     gamma_shape = [shape[-1]]
+    io_shape = onnx_shape if onnx_shape is not None else shape
 
     input_names = ["input", "skip", "gamma"] + (["bias"] if has_bias else [])
     output_names = ["output", "", "", "input_skip_bias_sum"] if with_residual_output else ["output"]
@@ -7311,16 +7337,16 @@ def _verify_skip_simplified_layer_norm_execution(shape, dtype, has_bias, with_re
     )
 
     graph_inputs = [
-        helper.make_tensor_value_info("input", proto, shape),
-        helper.make_tensor_value_info("skip", proto, shape),
+        helper.make_tensor_value_info("input", proto, io_shape),
+        helper.make_tensor_value_info("skip", proto, io_shape),
         helper.make_tensor_value_info("gamma", proto, gamma_shape),
     ]
     if has_bias:
         graph_inputs.append(helper.make_tensor_value_info("bias", proto, gamma_shape))
 
-    graph_outputs = [helper.make_tensor_value_info("output", proto, shape)]
+    graph_outputs = [helper.make_tensor_value_info("output", proto, io_shape)]
     if with_residual_output:
-        graph_outputs.append(helper.make_tensor_value_info("input_skip_bias_sum", proto, shape))
+        graph_outputs.append(helper.make_tensor_value_info("input_skip_bias_sum", proto, io_shape))
 
     graph = helper.make_graph(
         [node], "skip_sln_exec_test", inputs=graph_inputs, outputs=graph_outputs
@@ -7367,6 +7393,13 @@ def _verify_skip_simplified_layer_norm_execution(shape, dtype, has_bias, with_re
 @pytest.mark.parametrize("with_residual_output", [False, True])
 def test_skip_simplified_layer_norm_execution(dtype, has_bias, with_residual_output):
     _verify_skip_simplified_layer_norm_execution([2, 8, 32], dtype, has_bias, with_residual_output)
+
+
+@pytest.mark.parametrize("has_bias", [False, True])
+def test_skip_simplified_layer_norm_mix_symb_static(has_bias):
+    _verify_skip_simplified_layer_norm_execution(
+        [2, 32], "float32", has_bias, False, onnx_shape=["batch", "h"]
+    )
 
 
 def test_embedlayernormalization():
