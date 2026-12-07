@@ -5018,8 +5018,7 @@ def test_thresholded_relu():
             R.func_attr({"num_input": 1})
             with R.dataflow():
                 lv: R.Tensor((2, 3), dtype="bool") = R.greater(x, R.const(1.0, "float32"))
-                lv1: R.Tensor((2, 3), dtype="float32") = R.astype(lv, dtype="float32")
-                gv: R.Tensor((2, 3), dtype="float32") = R.multiply(lv1, x)
+                gv: R.Tensor((2, 3), dtype="float32") = R.where(lv, x, R.const(0.0, "float32"))
                 R.output(gv)
             return gv
 
@@ -5037,12 +5036,37 @@ def test_thresholded_relu():
                 lv: R.Tensor((2, 3), dtype="bool") = R.greater(
                     x, R.const(-0.0099999997764825821, "float32")
                 )
-                lv1: R.Tensor((2, 3), dtype="float32") = R.astype(lv, dtype="float32")
-                gv: R.Tensor((2, 3), dtype="float32") = R.multiply(lv1, x)
+                gv: R.Tensor((2, 3), dtype="float32") = R.where(lv, x, R.const(0.0, "float32"))
                 R.output(gv)
             return gv
 
     tvm_tirx.ir.assert_structural_equal(tvm_model, ExpectedCustom)
+
+
+@pytest.mark.parametrize(
+    "onnx_dtype, np_dtype",
+    [
+        (TensorProto.FLOAT, np.float32),
+        (TensorProto.FLOAT16, np.float16),
+        (TensorProto.DOUBLE, np.float64),
+    ],
+)
+def test_thresholded_relu_nonfinite_and_dtypes(onnx_dtype, np_dtype):
+    # nan and -inf are not above alpha, so they map to 0 (a mask multiply gave nan).
+    xs = np.array([np.nan, -np.inf, -2.0, 0.0, 0.5, 1.0, 2.0, np.inf], dtype=np_dtype)
+    expected = np.where(xs > 1.0, xs, 0).astype(np_dtype)
+    graph = helper.make_graph(
+        [helper.make_node("ThresholdedRelu", ["x"], ["y"], alpha=1.0)],
+        "thresholded_relu_nonfinite",
+        inputs=[helper.make_tensor_value_info("x", onnx_dtype, [len(xs)])],
+        outputs=[helper.make_tensor_value_info("y", onnx_dtype, [len(xs)])],
+    )
+    model = helper.make_model(graph, producer_name="thresholded_relu_nonfinite")
+
+    tvm_output = run_in_tvm(model, inputs={"x": xs}, opset=10).numpy()
+
+    assert tvm_output.dtype == np_dtype
+    np.testing.assert_array_equal(tvm_output, expected)
 
 
 def test_leakyrelu():
@@ -5451,6 +5475,31 @@ def test_conv_transpose_numerical(nd, groups, auto_pad, stride, dilation, pad, b
         spatial_extent,
     )
     check_correctness(model, opset=14, atol=1e-4)
+
+
+@pytest.mark.parametrize("extra_attrs", [{}, {"pads": [0, 0, 0, 0]}])
+def test_conv_transpose_output_shape(extra_attrs):
+    node = helper.make_node(
+        "ConvTranspose", ["x", "w"], ["y"], strides=[2, 2], output_shape=[4, 4], **extra_attrs
+    )
+    graph = helper.make_graph(
+        [node],
+        "conv_transpose_output_shape",
+        inputs=[
+            helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 1, 2, 2]),
+            helper.make_tensor_value_info("w", TensorProto.FLOAT, [1, 1, 3, 3]),
+        ],
+        outputs=[helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 1, 4, 4])],
+    )
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 11)])
+    check_correctness(
+        model,
+        inputs={
+            "x": np.arange(1, 5, dtype="float32").reshape(1, 1, 2, 2),
+            "w": np.ones((1, 1, 3, 3), dtype="float32"),
+        },
+        opset=11,
+    )
 
 
 @pytest.mark.parametrize("reverse", [True, False])
@@ -7495,6 +7544,22 @@ def test_reduce_funcs_axes_attr_numerical(func, opset, dynamic, keepdims):
     )
 
 
+def test_reduce_sum_legacy_empty_axes():
+    node = helper.make_node("ReduceSum", ["x"], ["y"], keepdims=0)
+    node.attribute.append(helper.make_attribute("axes", [], attr_type=onnx.AttributeProto.INTS))
+    graph = helper.make_graph(
+        [node],
+        "reduce_sum_empty_axes",
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT, [2, 3])],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT, [])],
+    )
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 11)])
+    data = np.arange(6, dtype="float32").reshape(2, 3)
+    executable = relax.build(from_onnx(model), target="llvm")
+    vm = relax.VirtualMachine(executable, tvm_tirx.cpu())
+    np.testing.assert_array_equal(vm["main"](tvm_tirx.runtime.tensor(data)).numpy(), data.sum())
+
+
 def _make_reduce_expected_ir(
     func: str,
     input_shape: list[int],
@@ -8045,6 +8110,35 @@ def test_expand_incompatible_broadcasting():
             pytest.fail(f"Valid expand case should not fail, but got error: {e}")
 
     _test_expand_valid_case()
+
+
+@pytest.mark.parametrize(
+    "attribute,value,dtype,tensor_type",
+    [
+        ("value_float", 2.0, "float32", TensorProto.FLOAT),
+        ("value_floats", [2.0, 3.0], "float32", TensorProto.FLOAT),
+        ("value_int", 2, "int64", TensorProto.INT64),
+        ("value_ints", [2, 3], "int64", TensorProto.INT64),
+        ("value_floats", [], "float32", TensorProto.FLOAT),
+        ("value_ints", [], "int64", TensorProto.INT64),
+    ],
+)
+def test_constant_value_attributes(attribute, value, dtype, tensor_type):
+    expected = np.asarray(value, dtype=dtype)
+    if value == []:
+        attr_type = onnx.AttributeProto.FLOATS if dtype == "float32" else onnx.AttributeProto.INTS
+        node = helper.make_node("Constant", [], ["output"])
+        node.attribute.append(helper.make_attribute(attribute, value, attr_type=attr_type))
+    else:
+        node = helper.make_node("Constant", [], ["output"], **{attribute: value})
+    graph = helper.make_graph(
+        [node],
+        "constant_value_attribute",
+        inputs=[],
+        outputs=[helper.make_tensor_value_info("output", tensor_type, list(expected.shape))],
+    )
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 13)])
+    check_correctness(model, opset=13, check_dtypes=True)
 
 
 # TODO(jwfromm) Current approach to dynamic expand is technically not well formed. Reenable once fixed.
@@ -12946,7 +13040,7 @@ class ExpectedNMSFourBoxesDefaultParams:
                 boxes,
                 scores,
                 R.const(0, "int64"),
-                R.const(0.5, "float32"),
+                R.const(0.0, "float32"),
                 R.const(0.0, "float32"),
                 "onnx",
             )
@@ -12970,7 +13064,7 @@ class ExpectedNMSFourBoxesWithMaxParam:
                 boxes,
                 scores,
                 R.const(0, "int64"),
-                R.const(0.5, "float32"),
+                R.const(0.0, "float32"),
                 R.const(0.0, "float32"),
                 "onnx",
             )
@@ -13097,6 +13191,57 @@ def test_nms_max_output_boxes_per_class_zero():
 
     verify(False, ExpectedNMSFourBoxesDefaultParams)
     verify(True, ExpectedNMSFourBoxesWithMaxParam)
+
+
+@pytest.mark.parametrize("second_box", [[1, 1, 3, 3], [3, 3, 5, 5]])
+def test_nms_default_iou_threshold(second_box):
+    node = helper.make_node("NonMaxSuppression", ["boxes", "scores", "max_output"], ["selected"])
+    graph = helper.make_graph(
+        [node],
+        "nms_default_iou_threshold",
+        inputs=[
+            helper.make_tensor_value_info("boxes", TensorProto.FLOAT, [1, 2, 4]),
+            helper.make_tensor_value_info("scores", TensorProto.FLOAT, [1, 1, 2]),
+        ],
+        outputs=[helper.make_tensor_value_info("selected", TensorProto.INT64, [None, 3])],
+        initializer=[helper.make_tensor("max_output", TensorProto.INT64, [1], [10])],
+    )
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 11)])
+    check_correctness(
+        model,
+        inputs={
+            "boxes": np.array([[[0, 0, 2, 2], second_box]], dtype="float32"),
+            "scores": np.array([[[0.9, 0.8]]], dtype="float32"),
+        },
+        opset=11,
+        check_dtypes=True,
+    )
+
+
+@pytest.mark.parametrize("shape", [[], [1]])
+def test_nms_runtime_iou_threshold(shape):
+    node = helper.make_node(
+        "NonMaxSuppression", ["boxes", "scores", "max_output", "iou"], ["selected"]
+    )
+    graph = helper.make_graph(
+        [node],
+        "nms_runtime_iou_threshold",
+        inputs=[
+            helper.make_tensor_value_info("boxes", TensorProto.FLOAT, [1, 2, 4]),
+            helper.make_tensor_value_info("scores", TensorProto.FLOAT, [1, 1, 2]),
+            helper.make_tensor_value_info("iou", TensorProto.FLOAT, shape),
+        ],
+        outputs=[helper.make_tensor_value_info("selected", TensorProto.INT64, [None, 3])],
+        initializer=[helper.make_tensor("max_output", TensorProto.INT64, [1], [10])],
+    )
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 11)])
+    executable = relax.build(from_onnx(model), target="llvm")
+    vm = relax.VirtualMachine(executable, tvm_tirx.cpu())
+    boxes = tvm_tirx.runtime.tensor(np.array([[[0, 0, 2, 2], [1, 1, 3, 3]]], dtype="float32"))
+    scores = tvm_tirx.runtime.tensor(np.array([[[0.9, 0.8]]], dtype="float32"))
+    for threshold, expected in [(0.0, [[0, 0, 0]]), (0.5, [[0, 0, 0], [0, 0, 1]])]:
+        iou = tvm_tirx.runtime.tensor(np.array(threshold, dtype="float32").reshape(shape))
+        np.testing.assert_array_equal(vm["main"](boxes, scores, iou).numpy(), expected)
 
 
 # align_corners=None omits the attribute, exercising the ONNX default of 0.
