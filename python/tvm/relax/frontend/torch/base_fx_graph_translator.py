@@ -2084,11 +2084,17 @@ class BaseFXGraphImporter(metaclass=abc.ABCMeta):
         # its own source elements instead of reusing the first row's.
         if not tvm_ffi.structural_equal(self.shape_of(x), self.shape_of(mask)):
             output_shape = self.block_builder.normalize(relax.op.where(mask, x, x)).ty.shape
-            if output_shape is not None:
-                if not tvm_ffi.structural_equal(self.shape_of(x), output_shape):
-                    x = self.block_builder.emit(relax.op.broadcast_to(x, output_shape))
-                if not tvm_ffi.structural_equal(self.shape_of(mask), output_shape):
-                    mask = self.block_builder.emit(relax.op.broadcast_to(mask, output_shape))
+            if output_shape is None:
+                # Relax cannot prove the broadcast shape (e.g. symbolic (n,) against (4,)).
+                # torch.export rejects such graphs, but fail loudly rather than skip the
+                # broadcast and return a wrongly shaped result.
+                raise NotImplementedError(
+                    "masked_scatter requires an inferable broadcast shape for x and mask."
+                )
+            if not tvm_ffi.structural_equal(self.shape_of(x), output_shape):
+                x = self.block_builder.emit(relax.op.broadcast_to(x, output_shape))
+            if not tvm_ffi.structural_equal(self.shape_of(mask), output_shape):
+                mask = self.block_builder.emit(relax.op.broadcast_to(mask, output_shape))
         # With an empty mask or an empty source nothing can be scattered, so the result is x.
         # Returning early also keeps the scan and gather away from zero-length axes.
         if any(self._static_dim(d) == 0 for d in mask.ty.shape) or any(
