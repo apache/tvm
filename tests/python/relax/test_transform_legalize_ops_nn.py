@@ -16,10 +16,13 @@
 # under the License.
 # ruff: noqa: E501, F821, F841
 
+import numpy as np
 import pytest
 
+import tvm
 import tvm_tirx
 import tvm_tirx.testing
+from tvm import relax
 from tvm.relax import script as R
 from tvm.relax.transform import LegalizeOps
 from tvm.s_tir import script as Ts
@@ -4223,6 +4226,55 @@ def test_pad():
 
     mod = LegalizeOps()(Pad)
     tvm_tirx.ir.assert_structural_equal(mod, Expected)
+
+
+def test_pixel_shuffle():
+    # fmt: off
+    @tvm_tirx.script.ir_module
+    class PixelShuffle:
+        @R.function
+        def main(x: R.Tensor((1, 8, 3, 3), "float32")) -> R.Tensor((1, 2, 6, 6), "float32"):
+            gv: R.Tensor((1, 2, 6, 6), "float32") = R.nn.pixel_shuffle(x, upscale_factor=2)
+            return gv
+
+    @tvm_tirx.script.ir_module
+    class Expected:
+        @R.function
+        def main(x: R.Tensor((1, 8, 3, 3), dtype="float32")) -> R.Tensor((1, 2, 6, 6), dtype="float32"):
+            gv = R.call_tir(Expected.pixel_shuffle, (x,), ty_args=[R.Tensor((1, 2, 6, 6), dtype="float32")])
+            return gv
+
+        @Ts.function(private=True)
+        def pixel_shuffle(x: T.Tensor((T.int64(1), T.int64(8), T.int64(3), T.int64(3)), "float32"), PixelShuffle: T.Tensor((T.int64(1), T.int64(2), T.int64(6), T.int64(6)), "float32")):
+            T.func_attr({"tirx.noalias": True})
+            for i0, i1, i2, i3 in T.grid(T.int64(1), T.int64(2), T.int64(6), T.int64(6)):
+                with Ts.sblock("PixelShuffle"):
+                    v_i0, v_i1, v_i2, v_i3 = Ts.axis.remap("SSSS", [i0, i1, i2, i3])
+                    Ts.reads(x[v_i0, v_i1 * T.int64(4) + v_i2 % T.int64(2) * T.int64(2) + v_i3 % T.int64(2), v_i2 // T.int64(2), v_i3 // T.int64(2)])
+                    Ts.writes(PixelShuffle[v_i0, v_i1, v_i2, v_i3])
+                    PixelShuffle[v_i0, v_i1, v_i2, v_i3] = x[v_i0, v_i1 * T.int64(4) + v_i2 % T.int64(2) * T.int64(2) + v_i3 % T.int64(2), v_i2 // T.int64(2), v_i3 // T.int64(2)]
+    # fmt: on
+
+    mod = LegalizeOps()(PixelShuffle)
+    tvm_tirx.ir.assert_structural_equal(mod, Expected)
+
+
+@pytest.mark.skipif(not tvm_tirx.runtime.enabled("llvm"), reason="LLVM is required")
+def test_pixel_shuffle_compile_and_run():
+    @tvm_tirx.script.ir_module
+    class PixelShuffle:
+        @R.function
+        def main(x: R.Tensor((1, 8, 3, 3), "float32")) -> R.Tensor((1, 2, 6, 6), "float32"):
+            gv: R.Tensor((1, 2, 6, 6), "float32") = R.nn.pixel_shuffle(x, upscale_factor=2)
+            return gv
+
+    x = np.arange(1 * 8 * 3 * 3, dtype="float32").reshape(1, 8, 3, 3)
+    # (N, C * r^2, H, W) -> (N, C, H * r, W * r), as documented for relax.op.nn.pixel_shuffle.
+    expected = x.reshape(1, 2, 2, 2, 3, 3).transpose(0, 1, 4, 2, 5, 3).reshape(1, 2, 6, 6)
+    ex = tvm.compile(PixelShuffle, target="llvm")
+    vm = relax.VirtualMachine(ex, tvm_tirx.cpu())
+    out = vm["main"](tvm_tirx.runtime.tensor(x))
+    tvm_tirx.testing.assert_allclose(out.numpy(), expected)
 
 
 def test_batch_flatten():
