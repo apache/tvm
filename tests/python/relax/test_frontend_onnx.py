@@ -8838,6 +8838,29 @@ def test_attention(dynamic):
     )
 
 
+@pytest.mark.parametrize("mask", [[[1, 1, 0]], [[[1, 0, 0], [1, 1, 0], [1, 1, 1]]]])
+def test_attention_mask_without_qk_bias(mask):
+    mask = np.array(mask, dtype="int32")
+    node = helper.make_node(
+        "Attention", ["x", "weight", "bias", "mask"], ["y"], domain="com.microsoft", num_heads=2
+    )
+    graph = helper.make_graph(
+        [node],
+        "attention_mask_without_qk_bias",
+        inputs=[
+            helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 3, 4]),
+            helper.make_tensor_value_info("weight", TensorProto.FLOAT, [4, 12]),
+            helper.make_tensor_value_info("bias", TensorProto.FLOAT, [12]),
+            helper.make_tensor_value_info("mask", TensorProto.INT32, mask.shape),
+        ],
+        outputs=[helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 3, 4])],
+    )
+    model = helper.make_model(
+        graph, opset_imports=[helper.make_opsetid("", 14), helper.make_opsetid("com.microsoft", 1)]
+    )
+    check_correctness(model, inputs={"mask": mask})
+
+
 def _make_pad_expected_ir(input_shape, pads, mode="constant", value=0.0, opset=14, axes=None):
     len_dim = len(pads) // 2
     np_pads = [(pads[i], pads[i + len_dim]) for i in range(len_dim)]
