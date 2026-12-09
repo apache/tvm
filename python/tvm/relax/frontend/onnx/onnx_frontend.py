@@ -5694,6 +5694,21 @@ class SimplifiedLayerNormalization(OnnxOpConverter):
         scale_dtype = scale.ty.dtype.dtype
 
         # Broadcast scale to the normalized shape if necessary
+        def _validate_broadcast_dims(src_shape, tgt_shape):
+            for s_dim, t_dim in zip(reversed(src_shape.values), reversed(tgt_shape.values)):
+                if isinstance(s_dim, tvm_tirx.ir.IntImm) and int(s_dim) == 1:
+                    continue
+
+                if isinstance(s_dim, tvm_tirx.ir.IntImm) and isinstance(t_dim, tvm_tirx.ir.IntImm):
+                    continue  # Static mismatch is handled by relax.op.broadcast_to / multiply
+
+                if not tvm_ffi.structural_equal(s_dim, t_dim):
+                    raise ValueError(
+                        "SimplifiedLayerNormalization requires each scale dimension to be 1, "
+                        "statically known with its target dimension, or structurally equal to "
+                        "its normalized input dimension."
+                    )
+
         decompose_scale = True
         if isinstance(data.ty.shape, relax.ShapeExpr) and isinstance(
             scale.ty.shape, relax.ShapeExpr
@@ -5702,8 +5717,11 @@ class SimplifiedLayerNormalization(OnnxOpConverter):
             if tvm_ffi.structural_equal(scale.ty.shape, normalized_shape):
                 decompose_scale = False
             elif len(scale.ty.shape) <= len(normalized_shape):
+                _validate_broadcast_dims(scale.ty.shape, normalized_shape)
                 scale = relax.op.broadcast_to(scale, normalized_shape)
                 decompose_scale = False
+            else:
+                _validate_broadcast_dims(scale.ty.shape, data.ty.shape)
 
         data_compute = (
             data if input_dtype == compute_dtype else relax.op.astype(data, compute_dtype)
@@ -5726,7 +5744,14 @@ class SimplifiedLayerNormalization(OnnxOpConverter):
                 relax.op.add(mean_square, relax.const(epsilon, dtype=compute_dtype))
             )
             # Decompose to avoid the TOPI rms_norm 0-dim indexing bug
-            output = relax.op.multiply(relax.op.multiply(data_compute, inv_std), scale_compute)
+            output = bb.normalize(
+                relax.op.multiply(relax.op.multiply(data_compute, inv_std), scale_compute)
+            )
+            if not isinstance(output.ty.shape, relax.ShapeExpr):
+                raise ValueError(
+                    "SimplifiedLayerNormalization requires scale broadcasting "
+                    "with an inferable output shape."
+                )
         else:
             output = relax.op.nn.rms_norm(data_compute, scale_compute, axes, epsilon)
 
@@ -5796,7 +5821,14 @@ class SkipSimplifiedLayerNormalization(OnnxOpConverter):
         if bias is not None:
             data = relax.op.add(data, bias)
 
-        output = relax.op.nn.rms_norm(data, gamma, axes=-1, epsilon=epsilon)
+        if input_dtype == "float64":
+            mean_square = relax.op.mean(relax.op.multiply(data, data), axis=[-1], keepdims=True)
+            inv_std = relax.op.rsqrt(
+                relax.op.add(mean_square, relax.const(epsilon, dtype="float64"))
+            )
+            output = relax.op.multiply(relax.op.multiply(data, inv_std), gamma)
+        else:
+            output = relax.op.nn.rms_norm(data, gamma, axes=-1, epsilon=epsilon)
 
         if low_precision:
             output = relax.op.astype(output, input_dtype)

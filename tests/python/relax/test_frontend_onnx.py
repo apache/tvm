@@ -6747,8 +6747,12 @@ def test_simplified_layer_norm():
     verify_simplified_layer_norm(["batch", "seq_len", 48], -1, 1e-8, "float32")
     verify_simplified_layer_norm(["batch", "dim_1", "dim_2", 512], 1, 1e-6, "float32")
     verify_simplified_layer_norm(["n", 8, 32, 1, 1], -1, 1e-12, "float16")
-    verify_simplified_layer_norm([2, 32], -1, scale_shape=["s"])
-    verify_simplified_layer_norm(["batch", "h"], -1, scale_shape=[32])
+    with pytest.raises(ValueError):
+        verify_simplified_layer_norm([2, 32], -1, scale_shape=["s"])
+    with pytest.raises(ValueError):
+        verify_simplified_layer_norm(["batch", "h"], -1, scale_shape=[32])
+    with pytest.raises(ValueError):
+        verify_simplified_layer_norm([2, 3, 32], -1, scale_shape=["s", 1])
 
 
 def _verify_simplified_layer_norm_execution(
