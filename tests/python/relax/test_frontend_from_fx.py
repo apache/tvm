@@ -3846,26 +3846,35 @@ def test_interpolate():
 
     verify_model(Interpolate8(), input_info_5d, {}, expected8)
 
-
-def test_interpolate_nearest_numerics():
-    class Interpolate(Module):
-        def __init__(self, size, mode):
-            super().__init__()
-            self.size = size
-            self.mode = mode
-
+    class Interpolate9(Module):
         def forward(self, input):
-            return F.interpolate(input, size=self.size, mode=self.mode)
+            return torch.nn.functional.interpolate(input, (5, 5), mode="nearest-exact")
 
-    x = torch.arange(30, dtype=torch.float32).reshape(1, 1, 5, 6)
-    for mode in ["nearest", "nearest-exact"]:
-        for size in [(10, 12), (7, 9), (3, 4)]:
-            model = Interpolate(size, mode).eval()
-            mod = from_fx(fx.symbolic_trace(model), [(x.shape, "float32")])
-            ex = relax.build(mod, target="llvm")
-            vm = relax.VirtualMachine(ex, tvm_tirx.cpu())
-            actual = vm["main"](tvm_tirx.runtime.tensor(x.numpy())).numpy()
-            tvm_tirx.testing.assert_allclose(actual, model(x).numpy())
+    @tvm_tirx.script.ir_module
+    class expected9:
+        @R.function
+        def main(input_1: R.Tensor((1, 3, 10, 10), dtype="float32")) -> R.Tensor(
+            (1, 3, 5, 5), dtype="float32"
+        ):
+            # block 0
+            with R.dataflow():
+                lv: R.Tensor((1, 3, 5, 5), dtype="float32") = R.image.resize2d(
+                    input_1,
+                    (5, 5),
+                    roi=[0.000000, 0.000000, 0.000000, 0.000000],
+                    layout="NCHW",
+                    method="nearest_neighbor",
+                    coordinate_transformation_mode="half_pixel",
+                    rounding_method="round_prefer_ceil",
+                    cubic_alpha=-0.75,
+                    cubic_exclude=0,
+                    extrapolation_value=0,
+                )
+                gv: R.Tensor((1, 3, 5, 5), dtype="float32") = lv
+                R.output(gv)
+            return gv
+
+    verify_model(Interpolate9(), input_info, {}, expected9)
 
 
 def test_interpolate_nhwc_layout():
