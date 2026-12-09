@@ -7847,6 +7847,13 @@ def test_searchsorted_numerically(right, out_int32, side):
 
     verify_model_numerically(SearchSortedBoolSeq(), (torch.tensor([False, True]),))
 
+    # Case 8: Tests bool boundary promotion with shape-derived scalar query
+    verify_model_numerically(
+        SearchSortedShapeQuery(),
+        (torch.tensor([False, True]), x4),
+        dynamic_shapes={"s": None, "x": {0: batch}},
+    )
+
 
 def test_argsort():
     class Argsort(Module):

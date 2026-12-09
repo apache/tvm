@@ -2124,7 +2124,8 @@ class BaseFXGraphImporter(metaclass=abc.ABCMeta):
         elif isinstance(getattr(values, "ty", None), PrimType):
             dtype = str(sorted_sequence.ty.dtype)
             if dtype == "bool" and values.ty.matches_code(DataTypeCode.INT, DataTypeCode.UINT):
-                sorted_sequence = self.block_builder.emit(relax.op.astype(sorted_sequence, "int64"))
+                dtype = "int64"
+                sorted_sequence = self.block_builder.emit(relax.op.astype(sorted_sequence, dtype))
             values = self._prim_value_to_scalar_tensor(values, dtype)
 
         sorter = kwargs.get("sorter", None)

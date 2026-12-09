@@ -413,9 +413,13 @@ def test_searchsorted_infer_ty_shape_symbolic():
 
     seq = relax.Var("seq", R.Tensor((m, 3), "float32"))
     val_match = relax.Var("val_match", R.Tensor((m, 2), "float32"))
-    val_mismatch = relax.Var("val_mismatch", R.Tensor((n, 2), "float32"))
+    val_unresolved = relax.Var("val_unresolved", R.Tensor((n, 2), "float32"))
+    val_mismatch = relax.Var("val_mismatch", R.Tensor((m + 1, 2), "float32"))
 
     _check_inference(bb, relax.op.searchsorted(seq, val_match), relax.TensorType((m, 2), "int64"))
+    _check_inference(
+        bb, relax.op.searchsorted(seq, val_unresolved), relax.TensorType((n, 2), "int64")
+    )
     with pytest.raises(ValueError):
         bb.normalize(relax.op.searchsorted(seq, val_mismatch))
 

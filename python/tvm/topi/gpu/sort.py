@@ -1291,10 +1291,10 @@ def searchsorted(sorted_sequence, values, right=False, out_dtype="int64", *, tar
         Tensor with same shape as values, representing the indices of
         elements of `values` if they are inserted in `sorted_sequence`.
     """
+    ana = tvm_tirx.sym.Analyzer()
     if len(sorted_sequence.shape) > 1:
-        ana = tvm_tirx.sym.Analyzer()
         for i in range(len(values.shape) - 1):
-            assert ana.can_prove_equal(values.shape[i], sorted_sequence.shape[i]), (
+            assert not ana.can_prove(values.shape[i] != sorted_sequence.shape[i]), (
                 "Outer dimensions of sorted_sequence and values must match for N-D searchsorted"
             )
 
@@ -1312,6 +1312,16 @@ def searchsorted(sorted_sequence, values, right=False, out_dtype="int64", *, tar
             max_threads = int(target.attrs["max_num_threads"])
             nthread_tx = max_threads
             nthread_bx = ceil_div(num_search, nthread_tx)
+
+            if len(sorted_sequence_shape) > 1:
+                for i in range(len(values_shape) - 1):
+                    if not ana.can_prove_equal(values_shape[i], sorted_sequence_shape[i]):
+                        T.assert_(
+                            values_shape[i] == sorted_sequence_shape[i],
+                            "Outer dimensions of sorted_sequence and values "
+                            "must match for N-D searchsorted",
+                        )
+
             with T.frame_scope(
                 [
                     T.launch_thread("threadIdx.x", nthread_tx),

@@ -143,10 +143,9 @@ TVM_FFI_STATIC_INIT_BLOCK() {
   refl::GlobalDef().def("relax.op.searchsorted", searchsorted);
 }
 
-Type InferTypeSearchSorted(const CallObj* call_node) {
-  const Call call = ffi::GetRef<Call>(call_node);
+Type InferTypeSearchSorted(const Call& call, const BlockBuilder& ctx) {
   if (RequiresTensorInputNormalization(call)) return Type::Missing();
-  ffi::Array<TensorType> input_ty = GetInputTensorType(call);
+  ffi::Array<TensorType> input_ty = GetInputTensorType(call, ctx);
   TensorType sorted_sequence_info = input_ty[0];
   TensorType values_info = input_ty[1];
 
@@ -165,9 +164,9 @@ Type InferTypeSearchSorted(const CallObj* call_node) {
     const auto* values_shape = values_info->shape.as<ShapeExprObj>();
     if (sequence_shape && values_shape &&
         static_cast<int>(values_shape->values.size()) == sorted_sequence_info->ndim) {
-      sym::Analyzer analyzer;
+      sym::Analyzer analyzer = ctx->GetAnalyzer();
       for (int i = 0; i + 1 < sorted_sequence_info->ndim; ++i) {
-        if (!analyzer->CanProveEqual(sequence_shape->values[i], values_shape->values[i])) {
+        if (analyzer->CanProve(sequence_shape->values[i] != values_shape->values[i])) {
           TVM_FFI_VISIT_THROW(ValueError, call)
               << "SearchSorted requires matching outer dimensions, but got "
               << sequence_shape->values[i] << " and " << values_shape->values[i] << " at axis "
@@ -197,7 +196,7 @@ TVM_FFI_STATIC_INIT_BLOCK() {
                           "innermost dimension."),
                  sig::arg("values", "N-D tensor containing the search values."),
                  sig::call_attrs<SearchSortedAttrs>())
-      .set_native_fn_attr<&InferTypeSearchSorted>(tvm::op_attr::kInferType)
+      .set_attr(tvm::relax::op_attr::kInferTypeWithBuilder, InferTypeSearchSorted)
       .set_attr(tvm::relax::op_attr::kPurity, true);
 }
 
