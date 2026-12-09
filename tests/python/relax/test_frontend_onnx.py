@@ -7432,7 +7432,8 @@ def _make_reduce_expected_ir(
     }.get(func)
 
     if noop_with_empty_axes and not axes:
-        body = ["            gv = x"]
+        noop_expr = {"ReduceSumSquare": "R.multiply(x, x)", "ReduceL1": "R.abs(x)"}
+        body = [f"            gv = {noop_expr.get(func, 'x')}"]
     elif basic_reduce_op is not None:
         parser_vars["reduce_op"] = basic_reduce_op
         body = ["            gv = reduce_op(x, axis=axis, keepdims=keepdims)"]
@@ -7634,6 +7635,30 @@ def test_reduce_funcs_axes_input_numerical(
         dynamic=dynamic,
         keepdims=keepdims,
     )
+
+
+@pytest.mark.parametrize("op, transform", [("ReduceSumSquare", np.square), ("ReduceL1", np.abs)])
+@pytest.mark.parametrize("include_empty_axes", [False, True])
+def test_composite_reduce_empty_axes_numerical(op, transform, include_empty_axes):
+    data = np.array([-3.0, 0.5, 4.0], dtype=np.float32)
+    node_inputs = ["x"]
+    initializers = []
+    if include_empty_axes:
+        node_inputs.append("axes")
+        initializers.append(numpy_helper.from_array(np.array([], dtype=np.int64), name="axes"))
+    node = helper.make_node(op, node_inputs, ["y"], noop_with_empty_axes=1)
+    graph = helper.make_graph(
+        [node],
+        "composite_reduce_empty_axes",
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT, data.shape)],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT, data.shape)],
+        initializer=initializers,
+    )
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 18)])
+    executable = tvm.compile(from_onnx(model, keep_params_in_input=False), target="llvm")
+    vm = relax.VirtualMachine(executable, tvm_tirx.cpu())
+    actual = vm["main"](tvm_tirx.runtime.tensor(data)).numpy()
+    np.testing.assert_array_equal(actual, transform(data))
 
 
 def test_composite_reduce_funcs_axes_input_ir():
