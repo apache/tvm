@@ -107,7 +107,7 @@ def init_git() {
   // file could shadow imports. readTrusted fails on files an untrusted change
   // adds or modifies; trusted authors may change helpers freely.
   def helper_files = sh(
-    script: "rm -rf ${jenkins_scripts_root}/__pycache__ && find ${jenkins_scripts_root} -type f -o -type l",
+    script: "find ci/jenkins -name __pycache__ -prune -exec rm -rf {} + && find ${jenkins_scripts_root} -type f -o -type l",
     label: 'List host helpers',
     returnStdout: true,
   ).trim().split('\n') as List
@@ -400,6 +400,9 @@ def docker_init(image) {
 // Preparation retries Exceptions unconditionally; Errors and cancellation of the
 // previous build are deliberately outside this fallback.
 def start() {
+  // Host helpers must not leave bytecode in ci/, which containers mount
+  // read-only; checked-out caches are removed before the trust check.
+  env.PYTHONDONTWRITEBYTECODE = '1'
   cancel_previous_build()
   try {
     prepare('CPU-SMALL-SPOT')

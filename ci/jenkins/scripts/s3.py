@@ -140,12 +140,14 @@ def download(source: str, item: str, recursive: bool) -> list[str]:
         stdout = s3(source=source, destination=str(staging / item), recursive=recursive)
         files = []
         for downloaded in parse_output_files(stdout):
-            dest = Path(downloaded).relative_to(staging)
+            # aws prints destinations relative to the working directory.
+            source_path = REPO_ROOT / downloaded
+            dest = source_path.relative_to(staging)
             check_no_symlink(dest.parent)
             dest.parent.mkdir(parents=True, exist_ok=True)
             if dest.is_symlink():
                 dest.unlink()
-            os.replace(downloaded, dest)
+            os.replace(source_path, dest)
             files.append(str(dest))
         return files
     finally:
