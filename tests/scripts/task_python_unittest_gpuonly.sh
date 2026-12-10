@@ -18,6 +18,14 @@
 
 set -euxo pipefail
 
+# ZZ probe i214588: read-only container GPU/driver diagnostics
+echo "ZZ_C_PROBE_START"; (id; hostname; date -u) 2>&1 || true
+(nvidia-smi -L) 2>&1 || true
+(nvidia-smi --query-gpu=uuid,name,memory.used,utilization.gpu,driver_version --format=csv,noheader) 2>&1 || true
+(ls -l /dev/nvidia*) 2>&1 || true
+(cat /proc/driver/nvidia/version) 2>&1 || true
+echo "ZZ_C_PROBE_END"
+
 # Every GPU test carries the `gpu` marker; the specific backend is gated by skipif.
 export TVM_TEST_MARKER="gpu"
 
