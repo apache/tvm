@@ -34,12 +34,11 @@ stage('Build') {
     name: 'BUILD: GPU', folder: 'tvm/build-gpu', variables: ['PLATFORM=gpu']) {
     ci.docker_init(images.ci_gpu)
     withEnv(ci.build_environment()) {
-      sh(
-        script: """${docker_run} --no-gpu ${images.ci_gpu} bash -euo pipefail -c '
+      ci.docker_run("""--no-gpu ${images.ci_gpu} bash -euo pipefail -c '
           source ./tests/scripts/task_install_build_dependencies.sh
           ./tests/scripts/task_build_gpu.sh
         '""",
-        label: 'Build gpu',
+        'Build gpu',
       )
     }
     ci.upload_artifacts('gpu', '--path "dist/*.whl"')
@@ -47,9 +46,9 @@ stage('Build') {
     // Check the compiler-only GPU configuration after publishing the test build.
     sh 'rm -rf build'
     withEnv(ci.build_environment()) {
-      sh(
-        script: "${docker_run} --no-gpu ${images.ci_gpu} ./tests/scripts/task_build_gpu_other.sh",
-        label: 'Build gpu_other',
+      ci.docker_run(
+        "--no-gpu ${images.ci_gpu} ./tests/scripts/task_build_gpu_other.sh",
+        'Build gpu_other',
       )
     }
   }
@@ -63,13 +62,12 @@ stage('Test') {
         variables: ['PLATFORM=gpu', 'TEST_STEP_NAME=unittest: GPU']) {
         ci.docker_init(images.ci_gpu)
         ci.download_artifacts('gpu')
-        sh(
-          script: """${docker_run} ${images.ci_gpu} bash -euo pipefail -c '
+        ci.docker_run("""${images.ci_gpu} bash -euo pipefail -c '
             source ./tests/scripts/test_task_install_dist_wheels.sh
             ./tests/scripts/task_java_unittest.sh
             ./tests/scripts/task_python_unittest_gpuonly.sh
           '""",
-          label: 'Run Java and Python GPU unit tests',
+          'Run Java and Python GPU unit tests',
         )
       }
     },
@@ -79,12 +77,11 @@ stage('Test') {
         variables: ['PLATFORM=gpu', 'TEST_STEP_NAME=docs: GPU']) {
         ci.docker_init(images.ci_gpu)
         ci.download_artifacts('gpu')
-        sh(
-          script: """${docker_run} ${images.ci_gpu} bash -euo pipefail -c '
+        ci.docker_run("""${images.ci_gpu} bash -euo pipefail -c '
             source ./tests/scripts/test_task_install_dist_wheels.sh
             ./tests/scripts/task_python_docs.sh
           '""",
-          label: 'Build docs',
+          'Build docs',
         )
         ci.upload_artifacts('docs', '--path docs.tgz')
         sh(
@@ -144,10 +141,7 @@ stage('Deploy') {
           ws(ci.per_exec_ws('tvm/deploy-docs')) {
             timeout(time: max_time, unit: 'MINUTES') {
               ci.init_git()
-              sh(
-                script: "./${jenkins_scripts_root}/s3.py --action download --bucket ${s3_bucket} --prefix ${s3_prefix}/docs --path docs.tgz",
-                label: 'Download docs folder from S3',
-              )
+              ci.download_artifacts('docs', '--path docs.tgz')
               deploy_docs()
             }
           }

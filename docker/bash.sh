@@ -452,10 +452,18 @@ fi
 ### Section 5: Mount construction          ###
 ##############################################
 
+# In Jenkins, keep host-side CI helpers and git metadata immutable inside the
+# container. The host later runs these helpers and git commands, so container
+# writes (helper edits, hooks, git config) would otherwise execute on the host.
+CI_READ_ONLY=
+if [[ -n "${JENKINS_HOME:-}" ]]; then
+    CI_READ_ONLY=":ro"
+fi
+
 # Working directories
 DOCKER_FLAGS+=( --workdir "${REPO_MOUNT_POINT}" )
 DOCKER_MOUNT+=( --volume "${REPO_DIR}":"${REPO_MOUNT_POINT}"
-                --volume "${SCRIPT_DIR}":/docker
+                --volume "${SCRIPT_DIR}":/docker${CI_READ_ONLY}
               )
 
 # Expose external directories from --mount flags
@@ -486,7 +494,17 @@ fi
 if [ -f "${REPO_DIR}/.git" ]; then
     git_dir=$(cd ${REPO_DIR} && git rev-parse --git-common-dir)
     if [ "${git_dir}" != "${REPO_DIR}/.git" ]; then
-        DOCKER_MOUNT+=( --volume "${git_dir}:${git_dir}" )
+        DOCKER_MOUNT+=( --volume "${git_dir}:${git_dir}${CI_READ_ONLY}" )
+    fi
+fi
+
+# Nested read-only views over the writable repository mount.
+if [[ -n "${CI_READ_ONLY}" ]]; then
+    DOCKER_MOUNT+=( --volume "${REPO_DIR}/ci":"${REPO_MOUNT_POINT}/ci":ro
+                    --volume "${SCRIPT_DIR}":"${REPO_MOUNT_POINT}/docker":ro
+                  )
+    if [ -d "${REPO_DIR}/.git" ]; then
+        DOCKER_MOUNT+=( --volume "${REPO_DIR}/.git":"${REPO_MOUNT_POINT}/.git":ro )
     fi
 fi
 
@@ -511,8 +529,12 @@ DOCKER_FLAGS+=(--rm)
 # Share the PID namespace (--pid=host).  The process inside does not
 # have pid 1 and SIGKILL is propagated to the process inside, allowing
 # jenkins to kill it if needed.  This is only necessary for docker
-# daemons running as root.
-if ! detect_rootless; then
+# daemons running as root.  Jenkins containers keep their own PID
+# namespace: they run as the host user and could otherwise reach host
+# processes through /proc.  --init forwards signals to the build instead.
+if [[ -n "${CI_READ_ONLY}" ]]; then
+    DOCKER_FLAGS+=(--init)
+elif ! detect_rootless; then
     DOCKER_FLAGS+=(--pid=host)
 fi
 

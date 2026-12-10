@@ -32,12 +32,11 @@ stage('Build') {
     name: 'BUILD: CPU', folder: 'tvm/build-cpu', variables: ['PLATFORM=cpu']) {
     ci.docker_init(images.ci_cpu)
     withEnv(ci.build_environment()) {
-      sh(
-        script: """${docker_run} ${images.ci_cpu} bash -euo pipefail -c '
+      ci.docker_run("""${images.ci_cpu} bash -euo pipefail -c '
           source ./tests/scripts/task_install_build_dependencies.sh
           ./tests/scripts/task_build_cpu.sh
         '""",
-        label: 'Build cpu wheels and C++ tests',
+        'Build cpu wheels and C++ tests',
       )
     }
     ci.upload_artifacts('cpu', '--path "dist/*.whl"')
@@ -52,12 +51,11 @@ stage('Test') {
       variables: ['PLATFORM=cpu', 'TEST_STEP_NAME=unittest: CPU']) {
       ci.docker_init(images.ci_cpu)
       ci.download_artifacts('cpu')
-      sh (
-        script: """${docker_run} ${images.ci_cpu} bash -euo pipefail -c '
+      ci.docker_run("""${images.ci_cpu} bash -euo pipefail -c '
             source ./tests/scripts/test_task_install_dist_wheels.sh
             ./tests/scripts/task_python_unittest.sh
           '""",
-        label: 'Run Python unit tests',
+        'Run Python unit tests',
       )
     }
   })
