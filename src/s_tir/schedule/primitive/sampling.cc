@@ -170,10 +170,10 @@ int64_t SampleCategorical(LinearCongruentialEngine::TRandState* rand_state,
                           ffi::Optional<int64_t>* decision) {
   TVM_FFI_CHECK(candidates.size() == probs.size(), ValueError)
       << "number of candidates does not match number of probabilities.";
-  int32_t i = -1;
-  int32_t n = candidates.size();
+  int64_t i = -1;
+  int64_t n = candidates.size();
   if (decision->has_value()) {
-    i = static_cast<int32_t>(decision->value());
+    i = decision->value();
     TVM_FFI_CHECK(0 <= i && i < n, ValueError)
         << "Wrong decision value, where n = " << n << ", but decision is: " << i;
   } else {
@@ -185,7 +185,7 @@ int64_t SampleCategorical(LinearCongruentialEngine::TRandState* rand_state,
         << "Unexpected decision generated, where n = " << n << ", but decision is: " << i;
   }
 
-  *decision = static_cast<int64_t>(i);  // decision is guaranteed not to be nullptr.
+  *decision = i;  // decision is guaranteed not to be nullptr.
   return candidates[i];
 }
 
