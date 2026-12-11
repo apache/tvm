@@ -10050,6 +10050,25 @@ def test_resize(with_roi, roi_list, with_constant):
     check_correctness(model)
 
 
+@pytest.mark.parametrize("mode", ["linear", "cubic"])
+@pytest.mark.parametrize("antialias", [0, 1])
+def test_resize_antialias(mode, antialias):
+    sizes = helper.make_tensor("sizes", TensorProto.INT64, [4], [1, 1, 2, 2])
+    graph = helper.make_graph(
+        [helper.make_node("Resize", ["X", "", "", "sizes"], ["Y"], mode=mode, antialias=antialias)],
+        "resize_antialias",
+        [helper.make_tensor_value_info("X", TensorProto.FLOAT, [1, 1, 4, 4])],
+        [helper.make_tensor_value_info("Y", TensorProto.FLOAT, [1, 1, 2, 2])],
+        initializer=[sizes],
+    )
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 18)])
+    if antialias:
+        with pytest.raises(NotImplementedError, match="Resize does not support antialias"):
+            from_onnx(model, keep_params_in_input=False)
+    else:
+        check_correctness(model, opset=18)
+
+
 def test_resize_dynamic_roi_tf_crop_and_resize():
     """ROI is a graph input (not initializer), lowered through TOPI dynamic-ROI path."""
     resize_node = helper.make_node(
