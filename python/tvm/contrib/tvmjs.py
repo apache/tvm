@@ -167,7 +167,7 @@ class TensorCacheShardingManager:
 
     def commit(self):
         """Commit a record"""
-        if self.pending_nbytes != 0:
+        if self.curr_records:
             self._commit_internal(self.curr_data, self.curr_records)
             self.curr_data = bytearray()
             self.curr_records = []
