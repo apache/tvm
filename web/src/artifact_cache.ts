@@ -532,8 +532,10 @@ export class ArtifactIndexedDBCache implements ArtifactCacheTemplate {
       result = await this.asyncGetHelper(url);
     }
     if (result != null && typeof result === "object" && "data" in result) {
-      // `storetype` not used here because the data stored in indexedDB is already in that type
-      return result.data;
+      // `storetype` not used here because the data stored in indexedDB is already in that type.
+      // Binary payloads are persisted as Blob (see `addToIndexedDB`) to avoid Chromium's
+      // ~133 MB serialized-record limit for ArrayBuffers; convert back to ArrayBuffer on read.
+      return result.data instanceof Blob ? await result.data.arrayBuffer() : result.data;
     }
     throw Error("ArtifactIndexedDBCache failed to fetch: " + url);
   }
@@ -556,9 +558,17 @@ export class ArtifactIndexedDBCache implements ArtifactCacheTemplate {
       if (transaction === undefined) {
         return;
       }
+      // Store binary payloads as Blob to avoid Chromium's ~133 MB serialized-record
+      // limit for ArrayBuffers, and resolve on transaction commit rather than request
+      // success (which can fire before the transaction aborts on quota/size errors).
+      transaction.oncomplete = () => resolve();
+      transaction.onerror = (event) =>
+        reject((event.target as IDBTransaction | null)?.error || transaction.error);
+      transaction.onabort = () =>
+        reject(transaction.error || new DOMException("Cache transaction aborted", "AbortError"));
       const store = transaction.objectStore('urls');
-      const request = store.add({ data, url }); // Index DB follows a {value, key} format, instead of {key, value} format!
-      request.onsuccess = () => resolve();
+      const storedData = data instanceof ArrayBuffer ? new Blob([data]) : data;
+      const request = store.add({ data: storedData, url }); // Index DB follows a {value, key} format, instead of {key, value} format!
       request.onerror = (event) => reject((event.target as IDBRequest).error);
     });
   }
