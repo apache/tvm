@@ -19,7 +19,6 @@
 import tvm
 import tvm_tirx
 from tvm import te
-from tvm_tirx.sym.analyzer import Analyzer
 
 from .. import tag
 
@@ -132,7 +131,7 @@ def prelu(x, slope, axis=1):
     assert len(slope.shape) == 1
     assert axis < len(x.shape)
     channel_extent = x.shape[axis]
-    analyzer = Analyzer()
+    analyzer = tvm_tirx.sym.Analyzer()
     if analyzer.can_prove_equal(slope.shape[0], 1):
         slope = te.compute((channel_extent,), lambda c: slope[0], name="slope_broadcasted")
     else:
