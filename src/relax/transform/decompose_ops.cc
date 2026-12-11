@@ -28,10 +28,12 @@
 #include <tvm/relax/type.h>
 #include <tvm/tirx/function.h>
 
+#include <algorithm>
 #include <unordered_set>
 
 #include "../op/op_common.h"
 #include "../op/tensor/datatype.h"
+#include "../op/tensor/manipulate.h"
 #include "utils.h"
 
 namespace tvm {
@@ -126,8 +128,36 @@ Expr DecomposeLayerNorm(const Call& call) {
 
   Expr data = call->args[0];
   TensorType ty = MatchTensorType(data);
-  Expr gamma = call->args[1];
-  Expr beta = call->args[2];
+  if (ty->IsUnknownNdim() && (attrs->scale || attrs->center) && !attrs->axes.empty()) {
+    return call;
+  }
+
+  ffi::Array<int64_t> permutation;
+  ffi::Array<int64_t> expand_axes;
+  bool permute_affine = false;
+  if ((attrs->scale || attrs->center) && !attrs->axes.empty()) {
+    auto axes = NormalizeAxes(call, ty->ndim, attrs->axes);
+    permute_affine = !std::is_sorted(axes.begin(), axes.end());
+    int first_axis = *std::min_element(axes.begin(), axes.end());
+    // Leading dimensions broadcast implicitly. Insert singleton dimensions for other gaps.
+    for (int axis = first_axis; axis < ty->ndim; ++axis) {
+      auto it = std::find(axes.begin(), axes.end(), axis);
+      if (it == axes.end()) {
+        expand_axes.push_back(axis - first_axis);
+      } else {
+        permutation.push_back(it - axes.begin());
+      }
+    }
+  }
+  auto align_affine = [&](Expr param) {
+    if (permute_affine) {
+      param = permute_dims(param, permutation);
+    }
+    if (!expand_axes.empty()) {
+      param = expand_dims(param, expand_axes);
+    }
+    return param;
+  };
 
   const bool is_float16 = ty->dtype.value() == PrimType::Float(16);
   Expr stats_data = is_float16 ? astype(data, PrimType::Float(32)->dtype) : data;
@@ -144,10 +174,10 @@ Expr DecomposeLayerNorm(const Call& call) {
   }
 
   if (attrs->scale) {
-    out = multiply(out, gamma);
+    out = multiply(out, align_affine(call->args[1]));
   }
   if (attrs->center) {
-    out = add(out, beta);
+    out = add(out, align_affine(call->args[2]));
   }
 
   return out;
