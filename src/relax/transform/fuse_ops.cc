@@ -791,6 +791,54 @@ class FunctionCreator : public ExprMutator {
 };
 
 /*!
+ * \brief Collect, for every MatchCast of a Relax function, the symbolic vars it newly defines.
+ *
+ * `DefinableTIRVarsInType` also reports vars that are already in scope (function parameters,
+ * earlier MatchCasts), for which the MatchCast is merely a check. Only the first definition in
+ * scope may be treated as the producer of a symbolic var.
+ */
+class MatchCastNewDefCollector : public ExprVisitor {
+ public:
+  using Result = std::unordered_map<const ffi::Object*, std::vector<tvm::Var>>;
+
+  static Result Collect(const Function& func) {
+    MatchCastNewDefCollector collector;
+    for (const Var& param : func->params) {
+      for (const tvm::Var& v : DefinableTIRVarsInType(GetType(param))) {
+        collector.defined_.insert(v);
+      }
+    }
+    collector.VisitExpr(func->body);
+    return std::move(collector.result_);
+  }
+
+ private:
+  void VisitExpr_(const FunctionObj*) final {}  // nested functions have their own scope
+
+  void VisitExpr_(const IfExprObj* op) final {
+    VisitExpr(op->cond);
+    // Definitions made inside a branch are not visible after the If.
+    auto saved = defined_;
+    VisitExpr(op->true_branch);
+    defined_ = saved;
+    VisitExpr(op->false_branch);
+    defined_ = saved;
+  }
+
+  void VisitBinding_(const MatchCastObj* binding) final {
+    ExprVisitor::VisitBinding_(binding);
+    for (const tvm::Var& v : DefinableTIRVarsInType(binding->ty)) {
+      if (defined_.insert(v).second) {
+        result_[binding->var.get()].push_back(v);
+      }
+    }
+  }
+
+  std::unordered_set<tvm::Var> defined_;
+  Result result_;
+};
+
+/*!
  * \brief The ExprMutator used to fuse the operators in Relax functions
  * \details Given the partition results on the indexed-forward graph, for each group whose size is
  * larger than one, we create a new grouped function for it, containing all bindings in that group.
