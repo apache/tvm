@@ -2146,6 +2146,90 @@ class BaseFXGraphImporter(metaclass=abc.ABCMeta):
             relax.op.bucketize(input_tensor, boundaries, out_int32, right)
         )
 
+    def _searchsorted(self, node: fx.Node) -> relax.Var:
+        args = self.retrieve_args(node)
+        kwargs = self._retrieve_args(node.kwargs)
+        if kwargs.get("out") is not None:
+            raise NotImplementedError(
+                "torch.searchsorted with `out` is not currently supported in TVM Relax."
+            )
+        sorted_sequence = args[0] if args else kwargs["sorted_sequence"]
+
+        if len(args) > 1:
+            values = args[1]
+        else:
+            values = kwargs.get("input", kwargs.get("values", kwargs.get("self")))
+
+        if isinstance(values, int | float):
+            dtype = str(sorted_sequence.ty.dtype)
+            if isinstance(values, float) and not dtype.startswith("float") and dtype != "bfloat16":
+                import torch
+
+                dtype = self._convert_data_type(torch.get_default_dtype())
+                sorted_sequence = self.block_builder.emit(relax.op.astype(sorted_sequence, dtype))
+            elif dtype == "bool" and isinstance(values, int) and not isinstance(values, bool):
+                dtype = "int64"
+                sorted_sequence = self.block_builder.emit(relax.op.astype(sorted_sequence, dtype))
+            values = relax.const(values, dtype)
+
+        elif isinstance(getattr(values, "ty", None), PrimType):
+            dtype = str(sorted_sequence.ty.dtype)
+            if dtype == "bool" and values.ty.matches_code(DataTypeCode.INT, DataTypeCode.UINT):
+                dtype = "int64"
+                sorted_sequence = self.block_builder.emit(relax.op.astype(sorted_sequence, dtype))
+            values = self._prim_value_to_scalar_tensor(values, dtype)
+
+        sorter = kwargs.get("sorter", None)
+        if len(args) > 5:
+            sorter = args[5]
+        if sorter is not None:
+            raise NotImplementedError(
+                "torch.searchsorted with `sorter` is not currently supported in TVM Relax."
+            )
+
+        right = kwargs.get("right", False)
+        side = kwargs.get("side", None)
+
+        if side is not None:
+            if side not in ("left", "right"):
+                raise ValueError(f"side must be either 'left' or 'right', but got: {side}")
+            if side == "left" and right is True:
+                raise ValueError("side cannot be set to 'left' while right is True.")
+
+            right = side == "right"
+
+        out_int32 = kwargs.get("out_int32", False)
+
+        if isinstance(getattr(sorted_sequence, "ty", None), relax.TensorType) and isinstance(
+            getattr(values, "ty", None), relax.TensorType
+        ):
+            seq_dtype = str(sorted_sequence.ty.dtype)
+            val_dtype = str(values.ty.dtype)
+            if seq_dtype and val_dtype and seq_dtype != val_dtype:
+                import torch
+
+                seq_torch = getattr(torch, seq_dtype, None)
+                val_torch = getattr(torch, val_dtype, None)
+                if isinstance(seq_torch, torch.dtype) and isinstance(val_torch, torch.dtype):
+                    if values.ty.ndim == 0 and sorted_sequence.ty.ndim != 0:
+                        promoted = torch.result_type(
+                            torch.empty((0,), dtype=seq_torch, device="meta"),
+                            torch.empty((), dtype=val_torch, device="meta"),
+                        )
+                    else:
+                        promoted = torch.promote_types(seq_torch, val_torch)
+
+                    common_dtype = self._convert_data_type(promoted)
+                    if seq_dtype != common_dtype:
+                        sorted_sequence = self.block_builder.emit(
+                            relax.op.astype(sorted_sequence, common_dtype)
+                        )
+                    if val_dtype != common_dtype:
+                        values = self.block_builder.emit(relax.op.astype(values, common_dtype))
+        return self.block_builder.emit(
+            relax.op.searchsorted(sorted_sequence, values, out_int32=out_int32, right=right)
+        )
+
     ########## Manipulation ##########
 
     def _argsort(self, node: fx.Node) -> relax.Var:
