@@ -2128,6 +2128,32 @@ class BaseFXGraphImporter(metaclass=abc.ABCMeta):
             gathered_source = self.block_builder.emit(relax.op.reshape(gathered_source, x.ty.shape))
         return self.block_builder.emit(relax.op.where(mask, gathered_source, x))
 
+    def _scatter_add(self, node: fx.Node) -> relax.Var:
+        x = self.env[node.args[0]]
+        dim = node.args[1] if len(node.args) > 1 else node.kwargs.get("dim", 0)
+        index = self.env[node.args[2]]
+        src = self.env[node.args[3]]
+
+        # PyTorch only reads the leading index.shape region of src, but
+        # scatter_elements requires src.shape == index.shape, so trim src if larger.
+        idx_shape = list(node.args[2].meta["val"].shape)
+        src_shape = list(node.args[3].meta["val"].shape)
+        static = all(isinstance(s, int) for s in idx_shape + src_shape)
+        if static and idx_shape != src_shape:
+            ndim = len(idx_shape)
+            src = self.block_builder.emit(
+                relax.op.strided_slice(
+                    src,
+                    axes=list(range(ndim)),
+                    begin=[0] * ndim,
+                    end=[int(s) for s in idx_shape],
+                )
+            )
+
+        return self.block_builder.emit(
+            relax.op.scatter_elements(x, index, src, axis=dim, reduction="add")
+        )
+
     def _where(self, node: fx.Node) -> relax.Var:
         condition = self.env[node.args[0]]
         x = self.env[node.args[1]]

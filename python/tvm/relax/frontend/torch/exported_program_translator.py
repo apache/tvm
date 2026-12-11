@@ -1816,6 +1816,7 @@ class ExportedProgramImporter(BaseFXGraphImporter):
             "scalar_tensor.default": self._scalar_tensor,
             "scatter.src": self._scatter,
             "scatter.value": self._scatter_value,
+            "scatter_add.default": self._scatter_add,
             "rsub.Tensor": self._rsub,
             "rsub.Scalar": self._rsub,
             "selu.default": self._unary_op(relax.op.nn.selu),

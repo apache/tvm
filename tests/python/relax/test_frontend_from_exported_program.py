@@ -9333,5 +9333,34 @@ def test_masked_scatter_empty(x_shape, source_shape):
     verify_model_numerically(MaskedScatter(), (x, mask, source))
 
 
+def test_scatter_add():
+    class ScatterAdd(Module):
+        def forward(self, x, index, src):
+            return torch.scatter_add(x, 0, index, src)
+
+    @I.ir_module
+    class expected:
+        @R.function
+        def main(
+            x: R.Tensor((5, 3), dtype="float32"),
+            index: R.Tensor((2, 3), dtype="int64"),
+            src: R.Tensor((2, 3), dtype="float32"),
+        ) -> R.Tuple(R.Tensor((5, 3), dtype="float32")):
+            with R.dataflow():
+                lv: R.Tensor((5, 3), dtype="float32") = R.scatter_elements(
+                    x, index, src, axis=0, reduction="add"
+                )
+                gv: R.Tuple(R.Tensor((5, 3), dtype="float32")) = (lv,)
+                R.output(gv)
+            return gv
+
+    example_args = (
+        torch.randn(5, 3, dtype=torch.float32),
+        torch.randint(0, 5, (2, 3), dtype=torch.int64),
+        torch.randn(2, 3, dtype=torch.float32),
+    )
+    verify_model(ScatterAdd(), example_args, {}, expected)
+
+
 if __name__ == "__main__":
     tvm_tirx.testing.main()
