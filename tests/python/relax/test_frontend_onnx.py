@@ -13079,6 +13079,38 @@ def test_nms_runtime_iou_threshold(shape):
         np.testing.assert_array_equal(vm["main"](boxes, scores, iou).numpy(), expected)
 
 
+@pytest.mark.skipif(not tvm_tirx.runtime.enabled("llvm"), reason="LLVM is required")
+@pytest.mark.parametrize("shape", [[], [1]])
+def test_nms_runtime_output_limit(shape):
+    node = helper.make_node("NonMaxSuppression", ["boxes", "scores", "limit", "iou"], ["selected"])
+    graph = helper.make_graph(
+        [node],
+        "nms_runtime_limit",
+        [
+            helper.make_tensor_value_info("boxes", TensorProto.FLOAT, [1, 2, 4]),
+            helper.make_tensor_value_info("scores", TensorProto.FLOAT, [1, 2, 2]),
+            helper.make_tensor_value_info("limit", TensorProto.INT64, shape),
+        ],
+        [helper.make_tensor_value_info("selected", TensorProto.INT64, [None, 3])],
+        initializer=[helper.make_tensor("iou", TensorProto.FLOAT, [], [0.5])],
+    )
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 11)])
+    executable = relax.build(from_onnx(model), target="llvm")
+    vm = relax.VirtualMachine(executable, tvm_tirx.cpu())
+    boxes = tvm_tirx.runtime.tensor(np.array([[[0, 0, 1, 1], [2, 2, 3, 3]]], dtype="float32"))
+    scores = tvm_tirx.runtime.tensor(np.array([[[0.9, 0.8], [0.7, 0.9]]], dtype="float32"))
+    expected = [
+        np.empty((0, 3), dtype="int64"),
+        [[0, 0, 0], [0, 1, 1]],
+        [[0, 0, 0], [0, 0, 1], [0, 1, 1], [0, 1, 0]],
+    ]
+    for limit in (0, 1, 2, 10):
+        limit_tensor = tvm_tirx.runtime.tensor(np.array(limit, dtype="int64").reshape(shape))
+        np.testing.assert_array_equal(
+            vm["main"](boxes, scores, limit_tensor).numpy(), expected[min(limit, 2)]
+        )
+
+
 # align_corners=None omits the attribute, exercising the ONNX default of 0.
 def test_affine_grid():
     def verify_affine_grid(align_corners, expected):
