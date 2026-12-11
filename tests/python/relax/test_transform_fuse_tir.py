@@ -17,6 +17,7 @@
 
 from __future__ import annotations
 
+import pytest
 import tvm_ffi
 
 import tvm
@@ -2074,6 +2075,43 @@ def test_inplace_simple():
             return gv1
 
     _check(Module, Expected)
+
+
+def test_reject_unreturned_inplace_input():
+    @I.ir_module
+    class Module:
+        @Ts.function(private=True)
+        def add_inplace(a: T.Tensor((4,), "float32"), b: T.Tensor((4,), "float32")):
+            for i in range(4):
+                with Ts.sblock("add"):
+                    vi = Ts.axis.spatial(4, i)
+                    b[vi] = a[vi] + b[vi]
+
+        @Ts.function(private=True)
+        def negate(x: T.Tensor((4,), "float32"), out: T.Tensor((4,), "float32")):
+            for i in range(4):
+                with Ts.sblock("negate"):
+                    vi = Ts.axis.spatial(4, i)
+                    out[vi] = -x[vi]
+
+        @R.function(private=True)
+        def fused(a: R.Tensor((4,), "float32"), b: R.Tensor((4,), "float32")):
+            R.func_attr({"Primitive": True})
+            cls = Module
+            updated = R.call_tir_inplace(
+                cls.add_inplace, (a, b), inplace_indices=[1], ty_args=[R.Tensor((4,), "float32")]
+            )
+            out = R.call_tir(cls.negate, (updated,), ty_args=[R.Tensor((4,), "float32")])
+            return out
+
+        @R.function
+        def main(a: R.Tensor((4,), "float32"), b: R.Tensor((4,), "float32")):
+            cls = Module
+            out = cls.fused(a, b)
+            return out
+
+    with pytest.raises(ValueError, match="input 1 is modified in-place but not returned"):
+        relax.transform.FuseTIR()(Module)
 
 
 def test_fuse_inplace_and_non_inplace():
