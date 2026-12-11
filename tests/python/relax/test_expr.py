@@ -301,6 +301,13 @@ def test_shape_expr():
         rx.ShapeExpr([m, 3])
 
 
+@pytest.mark.parametrize("constructor", [rx.ShapeExpr, rx.ShapeType])
+def test_shape_rejects_vector_dimension(constructor):
+    vector = tirx.Var("v", "int64x2")
+    with pytest.raises(RuntimeError, match="the value in ShapeType can only have dtype of int64"):
+        constructor([vector])
+
+
 def test_prim_value_helper_from_python_scalar():
     int_value = rx.prim_value(1)
     assert isinstance(int_value, tvm_tirx.ir.IntImm)
