@@ -1300,6 +1300,84 @@ def test_bitwise_not():
 
 
 @pytest.mark.parametrize(
+    "dtype, direction, values, counts, expected",
+    [
+        (
+            TensorProto.UINT8,
+            "LEFT",
+            [255],
+            [8, 0, 0, 0, 0, 0, 0, 0],
+            [0, 255, 255, 255, 255, 255, 255, 255],
+        ),
+        (
+            TensorProto.UINT8,
+            "RIGHT",
+            [255],
+            [8, 0, 1, 9, 255, 2, 3, 7],
+            [0, 255, 127, 0, 0, 63, 31, 1],
+        ),
+        (
+            TensorProto.INT8,
+            "LEFT",
+            [[-3], [3]],
+            [-1, 0, 1, 8, 127, 2, -128, 6],
+            [[0, -3, -6, 0, 0, -12, 0, 64], [0, 3, 6, 0, 0, 12, 0, -64]],
+        ),
+        (
+            TensorProto.INT8,
+            "RIGHT",
+            [[-3], [3]],
+            [-1, 0, 1, 8, 127, 2, -128, 6],
+            [[-1, -3, -2, -1, -1, -1, -1, -1], [0, 3, 1, 0, 0, 0, 0, 0]],
+        ),
+    ],
+    ids=["uint8-left", "uint8-right", "int8-left", "int8-right"],
+)
+def test_bitshift_opset28_out_of_range(dtype, direction, values, counts, expected):
+    np_dtype = helper.tensor_dtype_to_np_dtype(dtype)
+    data = np.asarray(values, dtype=np_dtype)
+    shifts = np.asarray(counts, dtype=np_dtype)
+    expected = np.asarray(expected, dtype=np_dtype)
+    node = helper.make_node("BitShift", ["data", "shifts"], ["output"], direction=direction)
+    graph = helper.make_graph(
+        [node],
+        "bitshift_opset28",
+        [
+            helper.make_tensor_value_info("data", dtype, data.shape),
+            helper.make_tensor_value_info("shifts", dtype, shifts.shape),
+        ],
+        [helper.make_tensor_value_info("output", dtype, expected.shape)],
+    )
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 28)])
+    mod = relax.transform.LegalizeOps()(from_onnx(model))
+    with tvm_tirx.ir.transform.PassContext(opt_level=3):
+        vm = relax.VirtualMachine(tvm.compile(mod, target="llvm"), tvm_tirx.cpu())
+    result = vm["main"](tvm_tirx.runtime.tensor(data), tvm_tirx.runtime.tensor(shifts))
+    np.testing.assert_array_equal(result.numpy(), expected, strict=True)
+
+
+def test_bitshift_opset28_constant():
+    dtype = TensorProto.INT8
+    nodes = [
+        make_constant_node("data", dtype, [2, 1], [-3, 3]),
+        make_constant_node("shifts", dtype, [3], [-1, 1, 8]),
+        helper.make_node("BitShift", ["data", "shifts"], ["output"], direction="RIGHT"),
+    ]
+    graph = helper.make_graph(
+        nodes,
+        "bitshift_opset28_constant",
+        [],
+        [helper.make_tensor_value_info("output", dtype, [2, 3])],
+    )
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 28)])
+    mod = from_onnx(model)
+    assert not collect_relax_call_ops(mod["main"])
+    vm = relax.VirtualMachine(tvm.compile(mod, target="llvm"), tvm_tirx.cpu())
+    expected = np.array([[-1, -2, -1], [0, 1, 0]], dtype="int8")
+    np.testing.assert_array_equal(vm["main"]().numpy(), expected, strict=True)
+
+
+@pytest.mark.parametrize(
     "op_name",
     [
         "Sin",
