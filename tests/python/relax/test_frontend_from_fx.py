@@ -3645,7 +3645,7 @@ def test_interpolate():
                     layout="NCHW",
                     method="nearest_neighbor",
                     coordinate_transformation_mode="asymmetric",
-                    rounding_method="round",
+                    rounding_method="floor",
                     cubic_alpha=-0.75,
                     cubic_exclude=0,
                     extrapolation_value=0,
@@ -3846,6 +3846,36 @@ def test_interpolate():
 
     verify_model(Interpolate8(), input_info_5d, {}, expected8)
 
+    class Interpolate9(Module):
+        def forward(self, input):
+            return torch.nn.functional.interpolate(input, (5, 5), mode="nearest-exact")
+
+    @tvm_tirx.script.ir_module
+    class expected9:
+        @R.function
+        def main(input_1: R.Tensor((1, 3, 10, 10), dtype="float32")) -> R.Tensor(
+            (1, 3, 5, 5), dtype="float32"
+        ):
+            # block 0
+            with R.dataflow():
+                lv: R.Tensor((1, 3, 5, 5), dtype="float32") = R.image.resize2d(
+                    input_1,
+                    (5, 5),
+                    roi=[0.000000, 0.000000, 0.000000, 0.000000],
+                    layout="NCHW",
+                    method="nearest_neighbor",
+                    coordinate_transformation_mode="half_pixel",
+                    rounding_method="round_prefer_ceil",
+                    cubic_alpha=-0.75,
+                    cubic_exclude=0,
+                    extrapolation_value=0,
+                )
+                gv: R.Tensor((1, 3, 5, 5), dtype="float32") = lv
+                R.output(gv)
+            return gv
+
+    verify_model(Interpolate9(), input_info, {}, expected9)
+
 
 def test_interpolate_nhwc_layout():
     input_info = [([1, 10, 10, 3], "float32")]
@@ -3869,7 +3899,7 @@ def test_interpolate_nhwc_layout():
                     layout="NHWC",
                     method="nearest_neighbor",
                     coordinate_transformation_mode="asymmetric",
-                    rounding_method="round",
+                    rounding_method="floor",
                     cubic_alpha=-0.75,
                     cubic_exclude=0,
                     extrapolation_value=0,
