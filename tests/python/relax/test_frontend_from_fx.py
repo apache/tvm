@@ -6151,6 +6151,65 @@ def test_where():
     )
 
 
+def test_where_dtype_promotion():
+    class Where(Module):
+        def forward(self, condition, x, y):
+            return torch.where(condition, x, y)
+
+    @tvm_tirx.script.ir_module
+    class ExpectedCastX:
+        @R.function
+        def main(
+            inp_0: R.Tensor((5, 3), dtype="bool"),
+            inp_1: R.Tensor((5, 3), dtype="int64"),
+            inp_2: R.Tensor((5, 3), dtype="float32"),
+        ) -> R.Tensor((5, 3), dtype="float32"):
+            with R.dataflow():
+                lv: R.Tensor((5, 3), dtype="float32") = R.astype(inp_1, dtype="float32")
+                lv1: R.Tensor((5, 3), dtype="float32") = R.where(inp_0, lv, inp_2)
+                gv: R.Tensor((5, 3), dtype="float32") = lv1
+                R.output(gv)
+            return gv
+
+    @tvm_tirx.script.ir_module
+    class ExpectedCastY:
+        @R.function
+        def main(
+            inp_0: R.Tensor((5, 3), dtype="bool"),
+            inp_1: R.Tensor((5, 3), dtype="float32"),
+            inp_2: R.Tensor((5, 3), dtype="int64"),
+        ) -> R.Tensor((5, 3), dtype="float32"):
+            with R.dataflow():
+                lv: R.Tensor((5, 3), dtype="float32") = R.astype(inp_2, dtype="float32")
+                lv1: R.Tensor((5, 3), dtype="float32") = R.where(inp_0, inp_1, lv)
+                gv: R.Tensor((5, 3), dtype="float32") = lv1
+                R.output(gv)
+            return gv
+
+    @tvm_tirx.script.ir_module
+    class ExpectedZeroD:
+        @R.function
+        def main(
+            inp_0: R.Tensor((4,), dtype="bool"),
+            inp_1: R.Tensor((4,), dtype="float32"),
+            inp_2: R.Tensor((), dtype="float64"),
+        ) -> R.Tensor((4,), dtype="float32"):
+            with R.dataflow():
+                lv: R.Tensor((), dtype="float32") = R.astype(inp_2, dtype="float32")
+                lv1: R.Tensor((4,), dtype="float32") = R.where(inp_0, inp_1, lv)
+                gv: R.Tensor((4,), dtype="float32") = lv1
+                R.output(gv)
+            return gv
+
+    verify_model(
+        Where(), [([5, 3], "bool"), ([5, 3], "int64"), ([5, 3], "float32")], {}, ExpectedCastX
+    )
+    verify_model(
+        Where(), [([5, 3], "bool"), ([5, 3], "float32"), ([5, 3], "int64")], {}, ExpectedCastY
+    )
+    verify_model(Where(), [([4], "bool"), ([4], "float32"), ([], "float64")], {}, ExpectedZeroD)
+
+
 def test_bucketize():
     class Bucketize(Module):
         def forward(self, input_tensor, boundaries):
