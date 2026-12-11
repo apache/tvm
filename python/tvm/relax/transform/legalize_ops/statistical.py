@@ -135,8 +135,15 @@ def _te_median(
 
 @register_legalize("relax.mean")
 def _mean(bb: BlockBuilder, call: Call) -> Expr:
+    def te_mean(x: te.Tensor, axis: list[int], keepdims: bool) -> te.Tensor:
+        res = _te_mean(x, axis, keepdims)
+        # Integer inputs are promoted to the int64 element count; divide there and cast back,
+        # since the count may not fit in narrow integer types. variance/std keep the wider
+        # intermediate so dev * dev does not overflow.
+        return res if res.dtype == x.dtype else topi.cast(res, x.dtype)
+
     return bb.call_te(
-        _te_mean, call.args[0], call.attrs.axis, call.attrs.keepdims, function_name_hint="mean"
+        te_mean, call.args[0], call.attrs.axis, call.attrs.keepdims, function_name_hint="mean"
     )
 
 
