@@ -4955,8 +4955,15 @@ class LayerNormalization(OnnxOpConverter):
                 return relax.op.nn.layer_norm(data, scale, bias, axes, epsilon)
 
         stats_data = data if dtype == "float32" else bb.emit(relax.op.astype(data, "float32"))
-        mean = bb.emit(relax.op.mean(stats_data, axis=axes, keepdims=True))
-        centered = bb.emit(relax.op.subtract(stats_data, mean))
+        # A float32 sum drops the low bits of a large shared offset (apache/tvm#21082).
+        # Recover them from the mean of the residuals, and keep those residuals for
+        # the variance so centering is not rounded back onto the original magnitude.
+        # relax.mean itself is unchanged; only this LayerNormalization expansion is.
+        coarse_mean = bb.emit(relax.op.mean(stats_data, axis=axes, keepdims=True))
+        residual = bb.emit(relax.op.subtract(stats_data, coarse_mean))
+        delta = bb.emit(relax.op.mean(residual, axis=axes, keepdims=True))
+        mean = bb.emit(relax.op.add(coarse_mean, delta))
+        centered = bb.emit(relax.op.subtract(residual, delta))
         variance = relax.op.mean(relax.op.multiply(centered, centered), axis=axes, keepdims=True)
         inv_std_dev = bb.emit(
             relax.op.rsqrt(relax.op.add(variance, relax.const(epsilon, dtype="float32")))
