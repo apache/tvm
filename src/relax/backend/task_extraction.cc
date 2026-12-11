@@ -128,7 +128,7 @@ class TaskExtractor : public ExprVisitor {
       // blocks. This way, "nn_conv2d_add_nn_relu" will have a smaller number of blocks than
       // "nn_conv2d_add_add_nn_relu" and will be selected to tune.
       if (BlockCounter::GetSBlockCount(func) < BlockCounter::GetSBlockCount(alt_func)) {
-        weight += it->second->weight;
+        weight = it->second->weight;
         func2task_.erase(it->first);
       }
     }
