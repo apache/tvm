@@ -6103,11 +6103,18 @@ class SplitToSequence(OnnxOpConverter):
             split = list(split[:-1])
         else:
             chunk_size = int(split)
+            if chunk_size <= 0:
+                raise ValueError("SplitToSequence scalar split must be positive")
             dim_size = input_shape[axis]
 
             if isinstance(dim_size, int | tvm_tirx.ir.IntImm):
                 dim_size_int = int(dim_size)
-                split = math.ceil(dim_size_int / chunk_size)
+                sections, remainder = divmod(dim_size_int, chunk_size)
+                if remainder:
+                    # Equal sections can move elements out of the full-sized chunks.
+                    split = list(range(chunk_size, dim_size_int, chunk_size))
+                else:
+                    split = sections
             else:
                 raise NotImplementedError(
                     "SplitToSequence with dynamic dim size and scalar split is not supported."
