@@ -13657,6 +13657,42 @@ def test_roi_align():
     )
 
 
+def test_roi_align_max_mode():
+    """Regression test for apache/tvm#21040: RoiAlign mode=max must match
+    onnxruntime instead of returning the average of the sample points."""
+    x = np.arange(64, dtype="float32").reshape(1, 1, 8, 8) / 10.0
+    rois = np.array([[1.0, 1.0, 6.0, 6.0]], dtype="float32")
+    batch_indices = np.zeros((1,), dtype="int64")
+    inputs = {"X": x, "rois": rois, "batch_indices": batch_indices}
+
+    for mode in ("max", "avg"):
+        node = helper.make_node(
+            "RoiAlign",
+            inputs=["X", "rois", "batch_indices"],
+            outputs=["Y"],
+            mode=mode,
+            coordinate_transformation_mode="half_pixel",
+            sampling_ratio=1,
+            output_height=2,
+            output_width=2,
+            spatial_scale=1.0,
+        )
+        graph = helper.make_graph(
+            [node],
+            "roi_align_max_test",
+            inputs=[
+                helper.make_tensor_value_info("X", TensorProto.FLOAT, [1, 1, 8, 8]),
+                helper.make_tensor_value_info("rois", TensorProto.FLOAT, [1, 4]),
+                helper.make_tensor_value_info("batch_indices", TensorProto.INT64, [1]),
+            ],
+            outputs=[helper.make_tensor_value_info("Y", TensorProto.FLOAT, [1, 1, 2, 2])],
+        )
+        model = helper.make_model(graph, producer_name="roi_align_max_test")
+        # mode=max must match onnxruntime's [1.0125, 1.125, 1.9125, 2.025];
+        # mode=avg must stay [1.575, 1.825, 3.575, 3.825].
+        check_correctness(model, inputs, opset=16)
+
+
 def test_if():
     """Test ONNX If operator with scalar and tensor bool conditions."""
 
