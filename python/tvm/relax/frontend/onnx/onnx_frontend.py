@@ -444,6 +444,32 @@ class QuantizeLinear(OnnxOpConverter):
 
 
 class DequantizeLinear(OnnxOpConverter):
+    @staticmethod
+    def _dequantize(bb, x, scale, zp, axis, out_dtype):
+        input_shape = x.ty.shape
+        if isinstance(input_shape, relax.ShapeExpr) and -len(input_shape) <= axis < len(
+            input_shape
+        ):
+            extent = input_shape[axis]
+            analyzer = tvm_tirx.sym.Analyzer()
+
+            def match_channel_extent(param):
+                shape = param.ty.shape
+                if not isinstance(shape, relax.ShapeExpr) or len(shape) != 1:
+                    return param
+                size = shape[0]
+                if (
+                    analyzer.can_prove_equal(size, 1)
+                    or analyzer.can_prove_equal(size, extent)
+                    or analyzer.can_prove(tirx.NE(size, extent))
+                ):
+                    return param
+                return bb.match_cast(param, relax.TensorType([extent], param.ty.dtype))
+
+            scale = match_channel_extent(scale)
+            zp = match_channel_extent(zp)
+        return relax.op.dequantize(x, scale, zp, axis=axis, out_dtype=out_dtype)
+
     @classmethod
     def _impl_v10(cls, bb, inputs, attr, params):
         x, scale = inputs[0], inputs[1]
@@ -453,7 +479,7 @@ class DequantizeLinear(OnnxOpConverter):
             axis = 0
         if zp is None:
             zp = relax.const(0, x.ty.dtype.dtype)
-        return relax.op.dequantize(x, scale, zp, axis=axis, out_dtype="float32")
+        return cls._dequantize(bb, x, scale, zp, axis=axis, out_dtype="float32")
 
     @classmethod
     def _impl_v13(cls, bb, inputs, attr, params):
@@ -464,7 +490,7 @@ class DequantizeLinear(OnnxOpConverter):
             axis = 0
         if zp is None:
             zp = relax.const(0, x.ty.dtype.dtype)
-        return relax.op.dequantize(x, scale, zp, axis=axis, out_dtype="float32")
+        return cls._dequantize(bb, x, scale, zp, axis=axis, out_dtype="float32")
 
     @classmethod
     def _impl_v19(cls, bb, inputs, attr, params):
@@ -476,7 +502,7 @@ class DequantizeLinear(OnnxOpConverter):
         out_dtype = scale.ty.dtype.dtype
         if zp is None:
             zp = relax.const(0, x.ty.dtype.dtype)
-        return relax.op.dequantize(x, scale, zp, axis=axis, out_dtype=out_dtype)
+        return cls._dequantize(bb, x, scale, zp, axis=axis, out_dtype=out_dtype)
 
     @classmethod
     def _impl_v21(cls, bb, inputs, attr, params):
@@ -490,7 +516,7 @@ class DequantizeLinear(OnnxOpConverter):
         out_dtype = scale.ty.dtype.dtype
         if zp is None:
             zp = relax.const(0, x.ty.dtype.dtype)
-        return relax.op.dequantize(x, scale, zp, axis=axis, out_dtype=out_dtype)
+        return cls._dequantize(bb, x, scale, zp, axis=axis, out_dtype=out_dtype)
 
     @classmethod
     def _impl_v23(cls, bb, inputs, attr, params):
@@ -505,7 +531,7 @@ class DequantizeLinear(OnnxOpConverter):
         out_dtype = get_type(output_dtype) if output_dtype else scale.ty.dtype.dtype
         if zp is None:
             zp = relax.const(0, x.ty.dtype.dtype)
-        return relax.op.dequantize(x, scale, zp, axis=axis, out_dtype=out_dtype)
+        return cls._dequantize(bb, x, scale, zp, axis=axis, out_dtype=out_dtype)
 
 
 class DynamicQuantizeLinear(OnnxOpConverter):

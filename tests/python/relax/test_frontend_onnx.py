@@ -14762,6 +14762,35 @@ def test_quantizelinear_singleton_qparams_opset10():
     check_correctness(model, inputs={"x": x}, opset=10, check_dtypes=True)
 
 
+@pytest.mark.skipif(not tvm_tirx.runtime.enabled("llvm"), reason="LLVM is required")
+def test_dequantizelinear_independent_symbolic_qparam_shapes():
+    node = helper.make_node("DequantizeLinear", ["x", "scale", "zero_point"], ["y"], axis=-1)
+    graph = helper.make_graph(
+        [node],
+        "dequantize_symbolic_qparams",
+        [
+            helper.make_tensor_value_info("x", TensorProto.UINT8, ["N", "C"]),
+            helper.make_tensor_value_info("scale", TensorProto.FLOAT, ["S"]),
+            helper.make_tensor_value_info("zero_point", TensorProto.UINT8, ["Z"]),
+        ],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT, ["N", "C"])],
+    )
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 19)])
+    executable = relax.build(from_onnx(model), target="llvm")
+    vm = relax.VirtualMachine(executable, tvm_tirx.cpu())
+    x = np.arange(6, dtype="uint8").reshape(2, 3)
+    scale = np.array([0.25, 0.5, 1], dtype="float32")
+    zero_point = np.array([0, 1, 2], dtype="uint8")
+    to_tensor = tvm_tirx.runtime.tensor
+    expected = (x.astype("float32") - zero_point) * scale
+    np.testing.assert_allclose(
+        vm["main"](*map(to_tensor, (x, scale, zero_point))).numpy(), expected
+    )
+    for bad_scale, bad_zero_point in ((scale[:2], zero_point), (scale, zero_point[:2])):
+        with pytest.raises(RuntimeError, match="match_cast error.*shape"):
+            vm["main"](*map(to_tensor, (x, bad_scale, bad_zero_point)))
+
+
 def test_dequantizelinear_singleton_qparams_opset10():
     """DequantizeLinear must treat shape-[1] scale/zp as scalar in opset10."""
     node = helper.make_node("DequantizeLinear", ["x", "scale", "zero_point"], ["y"])
