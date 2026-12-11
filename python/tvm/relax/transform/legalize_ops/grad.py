@@ -53,15 +53,16 @@ def _grad_nll_loss_backward(bb: BlockBuilder, call: Call) -> Expr:
         return x if x.ndim == 0 else topi.sum(x)
 
     def te_nll_loss_backward(output_grad, predictions, targets, weights, reduction, ignore_index):
-        # handle ignore_index
-        if ignore_index >= 0:
-            weights = te.compute(
-                weights.shape,
-                lambda i: tirx.Select(i == ignore_index, tirx.const(0, weights.dtype), weights(i)),
-                "weights_new",
-            )
-
-        all_weights = te.compute(targets.shape, lambda *i: weights(targets(*i)), "all_weights")
+        # if_then_else rather than Select, so ignored targets never load weights out of bounds
+        all_weights = te.compute(
+            targets.shape,
+            lambda *i: tirx.if_then_else(
+                targets(*i) == ignore_index,
+                tirx.const(0, weights.dtype),
+                weights(targets(*i)),
+            ),
+            "all_weights",
+        )
 
         # handle reduction
         if reduction == "sum":

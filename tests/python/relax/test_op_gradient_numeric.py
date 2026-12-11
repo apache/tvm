@@ -768,6 +768,45 @@ def test_nll_loss_no_batch(nll_reduction1, nll_weighted1, nll_ignore_index1):
     )
 
 
+@pytest.mark.skipif(not device_enabled("llvm"), reason="llvm not enabled")
+def test_nll_loss_backward_ignored_target_does_not_read_weights():
+    target = "llvm"
+    dev = tvm_tirx.cpu()
+    ignore_index = -100
+    output_grad = relax.Var("output_grad", relax.TensorType((), "float64"))
+    predictions = relax.Var("predictions", relax.TensorType((2, 4), "float64"))
+    targets = relax.Var("targets", relax.TensorType((2,), "int64"))
+    weights = relax.Var("weights", relax.TensorType((4,), "float64"))
+    bb = relax.BlockBuilder()
+    with bb.function("main", [output_grad, predictions, targets, weights]):
+        out = bb.emit(
+            relax.op.grad.nll_loss_backward(
+                output_grad, predictions, targets, weights, "mean", ignore_index
+            )
+        )
+        bb.emit_func_output(out)
+    vm = relax.VirtualMachine(tvm.compile(LegalizeOps()(bb.get()), target), dev)
+
+    # Embed the weights in a larger buffer filled with a sentinel, so a load of
+    # weights[ignore_index] would change the mean reduction's weight sum.
+    buffer = np.full((300,), 500.0)
+    offset = 128
+    while (buffer.ctypes.data + offset * 8) % 64 != 0:
+        offset += 1
+    buffer[offset : offset + 4] = [1.0, 2.0, 3.0, 4.0]
+    weights_tvm = tvm_ffi.from_dlpack(buffer[offset : offset + 4])
+
+    grad = vm["main"](
+        tvm_tirx.runtime.tensor(np.array(1.0), dev),
+        tvm_tirx.runtime.tensor(np.random.uniform(-4, 0, (2, 4)), dev),
+        tvm_tirx.runtime.tensor(np.array([1, ignore_index]), dev),
+        weights_tvm,
+    )
+    expected = np.zeros((2, 4))
+    expected[0, 1] = -1.0
+    tvm_tirx.testing.assert_allclose(grad.numpy(), expected)
+
+
 @pytest.mark.parametrize(
     "c2d_shape1,c2d_shape2,c2d_kwargs",
     [
