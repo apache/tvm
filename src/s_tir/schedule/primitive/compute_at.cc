@@ -79,6 +79,98 @@ class NotAllRequiredBlocksAreVisitedError : public ScheduleErrorContextObj {
 };
 
 /*!
+ * \brief An error raised when reverse-compute-at would move a block into a loop that executes
+ * after some of the block's consumers, so that those consumers would read before the write.
+ */
+class ConsumerBeforeLoopError : public ScheduleErrorContextObj {
+ public:
+  explicit ConsumerBeforeLoopError(IRModule mod, SBlock block, std::vector<SBlock> consumers)
+      : mod_(mod), block_(std::move(block)), consumers_(std::move(consumers)) {}
+
+  ffi::String FastErrorString() const final {
+    return "ScheduleError: Some consumers of the block are outside the target loop and execute "
+           "before it";
+  }
+
+  ffi::String DetailRenderTemplate() const final {
+    std::ostringstream os;
+    os << "The block {0} cannot be reverse-computed at the target loop, because some of its "
+          "consumer(s) are outside the loop and execute before it. Moving the block into the loop "
+          "would make them read the block's output before it is written. List of the "
+          "consumer(s):";
+    for (int i = 0, n = consumers_.size(); i < n; ++i) {
+      os << "{" << (i + 1) << "}";
+    }
+    return os.str();
+  }
+
+  IRModule mod() const final { return mod_; }
+
+  ffi::Array<ffi::ObjectRef> LocationsOfInterest() const final {
+    ffi::Array<ffi::ObjectRef> locations{block_};
+    for (const SBlock& consumer : consumers_) {
+      locations.push_back(consumer);
+    }
+    return locations;
+  }
+
+ private:
+  IRModule mod_;
+  SBlock block_;
+  std::vector<SBlock> consumers_;
+};
+
+/*!
+ * \brief Collect the given consumer blocks that execute before the given loop in the scope.
+ * Consumers under the loop are not collected.
+ * \param scope_body The body of the scope root, whose subtrees are visited in execution order
+ * \param loop The target loop
+ * \param consumer_srefs The consumers of the block
+ * \return The consumers that appear before `loop` in execution order
+ */
+std::vector<SBlock> FindConsumersBeforeLoop(const Stmt& scope_body, const ForObj* loop,
+                                            const ffi::Array<StmtSRef>& consumer_srefs) {
+  class Finder : public StmtExprVisitor {
+   public:
+    using StmtExprVisitor::Visit_;
+
+    ffi::Optional<VisitInterrupt> Visit(ffi::AnyView value) override {
+      // Exprs hold no blocks; once the loop is reached, everything left runs at or after it.
+      if (loop_visited_ || value.as<ExprObj>()) return std::nullopt;
+      return StmtExprVisitor::Visit(value);
+    }
+
+    ffi::Optional<VisitInterrupt> Visit_(const ForObj* op) final {
+      if (op == loop_) {
+        loop_visited_ = true;
+        return std::nullopt;
+      }
+      return StmtExprVisitor::Visit_(op);
+    }
+
+    ffi::Optional<VisitInterrupt> Visit_(const SBlockRealizeObj* realize) final {
+      if (consumers_.count(realize->block.get())) {
+        before_loop_.push_back(realize->block);
+      }
+      return StmtExprVisitor::Visit_(realize);
+    }
+
+    const ForObj* loop_;
+    std::unordered_set<const StmtObj*> consumers_;
+    std::vector<SBlock> before_loop_;
+    bool loop_visited_ = false;
+  };
+
+  auto finder = ffi::make_object<Finder>();
+  finder->loop_ = loop;
+  for (const StmtSRef& consumer_sref : consumer_srefs) {
+    finder->consumers_.insert(consumer_sref->stmt);
+  }
+  finder->Visit(scope_body);
+  return std::move(finder->before_loop_);
+}
+
+/*!
  * \brief An error raised when the given block is not in the same block scope as the given loop,
  * or the given loop is the ancestor of the given block.
  */
@@ -771,6 +863,16 @@ void ComputeAtOrReverseComputeAtImpl(ScheduleState self, const StmtSRef& block_s
       /*producer_srefs=*/producer_srefs,
       /*consumer_srefs=*/consumer_srefs, /*block2realize=*/&block2realize,
       /*index=*/index);
+  // Check condition 6): in reverse-compute-at, no consumer outside the loop may execute before it.
+  // This is implied by the producer check when the block has producers, but not otherwise.
+  if (!is_compute_at && !consumer_srefs.empty()) {
+    std::vector<SBlock> consumers_before_loop =
+        FindConsumersBeforeLoop(scope_root->body, loop, consumer_srefs);
+    if (!consumers_before_loop.empty()) {
+      throw MakeScheduleError<ConsumerBeforeLoopError>(self->mod, ffi::GetRef<SBlock>(block),
+                                                       consumers_before_loop);
+    }
+  }
   // Step 4. Calculate the region provided by a single execution instance of `block`,
   // as well as the region required by dependent blocks under `loop`.
   // Here is the definition of `provide` and `require`:
