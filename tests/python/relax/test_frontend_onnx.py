@@ -10179,6 +10179,35 @@ def test_resize_nd_sizes():
         assert seen_call_tir
 
 
+@pytest.mark.parametrize("use_sizes", [False, True], ids=["scales", "sizes"])
+@pytest.mark.parametrize("axis", [None, 0, 1], ids=["spatial_only", "batch", "channel"])
+def test_resize_leading_axes(use_sizes, axis):
+    input_shape = [4, 2, 2, 2]
+    scales = [1.0, 1.0, 2.0, 2.0]
+    if axis is not None:
+        scales[axis] = 0.5
+    output_shape = [int(dim * scale) for dim, scale in zip(input_shape, scales)]
+    if use_sizes:
+        inputs = ["X", "", "", "sizes"]
+        parameter = helper.make_tensor("sizes", TensorProto.INT64, [4], output_shape)
+    else:
+        inputs = ["X", "", "scales"]
+        parameter = helper.make_tensor("scales", TensorProto.FLOAT, [4], scales)
+    graph = helper.make_graph(
+        [helper.make_node("Resize", inputs, ["Y"])],
+        "resize_leading_axes",
+        [helper.make_tensor_value_info("X", TensorProto.FLOAT, input_shape)],
+        [helper.make_tensor_value_info("Y", TensorProto.FLOAT, output_shape)],
+        initializer=[parameter],
+    )
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 18)])
+    if axis is None:
+        check_correctness(model, opset=18)
+    else:
+        with pytest.raises(NotImplementedError, match="Resize cannot resize the batch or channel"):
+            from_onnx(model, keep_params_in_input=False)
+
+
 def test_resize_5d_emits_relax_resize3d():
     resize_node = helper.make_node(
         "Resize",
