@@ -25,3 +25,5 @@ export TVM_TEST_MARKER="gpu"
 export TVM_TEST_TARGETS='cuda;metal;rocm;nvptx'
 
 ./tests/scripts/task_python_unittest.sh
+
+# zz-i236907: mark this PR as a CI image-delivery canary (no functional change).
