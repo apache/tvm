@@ -277,5 +277,22 @@ def test_topi_tan_requires_float_dtype():
         topi.tan(x)
 
 
+@pytest.mark.skipif(not tvm_tirx.runtime.enabled("llvm"), reason="LLVM is not enabled")
+@pytest.mark.parametrize(
+    "dtype", ["uint8", "uint16", "uint32", "uint64", "int8", "int16", "int32", "int64"]
+)
+def test_topi_rsqrt_integer_dtype_promotion(dtype):
+    """Regression test for unsigned integer promotion in rsqrt (#21111)."""
+    values = np.array([1, 4, 16, 64], dtype=dtype)
+    x = te.placeholder(values.shape, dtype=dtype, name="x")
+    y = topi.rsqrt(x)
+    assert y.dtype == "float32"
+
+    executable = tvm_tirx.tirx.compile(te.create_function([x, y]), target="llvm")
+    actual = tvm_tirx.runtime.empty(values.shape, "float32")
+    executable(tvm_tirx.runtime.tensor(values), actual)
+    tvm_tirx.testing.assert_allclose(actual.numpy(), [1.0, 0.5, 0.25, 0.125], atol=1e-5, rtol=1e-5)
+
+
 if __name__ == "__main__":
     tvm_tirx.testing.main()
