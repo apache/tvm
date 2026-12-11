@@ -21,7 +21,6 @@ import tvm_tirx
 from tvm import te
 
 from .. import tag
-from ..utils import get_const_int
 
 
 @tvm.te.tag_scope(tag=tag.ELEMWISE)
@@ -114,7 +113,7 @@ def prelu(x, slope, axis=1):
         Input argument.
 
     slope : tvm.te.Tensor
-        Channelised slope tensor for prelu
+        One slope or one slope per channel.
 
     axis : int
         The axis where the channel data needs to be applied
@@ -131,11 +130,14 @@ def prelu(x, slope, axis=1):
 
     assert len(slope.shape) == 1
     assert axis < len(x.shape)
-    if slope.shape[0] == 1:
-        slope = te.compute(
-            (get_const_int(x.shape[axis]),), lambda c: slope[0], name="slope_broadcasted"
+    channel_extent = x.shape[axis]
+    analyzer = tvm_tirx.sym.Analyzer()
+    if analyzer.can_prove_equal(slope.shape[0], 1):
+        slope = te.compute((channel_extent,), lambda c: slope[0], name="slope_broadcasted")
+    else:
+        assert analyzer.can_prove_equal(slope.shape[0], channel_extent), (
+            "PReLU slope extent must be 1 or equal to the channel extent"
         )
-    assert get_const_int(slope.shape[0]) == get_const_int(x.shape[axis])
 
     def _compute_channelwise(*indices):
         xval = x(*indices)
