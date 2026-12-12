@@ -24,8 +24,21 @@ import sys
 import tempfile
 
 import tvm_tirx.testing
+from tvm.contrib import pickle_memoize
 
 TEST_SCRIPT_FILE = pathlib.Path(__file__).with_name("pickle_memoize_script.py").resolve()
+
+
+def test_empty_cache_file_is_a_cache_miss(tmp_path, monkeypatch):
+    monkeypatch.setattr(pickle_memoize, "GLOBAL_CACHE_DIR", tmp_path)
+    cache = pickle_memoize.Cache("empty.pkl", save_at_exit=False)
+    cache.path.touch()
+
+    assert cache.cache == {}
+    cache.cache["answer"] = 42
+    cache.dirty = True
+    cache.save()
+    assert pickle_memoize.Cache("empty.pkl", save_at_exit=False).cache == {"answer": 42}
 
 
 def test_cache_dir_not_in_current_working_dir():
