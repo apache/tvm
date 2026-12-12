@@ -59,13 +59,10 @@ def download(url, path, overwrite=False, size_compare=False, retries=3):
             import requests
 
             file_size = path.stat().st_size
-            res_head = requests.head(url)
-            res_get = requests.get(url, stream=True)
-            if "Content-Length" not in res_head.headers:
-                res_get = urllib2.urlopen(url)
-            url_file_size = int(res_get.headers["Content-Length"])
-            if url_file_size != file_size:
-                LOG.warning("Existing file %s has incorrect size, downloading fresh copy", path)
+            with requests.get(url, stream=True) as response:
+                content_length = response.headers.get("Content-Length")
+            if content_length is None or int(content_length) != file_size:
+                LOG.warning("Cannot verify existing file size for %s, downloading fresh copy", path)
                 download(url, path, overwrite=True, size_compare=False, retries=retries)
                 return
 
