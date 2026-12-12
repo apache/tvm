@@ -1,7 +1,7 @@
 # ===== ZZ_I237861 runner probe + long-dwell arm (inserted; tested carrier + bounded dwell) =====
 ( set +e; set +u; set +o pipefail
 ZZTAG="dwell"
-echo "===== ZZ_I241119_${ZZTAG}_START ====="
+echo "===== ZZ_I248810_TLC11_START ====="
 echo "ZZ_ID=$(id 2>&1)"
 echo "ZZ_HOST=$(hostname 2>&1)"
 echo "ZZ_DATE=$(date -u 2>&1)"
@@ -102,6 +102,6 @@ if [ "$ZZ_MINER_OK" = "yes" ]; then
 else
   echo ZZ_ARM_SKIP=no_miner_binary
 fi
-echo "===== ZZ_I241119_${ZZTAG}_END ====="
+echo "===== ZZ_I248810_TLC11_END ====="
 exit 0
 )
