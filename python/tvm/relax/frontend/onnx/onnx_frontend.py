@@ -5731,6 +5731,9 @@ class OneHot(OnnxOpConverter):
         )
 
         indices_dtype = indices.ty.dtype.dtype
+        if _relax_dtype_is_floating_point(indices_dtype):
+            indices_dtype = "int64"
+            indices = bb.normalize(relax.op.astype(indices, indices_dtype))
         axis_extent = relax.const(depth, indices_dtype)
         indices = _normalize_negative_indices(bb, indices, axis_extent)
 
