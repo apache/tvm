@@ -25,32 +25,33 @@ with one block of 256 threads.
 
     import numpy as np
     import tvm
-    from tvm.script import tirx as T
+    from tvm.script import tirx as Tx
 
-    @T.prim_func
-    def scale(A_ptr: T.handle, B_ptr: T.handle):
-        A = T.match_buffer(A_ptr, (256,), "float32")
-        B = T.match_buffer(B_ptr, (256,), "float32")
 
-        T.device_entry()                 # everything below runs on the device
-        bx = T.cta_id([1])               # 1 block  (blockIdx)
-        tx = T.thread_id([256])          # 256 threads per block (threadIdx)
+    @Tx.function
+    def scale(A: Tx.Tensor((256,), "float32"), B: Tx.Tensor((256,), "float32")):
 
-        B[tx] = A[tx] * T.float32(2.0)
+        Tx.device_entry(launch=Tx.cuda.LaunchConfig(grid=(1,), block=(256,)))  # everything below runs on the device
+        bx = Tx.cuda.block_idx("x")  # 1 block  (blockIdx)
+        tx = Tx.cuda.thread_idx("x")  # 256 threads per block (threadIdx)
+
+        B[tx] = A[tx] * Tx.float32(2.0)
+
 
     # compile for CUDA through the TIRx pipeline -> an Executable
-    exe = tvm.compile(tvm.IRModule({"main": scale}),
-                      target=tvm.target.Target("cuda"), tir_pipeline="tirx")
+    exe = tvm.compile(
+        tvm.IRModule({"main": scale}), target=tvm.target.Target("cuda"), tir_pipeline="tirx"
+    )
 
     dev = tvm.cuda(0)
     a = tvm.runtime.tensor(np.random.rand(256).astype("float32"), device=dev)
     b = tvm.runtime.tensor(np.zeros(256, "float32"), device=dev)
-    exe(a, b)                            # run
-    print(exe.mod.imports[0].inspect_source())   # the generated CUDA C
+    exe(a, b)  # run
+    print(exe.mod.imports[0].inspect_source())  # the generated CUDA C
 
 What the surrounding calls do:
 
-- ``tvm.IRModule({"main": scale})`` wraps the ``PrimFunc`` into an *IRModule* — a
+- ``tvm.IRModule({"main": scale})`` wraps the ``Function`` into an *IRModule* — a
   named collection of functions; ``"main"`` is the entry point the compiler builds
   and the symbol you call.
 - ``tvm.compile(mod, target=..., tir_pipeline="tirx")`` returns an **Executable**:
@@ -79,7 +80,7 @@ generated indexing.
 .. note::
 
    The compiled ``Executable`` also accepts CUDA ``torch`` tensors **directly**
-   (zero-copy, via DLPack) — no conversion step needed:
+   through TVM FFI tensor interop, without an explicit conversion step:
 
    .. code-block:: python
 
@@ -89,5 +90,5 @@ generated indexing.
        exe(a, b)
        torch.testing.assert_close(b, a * 2)
 
-The following chapters expand each piece: :doc:`functions`, :doc:`buffers`,
+The following chapters expand each piece: :doc:`functions`, :doc:`tensors`,
 :doc:`control_flow`, :doc:`threads_sync`, and :doc:`compiling`.

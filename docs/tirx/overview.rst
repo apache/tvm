@@ -37,7 +37,7 @@ is built on top of the TVM compiler infrastructure.
 
    A TIRx kernel keeps orchestration — pipeline state, roles, synchronization,
    and backend intrinsics — in hardware-native source, while execution scope,
-   tensor layout, and tile primitive dispatch expose the recurring tile
+   tensor layout, and tile op dispatch expose the recurring tile
    structure to the compiler. Higher-level systems build on the same structure.
 
 Design Philosophy
@@ -58,26 +58,69 @@ kernel that frequently require expert control — pipeline structure,
 synchronization, role assignment, memory placement, and backend intrinsics — in
 hardware-native source code. At the same time, it exposes the recurring tile-level
 structure to the compiler through three constructs: *execution scope*, *tensor
-layout*, and *tile primitive dispatch*. Orchestration stays in hardware-native
+layout*, and *tile op dispatch*. Orchestration stays in hardware-native
 source code, while the recurring tile-level structure becomes visible to the
 compiler. Hardware-native control is powerful but costs engineering effort;
-exposing recurring operations as tile primitives relieves this, since authors
+exposing recurring operations as tile ops relieves this, since authors
 reuse a dispatched implementation instead of re-writing the same operation for
 each kernel and backend.
 
 The result is a DSL that can **grow with the hardware**. A new feature can first
-be used directly as a native intrinsic, and later become a reusable primitive
+be used directly as a native intrinsic, and later become a reusable tile op
 once the pattern stabilizes. This is the core design philosophy behind TIRx:
 keep the foundation small and explicit, and let the backend library evolve as
 new accelerator generations arrive.
 
+.. _tirx-programming-model:
+
 The Programming Model
 ---------------------
 
-A TIRx program reads as a structured native kernel: loops, branches, buffers,
+A TIRx program reads as a structured native kernel: loops, branches, tensors,
 synchronization, pipeline state, backend intrinsics, and hardware roles are
-written directly. Tile primitives appear exactly where a repeated hardware-level
+written directly. Tile ops appear exactly where a repeated hardware-level
 operation should become reusable and dispatchable.
+
+Authoring layers and IR
+~~~~~~~~~~~~~~~~~~~~~~~
+
+TIRx programs use one TVMScript dialect alias::
+
+   from tvm.script import tirx as Tx
+
+The namespace exposes three authoring layers.  They share the same TIRx
+program, but enter the compiler at different levels:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 25 30 45
+
+   * - Authoring layer
+     - Syntax
+     - Representation and lowering
+   * - Core language
+     - ``Tx.*``
+     - Creates TIRx statements, expressions, tensors, and control flow.
+   * - Tile ops
+     - ``Tx.cuda.tile.*`` / ``Tx.trn.tile.*``
+     - Creates an ordinary void ``Call`` that is replaced by its backend instruction
+       implementation during tile dispatch.
+   * - Backend operations
+     - ``Tx.cuda.*`` and ``Tx.ptx.*``
+     - Creates backend calls directly; these calls bypass tile dispatch.
+
+``tvm.script.tirx`` is the construction syntax for the ``tvm.tirx`` object
+model, not a separate IR.  Tile dispatch and layout/scope lowering replace
+high-level TIRx nodes with lower-level TIRx statements and calls.  They do not
+convert the program to the separate ``tvm.tir`` object model.
+
+.. code-block:: text
+
+   Tx.* ──────────────────────────────▶ TIRx statements and expressions ──────┐
+   backend.tile.* ─▶ Evaluate(Call) ─▶ instruction lowering ─────────────────────────┤
+   Tx.cuda.* / Tx.ptx.* ─────────────▶ backend calls ─────────────────────────┤
+                                                                               ▼
+                                             layout and scope lowering ─▶ codegen
 
 The model has three core ingredients.
 
@@ -85,26 +128,27 @@ Execution scope
 ~~~~~~~~~~~~~~~~~
 
 Execution scope describes both the active participants and the logical scope of
-a primitive invocation. Control flow such as ``if wg_id == ...``,
+a tile op invocation. Control flow such as ``if wg_id == ...``,
 ``warp_id == ...``, or ``cbx == ...`` selects which hardware roles enter a
-region, while predicates such as ``T.cuda.elect_sync()`` further select the
-issuing thread.
+region, while predicates such as ``Tx.cuda.elect_sync()`` further select the
+issuing lane within each active warp. To obtain one issuer for a wider scope,
+first select one warp and then use ``elect_sync`` inside it.
 
-The primitive namespace is also part of the scope. For example, ``Tx.wg.*``
-denotes warpgroup-level primitives, while an unqualified ``Tx.*`` call defaults
-to thread-level invocation.
+Tile ops declare their execution scope explicitly. For example,
+``scope="warpgroup"`` selects warpgroup cooperation; ``scope="thread"``
+is the default on backend tensor instructions.
 
 Tensor layout
 ~~~~~~~~~~~~~~
 
 Tensor layout, with a storage-first interface, describes how logical
 tensors map to physical resources. A tile may live in global memory, shared
-memory, registers, tensor memory, or accelerator SRAM.
+memory, per-thread local storage, tensor memory, or accelerator SRAM.
 Users declare where each tile lives and how its elements are spread across
-lanes, warps, and registers; tile primitive dispatch reads those declarations to
-choose an implementation. A layout is a storage description, not a
-loop-transformation utility: users may construct a tile's layout, but never use
-layouts to transform loops.
+lanes, warps, and per-thread storage elements; tile op lowering uses
+those declarations to validate operand mappings and generate addresses. A layout
+is a storage description, not a loop-transformation utility: users may construct
+a tile's layout, but never use layouts to transform loops.
 
 .. seealso::
 
@@ -112,29 +156,33 @@ layouts to transform loops.
    design rationale — is described in :doc:`layout`, which also has an
    interactive explorer.
 
-Tile primitive dispatch
-~~~~~~~~~~~~~~~~~~~~~~~~~
+Tile op dispatch
+~~~~~~~~~~~~~~~~
 
-Tile primitive dispatch selects an implementation according to the primitive,
-the current execution scope, the operand layouts, and the target backend. For
-example:
+Each backend registers lowering implementations for its tile ops. On CUDA,
+the caller selects an exact PTX instruction, including its qualifiers::
 
-- A ``copy`` primitive may dispatch to TMA, vectorized loads/stores,
-  tensor-memory movement, accelerator DMA, or another backend-specific
-  implementation.
-- A matrix-multiply primitive may dispatch to WGMMA, ``tcgen05``, a
-  systolic-array instruction, or a backend-specific matmul engine.
+   Tx.cuda.tile.apply(Tx.ptx["ld.global.v4.b32"], registers, global_words)
 
-Once a variant is selected, dispatch generates the loops and addressing to
-apply that instruction across the whole tile.
+Each instruction defines a canonical operand pattern. The caller prepares
+views with the required atom coordinates and repeat axes; lowering checks the
+operand shapes, physical layouts, and execution scope, then emits that same
+instruction for each repeat coordinate. The caller controls vector width,
+matrix shape, transpose mode, temporary storage, and synchronization.
+``Tx.cuda.tile.ewise`` repeats a caller-defined scalar function over registers.
+
+Trainium exposes named instruction ops such as ``load``, ``store``,
+``tensor_copy``, ``matmul``, and ``tensorreduce``. Their lowering checks the
+instruction's operand and layout requirements and generates the corresponding
+NKI calls.
 
 Putting it together
 ~~~~~~~~~~~~~~~~~~~~~
 
 Across a full kernel, orchestration stays in ordinary source code, and the
-recurring hardware operations appear as tile primitives. For the building blocks —
-TMA loads, ``tcgen05`` async MMA, reductions, and the rest — see the per-dispatch
-walkthroughs in :doc:`tile_primitives`.
+recurring hardware operations appear as tile ops. For the building blocks —
+TMA loads, ``tcgen05`` async MMA, Trainium reductions, and the rest — see the
+instruction walkthroughs in :doc:`tile_ops`.
 
 What TIRx Enables
 -----------------
@@ -148,7 +196,7 @@ A stable extension boundary for future hardware
 
 New hardware support is a staged process rather than a redesign of the DSL: a
 feature is first exposed as a backend intrinsic, then promoted into a tile
-primitive once the usage pattern repeats. Future hardware grows the backend
+op once the usage pattern repeats. Future hardware grows the backend
 library, not the core language.
 
 Megakernels and composable tile tasks
@@ -173,9 +221,9 @@ Agentic kernel programming
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 TIRx exposes its IR and compiler utilities through TVM FFI across Python, C++,
-and Rust, and offers a structured search space with dense, pre-benchmark
-feedback (well-formedness, synchronization validity, race-freedom, value
-simulation).
+and Rust. Its structured IR supports inspection and well-formedness checks
+before a kernel is benchmarked, while target compilation and execution provide
+the final validation of backend-specific behavior.
 
 .. figure:: https://raw.githubusercontent.com/tlc-pack/web-data/main/images/tirx/tirx_agentic.webp
    :align: center
@@ -191,6 +239,8 @@ Next Steps
 ----------
 
 - :doc:`install` — install TIRx and the kernel library.
-- :doc:`layout` — the tensor layout model with an interactive explorer.
+- :doc:`native_basics/cuda/first_kernel` — write and compile a first CUDA kernel.
+- :doc:`programming/index` — the complete programming guide.
+- :doc:`layout` and :doc:`tile_ops` — reusable tensor and tile abstractions.
 - :doc:`arch/index` — compiler internals (lowering pipeline, passes, codegen).
-- :doc:`api/index` — the ``tvm.tirx`` Python API.
+- :doc:`api/index` — authoring, IR, compiler, and extension API signatures.

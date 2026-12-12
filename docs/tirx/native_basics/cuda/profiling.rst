@@ -24,13 +24,15 @@ timers and ``nsys`` tell you how long a launch took, but not how that time split
 across the regions *inside* one kernel — the TMA loads, the mainloop MMAs, the
 softmax, the epilogue.
 
-``tvm.tirx.bench.CudaProfiler`` is a lightweight, in-kernel event tracer for
+``tvm_tirx.testing.bench.CudaProfiler`` is a lightweight, in-kernel event tracer for
 exactly this. You bracket regions of device code with ``start`` / ``end``
-markers; at runtime one leader thread per block stamps the GPU global timer into
-a buffer you pass in as an ordinary kernel argument. After the launch you read
-the buffer back and decode it into per-region durations or a Perfetto timeline.
+markers; at runtime one leader thread per ``(block, group)`` track stamps the GPU
+global timer into a tensor you pass in as an ordinary kernel argument. After the
+launch you read the tensor back and decode it into per-region durations or a
+Perfetto timeline.
 
-It is *not* zero cost — every event is a ``%globaltimer`` read plus a global
+It is *not* zero cost — every event reads the low 32 bits through
+``%globaltimer_lo`` and performs a global
 store, and every thread in the region pays a block fence — so it is a
 profiling/debugging tool, not something you leave on in production.
 
@@ -46,56 +48,62 @@ are a plain ``enum.Enum`` whose integer values start at 0 and index a names list
     from enum import Enum
     import numpy as np
     import tvm
-    from tvm.script import tirx as T
-    from tvm.tirx.bench import CudaProfiler, export_to_perfetto_trace
+    from tvm.script import tirx as Tx
+    from tvm_tirx.testing.bench import CudaProfiler, export_to_perfetto_trace
 
     NUM_BLOCKS, BLOCK, NUM_GROUPS = 4, 128, 1
-    WRITE_STRIDE = NUM_BLOCKS * NUM_GROUPS   # >= number of (block, group) lanes
-    PROF_SIZE = 4096                         # uint64 slots in the profiler buffer
+    WRITE_STRIDE = NUM_BLOCKS * NUM_GROUPS  # >= number of (block, group) lanes
+    PROF_SIZE = 4096  # uint64 slots in the profiler tensor
     N = NUM_BLOCKS * BLOCK
+
 
     class Ev(Enum):
         Load = 0
         Compute = 1
         Store = 2
 
+
     EV_NAMES = ["load", "compute", "store"]
 
-    @T.prim_func
-    def profiled_kernel(out_ptr: T.handle, inp_ptr: T.handle, prof_ptr: T.handle):
-        out = T.match_buffer(out_ptr, (N,), "float32")
-        inp = T.match_buffer(inp_ptr, (N,), "float32")
-        prof = T.match_buffer(prof_ptr, (PROF_SIZE,), "uint64")
-        T.device_entry()
-        bid = T.cta_id([NUM_BLOCKS])
-        tid = T.thread_id([BLOCK])
+
+    @Tx.function
+    def profiled_kernel(
+        out: Tx.Tensor((N,), "float32"),
+        inp: Tx.Tensor((N,), "float32"),
+        prof: Tx.Tensor((PROF_SIZE,), "uint64"),
+    ):
+
+        Tx.device_entry(launch=Tx.cuda.LaunchConfig(grid=(NUM_BLOCKS,), block=(BLOCK,)))
+        bid = Tx.cuda.block_idx("x")
+        tid = Tx.cuda.thread_idx("x")
         idx = bid * BLOCK + tid
 
         # Construct the profiler inside the kernel; only the leader thread writes.
-        p = CudaProfiler(prof, write_stride=WRITE_STRIDE, num_groups=NUM_GROUPS,
-                         default_leader=(tid == 0))
-        p.init(0)                  # group_id = 0; also stamps the buffer header at slot 0
+        p = CudaProfiler(
+            prof, write_stride=WRITE_STRIDE, num_groups=NUM_GROUPS, default_leader=(tid == 0)
+        )
+        p.init(0)  # group_id = 0; also stamps the tensor header at slot 0
 
         p.start(Ev.Load)
-        x: T.f32 = inp[idx]
+        x: Tx.f32 = inp[idx]
         p.end(Ev.Load)
 
         p.start(Ev.Compute)
-        acc: T.f32 = T.float32(0)
+        acc: Tx.f32 = Tx.float32(0)
         for _ in range(4000):
-            acc = acc * T.float32(1.0001) + x
+            acc = acc * Tx.float32(1.0001) + x
         p.end(Ev.Compute)
 
         p.start(Ev.Store)
         out[idx] = acc
         p.end(Ev.Store)
 
-        p.finalize()               # mark this (block, group) lane done
+        p.finalize()  # mark this (block, group) lane done
 
 Run it and read the trace
 -------------------------
 
-Allocate a zeroed ``uint64`` buffer, pass it as the last argument, then read it
+Allocate a zeroed ``uint64`` tensor, pass it as the last argument, then read it
 back. Each record is one ``uint64``: the high 32 bits are the timestamp, the low
 32 bits a packed tag, so decoding is plain bit-twiddling on the host.
 
@@ -119,28 +127,36 @@ back. Each record is one ``uint64``: the high 32 bits are the timestamp, the low
         if word == 0:
             continue
         ts, tag = word >> 32, word & 0xFFFFFFFF
-        block = (tag >> 12) // NUM_GROUPS
+        block_group = tag >> 12
+        block, group = block_group // NUM_GROUPS, block_group % NUM_GROUPS
         event_idx, event_type = (tag >> 2) & 0x3FF, tag & 0x3   # 0=start 1=end 2=instant 3=finalize
         if event_type == 0:
-            opens[(block, event_idx)] = ts
+            opens[(block, group, event_idx)] = ts
         elif event_type == 1:
-            spans.setdefault(block, []).append((EV_NAMES[event_idx], ts - opens[(block, event_idx)]))
-    for block in sorted(spans):
-        print(f"block {block}:", ", ".join(f"{n}={d}ns" for n, d in spans[block]))
+            key = (block, group)
+            spans.setdefault(key, []).append(
+                (EV_NAMES[event_idx], ts - opens[(block, group, event_idx)])
+            )
+    for block, group in sorted(spans):
+        values = ", ".join(f"{n}={d}ns" for n, d in spans[(block, group)])
+        print(f"block {block} group {group}: {values}")
 
     export_to_perfetto_trace(prof_np, "cudaprofiler.perfetto-trace", EV_NAMES)
 
 Durations are stable to within a few percent (they shift with GPU clocks)::
 
-    block 0: load=32ns, compute=8704ns, store=64ns
-    block 1: load=96ns, compute=8704ns, store=64ns
-    block 2: load=96ns, compute=8704ns, store=64ns
-    block 3: load=96ns, compute=8704ns, store=64ns
+    block 0 group 0: load=32ns, compute=8704ns, store=64ns
+    block 1 group 0: load=96ns, compute=8704ns, store=64ns
+    block 2 group 0: load=96ns, compute=8704ns, store=64ns
+    block 3 group 0: load=96ns, compute=8704ns, store=64ns
 
 ``export_to_perfetto_trace`` writes ``cudaprofiler.perfetto-trace`` from the same
-records; drop it onto https://ui.perfetto.dev for an interactive timeline. Because
-the timestamps come from the global ``%globaltimer`` (not a per-SM cycle counter),
-events from different blocks share one time axis and are directly comparable.
+records; it uses PyTorch for host-side decoding and requires the optional
+``tg4perfetto`` package (install it with
+``pip install git+https://github.com/ihavnoid/tg4perfetto.git``). Drop the result
+onto https://ui.perfetto.dev for an interactive timeline. Because the timestamps
+come from the global timer (not a per-SM cycle counter), events from different
+blocks share one time axis and are directly comparable.
 
 On a real kernel
 ----------------
@@ -165,14 +181,14 @@ The API
 Construct the profiler **inside** the kernel body and call four methods:
 
 * ``init(group_id)`` — once per thread; ``group_id`` selects the sub-track and
-  stamps the buffer header at slot 0.
+  stamps the tensor header at slot 0.
 * ``start(event_type, leader=None)`` / ``end(event_type, leader=None)`` — open and
   close a region. Every thread executes them, but only the leader stores a record.
 * ``finalize(leader=None)`` — write a terminal record for this lane.
 
 Constructor arguments:
 
-* ``profiler_buffer`` — the ``uint64`` buffer you pass into the kernel.
+* ``profiler_tensor`` — the ``uint64`` tensor you pass into the kernel.
 * ``write_stride`` — how far each leader advances between writes. Must be ``>=``
   the number of ``(block, group)`` lanes so per-lane streams never collide;
   ``NUM_BLOCKS * NUM_GROUPS`` is the tight value, a persistent-grid kernel uses
@@ -225,10 +241,10 @@ different amounts of compute, so their tracks have different durations:
     p.start(Ev.Compute)
     if tid < 128:
         for _ in range(1000):           # warp-group 0: light
-            acc = acc * T.float32(1.0001) + x
+            acc = acc * Tx.float32(1.0001) + x
     else:
         for _ in range(5000):           # warp-group 1: heavy
-            acc = acc * T.float32(1.0001) + x
+            acc = acc * Tx.float32(1.0001) + x
     p.end(Ev.Compute)
 
 ::
@@ -264,7 +280,7 @@ track:
 What each call wraps
 --------------------
 
-The methods are thin wrappers around the ``T.cuda.timer_*`` intrinsics, which
+The methods are thin wrappers around the ``Tx.cuda.timer_*`` intrinsics, which
 lower to small ``__device__`` helpers emitted into the generated CUDA. The
 profiler keeps two per-thread ``"local"`` scratch slots — the running tag and
 write cursor — and every record is written by:
@@ -272,12 +288,12 @@ write cursor — and every record is written by:
 .. code-block:: c++
 
     // tvm_builtin_get_timestamp() == asm("mov.u32 %0, %globaltimer_lo;")
-    profiler_buffer[profiler_write_offset[0]] =
+    profiler_tensor[profiler_write_offset[0]] =
         ((uint64_t)tvm_builtin_get_timestamp() << 32) | (profiler_tag[0] | event_bits);
     profiler_write_offset[0] += profiler_write_stride;   // global store; only the leader runs this
 
 ``init`` computes ``BLOCK_GROUP_IDX = block_idx * num_groups + group_id``, writes
-the header ``profiler_buffer[0] = ((uint64_t)num_groups << 32) | num_blocks`` from
+the header ``profiler_tensor[0] = ((uint64_t)num_groups << 32) | num_blocks`` from
 block 0 / ``threadIdx.x == 0``, and seeds this lane's cursor to ``1 +
 BLOCK_GROUP_IDX`` and tag to ``BLOCK_GROUP_IDX << 12``. ``start`` writes the record
 (``event_bits = (event << 2) | 0``) then ``__threadfence_block()``; ``end`` fences
@@ -288,7 +304,7 @@ brackets the region's memory traffic, and why the markers perturb the kernel.
 Usage notes and caveats
 -----------------------
 
-* **Zero the buffer before the launch.** The decoder treats ``0`` as "empty" and
+* **Zero the tensor before the launch.** The decoder treats ``0`` as "empty" and
   reads the grid shape from slot 0, which only block 0 / thread 0 writes.
 * **Exactly one leader per (block, group).** Each thread keeps its own cursor,
   initialized to ``1 + block_group``; two leaders in the same lane write the same
@@ -296,7 +312,7 @@ Usage notes and caveats
   warp.
 * **Call ``init`` once, before any ``start``.** It seeds each thread's tag and
   cursor; without it both are garbage.
-* **Size ``write_stride`` and the buffer together.** The largest slot a lane
+* **Size ``write_stride`` and the tensor together.** The largest slot a lane
   touches is ``1 + block_group + (records_per_lane - 1) * write_stride``;
   over-allocate, unused slots stay ``0`` and are skipped.
 * **``%globaltimer_lo`` is only the low 32 bits of the nanosecond timer.** It wraps

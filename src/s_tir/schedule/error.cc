@@ -16,6 +16,8 @@
  * specific language governing permissions and limitations
  * under the License.
  */
+#include <tvm/ffi/extra/visit_error_context.h>
+#include <tvm/ffi/reflection/registry.h>
 #include <tvm/script/printer/printer.h>
 
 #include "./utils.h"
@@ -24,7 +26,21 @@ namespace tvm {
 namespace s_tir {
 using namespace tvm::tirx;
 
-ffi::String ScheduleError::RenderReport(const ffi::String& primitive) const {
+const ScheduleErrorContextObj* GetScheduleErrorContext(const ffi::Error& error) {
+  if (auto context = error.extra_context()) {
+    if (const auto* payload = context->as<ScheduleErrorContextObj>()) {
+      return payload;
+    }
+    if (const auto* visit_context = context->as<ffi::VisitErrorContextObj>()) {
+      if (visit_context->prev_error_context) {
+        return visit_context->prev_error_context.value().as<ScheduleErrorContextObj>();
+      }
+    }
+  }
+  return nullptr;
+}
+
+ffi::String ScheduleErrorContextObj::RenderReport(const ffi::String& primitive) const {
   IRModule mod = this->mod();
   std::ostringstream os;
 
@@ -35,7 +51,6 @@ ffi::String ScheduleError::RenderReport(const ffi::String& primitive) const {
   int n_locs = locs.size();
   std::string msg = DetailRenderTemplate();
   PrinterConfig cfg;
-  cfg->syntax_sugar = false;
   if (n_locs > 0) {
     for (int i = 0; i < n_locs; ++i) {
       std::string name = locs[i]->GetTypeKey() + '#' + std::to_string(i);
@@ -55,6 +70,8 @@ ffi::String ScheduleError::RenderReport(const ffi::String& primitive) const {
   os << "Error message: " << msg;
   return os.str();
 }
+
+TVM_FFI_STATIC_INIT_BLOCK() { ffi::reflection::ObjectDef<ScheduleErrorContextObj>(); }
 
 }  // namespace s_tir
 }  // namespace tvm

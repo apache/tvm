@@ -16,7 +16,18 @@
 # under the License.
 """Multibox location transform for object detection."""
 
-from . import _ffi_api
+import tvm_ffi
+
+from tvm_tirx.ir import Attrs
+from tvm_tirx.ir import Call as _Call
+from tvm_tirx.ir.attrs import make_node as _make_attrs
+from tvm_tirx.ir.location import UNKNOWN_LOC as _UNKNOWN_LOC
+from tvm_tirx.ir.location import Location as _Location
+
+
+@tvm_ffi.register_object("relax.attrs.MultiboxTransformLocAttrs")
+class MultiboxTransformLocAttrs(Attrs):
+    """Attributes for vision.multibox_transform_loc"""
 
 
 def multibox_transform_loc(
@@ -27,8 +38,12 @@ def multibox_transform_loc(
     threshold=0.0,
     variances=(1.0, 1.0, 1.0, 1.0),
     keep_background=True,
+    apply_softmax=True,
+    *,
+    ty=None,
+    loc: _Location = _UNKNOWN_LOC,
 ):
-    """SSD / TFLite-style decode: priors + offsets → boxes; logits → softmax scores.
+    """SSD / TFLite-style decode: priors + offsets → boxes; prepare class scores.
 
     Box decode follows TFLite ``DecodeCenterSizeBoxes``; expected tensor layout matches
     ``tflite_frontend.convert_detection_postprocess`` (loc reorder yxhw→xywh, anchor ltrb).
@@ -36,7 +51,7 @@ def multibox_transform_loc(
     Parameters
     ----------
     cls_pred : relax.Expr
-        ``[B, C, N]`` class logits (pre-softmax).
+        ``[B, C, N]`` class logits or scores.
     loc_pred : relax.Expr
         ``[B, 4*N]`` per-anchor encodings as ``(x,y,w,h)`` after reorder (see above).
     anchor : relax.Expr
@@ -51,6 +66,8 @@ def multibox_transform_loc(
         encoded height/width terms inside ``exp(...)`` and can overflow in float32/float16.
     keep_background : bool
         If False, set output scores at class index 0 to zero.
+    apply_softmax : bool
+        If True, apply softmax over the class axis before thresholding.
 
     Returns
     -------
@@ -74,12 +91,17 @@ def multibox_transform_loc(
     (ranks, dtypes, ``loc_pred.shape[1] % 4 == 0`` when known, batch match when both batch
     axes are known, etc.) still run where applicable.
     """
-    return _ffi_api.multibox_transform_loc(
-        cls_pred,
-        loc_pred,
-        anchor,
-        clip,
-        threshold,
-        variances,
-        keep_background,
+    return _Call(
+        "relax.vision.multibox_transform_loc",
+        [cls_pred, loc_pred, anchor],
+        attrs=_make_attrs(
+            "relax.attrs.MultiboxTransformLocAttrs",
+            clip=clip,
+            threshold=threshold,
+            variances=variances,
+            keep_background=keep_background,
+            apply_softmax=apply_softmax,
+        ),
+        loc=loc,
+        ty=ty,
     )

@@ -17,16 +17,27 @@
  * under the License.
  */
 #include <tvm/ffi/cast.h>
+#include <tvm/ffi/extra/structural_mutate.h>
+#include <tvm/ffi/extra/structural_visit.h>
+#include <tvm/s_tir/stmt.h>
 
 #include "../utils.h"
 
 namespace tvm {
 namespace s_tir {
+using namespace tvm::prim;
 using namespace tvm::tirx;
 
 /*! \brief Append a new predicate to the each child of type BlockRealize (not recursively) */
-class BlockPredicateAppender : public StmtMutator {
+class BlockPredicateAppender : public StmtExprMutator {
  public:
+  using StmtExprMutator::Mutate;
+  using StmtExprMutator::Mutate_;
+  UnchangedOr<ffi::Any> Mutate(ffi::AnyView value, InplaceMode inplace_mode) override {
+    if (value.as<ExprObj>()) return ffi::Unchanged();
+    return StmtExprMutator::Mutate(value, inplace_mode);
+  }
+
   /*!
    * \brief Constructor
    * \param to_append The predicate to be appended to BlockRealizeNode
@@ -35,11 +46,17 @@ class BlockPredicateAppender : public StmtMutator {
 
  private:
   // For each direct child of type BlockRealizeNode, append the predicate
-  Stmt VisitStmt_(const SBlockRealizeNode* realize) final {
+  UnchangedOr<Stmt> Mutate_(const SBlockRealizeObj* realize, InplaceMode inplace_mode) final {
     // We do not recursively do this
-    ffi::ObjectPtr<SBlockRealizeNode> n = CopyOnWrite(realize);
-    n->predicate = n->predicate && to_append_;
-    return SBlockRealize(n);
+    PrimExpr predicate = realize->predicate && to_append_;
+    if (inplace_mode == InplaceMode::kAllow) {
+      const_cast<SBlockRealizeObj*>(realize)->predicate = std::move(predicate);
+      return ffi::Unchanged();
+    } else {
+      auto copy = ffi::make_object<SBlockRealizeObj>(*realize);
+      copy->predicate = std::move(predicate);
+      return SBlockRealize(std::move(copy));
+    }
   }
 
   /*! \brief The predicate to be appended */
@@ -49,30 +66,28 @@ class BlockPredicateAppender : public StmtMutator {
 /*! \brief Substitute vars and collect the reuse mapping of opaque blocks */
 class SubstituteVarAndCollectOpaqueBlock : public StmtExprMutator {
  public:
-  explicit SubstituteVarAndCollectOpaqueBlock(std::function<ffi::Optional<Expr>(const Var&)> vmap,
-                                              ffi::Map<SBlock, SBlock>* opaque_blocks)
-      : vmap_(vmap), opaque_blocks_(opaque_blocks) {}
+  using StmtExprMutator::Mutate;
+  using StmtExprMutator::Mutate_;
 
- private:
-  Expr VisitExpr_(const VarNode* op) final {
-    Var var = ffi::GetRef<Var>(op);
-    if (ffi::Optional<Expr> ret = vmap_(var)) {
-      return tvm::cast(var->ty.as_or_throw<PrimType>(), ret.value().as_or_throw<PrimExpr>());
-    } else {
-      return var;
+  explicit SubstituteVarAndCollectOpaqueBlock(const ffi::Map<Var, PrimExpr>& substitutions,
+                                              ffi::Map<SBlock, SBlock>* opaque_blocks)
+      : opaque_blocks_(opaque_blocks) {
+    for (const auto& [var, replacement] : substitutions) {
+      VarRemapSet(var, tvm::prim::cast(replacement, var->ty.as_or_throw<PrimType>()));
     }
   }
 
-  Stmt VisitStmt_(const SBlockRealizeNode* op) final {
-    SBlockRealize realize = StmtMutator::VisitStmt_(op).as_or_throw<SBlockRealize>();
+ private:
+  UnchangedOr<Stmt> Mutate_(const SBlockRealizeObj* op, InplaceMode inplace_mode) final {
+    SBlockRealize realize = StmtExprMutator::Mutate_(op, inplace_mode)
+                                .ValueOrUnchanged(ffi::GetRef<Stmt>(op))
+                                .as_or_throw<SBlockRealize>();
     if (realize->block->iter_vars.empty()) {
       opaque_blocks_->Set(op->block, realize->block);
     }
     return realize;
   }
 
-  /*! \brief The substitute function */
-  std::function<ffi::Optional<Expr>(const Var&)> vmap_;
   /*! \brief The reuse mapping of opaque blocks */
   ffi::Map<SBlock, SBlock>* opaque_blocks_;
 };
@@ -80,6 +95,9 @@ class SubstituteVarAndCollectOpaqueBlock : public StmtExprMutator {
 /*! \brief Simplify the binding of block realize and update the opaque block reuse mapping */
 class IterMapSimplifyBlockBinding : public StmtExprMutator {
  public:
+  using StmtExprMutator::Mutate;
+  using StmtExprMutator::Mutate_;
+
   explicit IterMapSimplifyBlockBinding(ffi::MapObj* opaque_blocks,
                                        ffi::Map<PrimVar, Range> loop_var2extent,
                                        bool preserve_unit_iters)
@@ -91,27 +109,31 @@ class IterMapSimplifyBlockBinding : public StmtExprMutator {
                               ffi::MapObj* opaque_blocks, bool preserve_unit_iters) {
     ffi::Map<PrimVar, Range> loop_var2extent;
     for (const StmtSRef& sref : loop_srefs) {
-      const ForNode* loop = TVM_SREF_TO_FOR(sref);
-      loop_var2extent.Set(loop->loop_var, Range::FromMinExtent(loop->min, loop->extent));
+      const ForObj* loop = TVM_SREF_TO_FOR(sref);
+      loop_var2extent.Set(loop->var, Range(loop->begin, loop->end));
     }
-    return IterMapSimplifyBlockBinding(opaque_blocks, std::move(loop_var2extent),
-                                       preserve_unit_iters)(std::move(stmt))
+    return ffi::make_object<IterMapSimplifyBlockBinding>(opaque_blocks, std::move(loop_var2extent),
+                                                         preserve_unit_iters)
+        ->Mutate(stmt, InplaceMode::kAllow)
+        .ValueOrUnchanged(std::move(stmt))
         .as_or_throw<For>();
   }
 
  private:
-  Stmt VisitStmt_(const ForNode* op) final {
-    loop_var2extent_.Set(op->loop_var, Range::FromMinExtent(op->min, op->extent));
-    Stmt res = StmtMutator::VisitStmt_(op);
-    loop_var2extent_.erase(op->loop_var);
+  UnchangedOr<Stmt> Mutate_(const ForObj* op, InplaceMode inplace_mode) final {
+    loop_var2extent_.Set(op->var, Range(op->begin, op->end));
+    Stmt res = StmtExprMutator::Mutate_(op, inplace_mode).ValueOrUnchanged(ffi::GetRef<Stmt>(op));
+    loop_var2extent_.erase(op->var);
     return res;
   }
 
-  Stmt VisitStmt_(const SBlockRealizeNode* op) final {
+  UnchangedOr<Stmt> Mutate_(const SBlockRealizeObj* op, InplaceMode inplace_mode) final {
     // skip opaque block and update mapping
     if (op->iter_values.empty()) {
       SBlock block = op->block;
-      SBlockRealize realize = StmtMutator::VisitStmt_(op).as_or_throw<SBlockRealize>();
+      SBlockRealize realize = StmtExprMutator::Mutate_(op, inplace_mode)
+                                  .ValueOrUnchanged(ffi::GetRef<Stmt>(op))
+                                  .as_or_throw<SBlockRealize>();
       for (const auto& entry : *opaque_blocks_) {
         if (entry.second.same_as(block)) {
           opaque_blocks_->at(entry.first) = realize->block;
@@ -121,18 +143,23 @@ class IterMapSimplifyBlockBinding : public StmtExprMutator {
       return realize;
     }
     ffi::Array<PrimExpr> v =
-        arith::IterMapSimplify(/*indices=*/op->iter_values,
-                               /*input_iters=*/loop_var2extent_,
-                               /*input_pred=*/op->predicate,
-                               /*check_level=*/arith::IterMapLevel::Surjective,
-                               /*analyzer=*/analzyer_,
-                               /*simplify_trivial_iterators=*/!preserve_unit_iters_);
+        sym::IterMapSimplify(/*indices=*/op->iter_values,
+                             /*input_iters=*/loop_var2extent_,
+                             /*input_pred=*/op->predicate,
+                             /*check_level=*/sym::IterMapLevel::Surjective,
+                             /*analyzer=*/analzyer_,
+                             /*simplify_trivial_iterators=*/!preserve_unit_iters_);
     if (v.same_as(op->iter_values)) {
-      return ffi::GetRef<Stmt>(op);
+      return ffi::Unchanged();
     } else {
-      ffi::ObjectPtr<SBlockRealizeNode> n = CopyOnWrite(op);
-      n->iter_values = std::move(v);
-      return Stmt(n);
+      if (inplace_mode == InplaceMode::kAllow) {
+        const_cast<SBlockRealizeObj*>(op)->iter_values = std::move(v);
+        return ffi::Unchanged();
+      } else {
+        auto copy = ffi::make_object<SBlockRealizeObj>(*op);
+        copy->iter_values = std::move(v);
+        return SBlockRealize(std::move(copy));
+      }
     }
   }
 
@@ -141,12 +168,12 @@ class IterMapSimplifyBlockBinding : public StmtExprMutator {
   /*! \brief The range of loops */
   ffi::Map<PrimVar, Range> loop_var2extent_;
   /*! \brief Internal analyzer */
-  arith::Analyzer analzyer_;
+  sym::Analyzer analzyer_;
   /*! \brief Whether or not to simplify unit iterators */
   bool preserve_unit_iters_;
 };
 
-class BlockPropertyError : public ScheduleError {
+class BlockPropertyError : public ScheduleErrorContextObj {
  public:
   /*!
    * \brief Check that all the blocks under the specific stmt have affine bindings
@@ -154,32 +181,40 @@ class BlockPropertyError : public ScheduleError {
    * \param self The state of the schedule
    * \param sref The sref to the specific stmt
    */
-  static void CheckBlockIterTypeAndAffineBinding(const ScheduleState& self, const StmtSRefNode* top,
-                                                 const StmtSRefNode* sref) {
-    class BlockIterTypeAndAffineBindingChecker : public StmtVisitor {
+  static void CheckBlockIterTypeAndAffineBinding(const ScheduleState& self, const StmtSRefObj* top,
+                                                 const StmtSRefObj* sref) {
+    class BlockIterTypeAndAffineBindingChecker : public StmtExprVisitor {
      public:
+      using StmtExprVisitor::Visit_;
+
+      ffi::Optional<VisitInterrupt> Visit(ffi::AnyView value) override {
+        if (value.as<ExprObj>()) return std::nullopt;
+        return StmtExprVisitor::Visit(value);
+      }
+
       explicit BlockIterTypeAndAffineBindingChecker(const ScheduleState& state,
-                                                    const StmtSRefNode* top)
+                                                    const StmtSRefObj* top)
           : state_(state), top_(top) {}
 
      private:
-      void VisitStmt_(const SBlockNode* op) final {
+      ffi::Optional<VisitInterrupt> Visit_(const SBlockObj* op) final {
         for (const IterVar& iter_var : op->iter_vars) {
           if (iter_var->iter_type != kDataPar && iter_var->iter_type != kCommReduce) {
-            throw BlockPropertyError(state_->mod, ffi::GetRef<SBlock>(op));
+            throw MakeScheduleError<BlockPropertyError>(state_->mod, ffi::GetRef<SBlock>(op));
           }
           ffi::Optional<StmtSRef> high_exclusive = top_->parent
                                                        ? ffi::GetRef<StmtSRef>(top_->parent)
                                                        : ffi::Optional<StmtSRef>(std::nullopt);
           CheckPartialAffineBinding(state_, ffi::GetRef<SBlock>(op), high_exclusive);
         }
+        return std::nullopt;
       }
       const ScheduleState& state_;
-      const StmtSRefNode* top_;
+      const StmtSRefObj* top_;
     };
 
-    BlockIterTypeAndAffineBindingChecker checker(self, top);
-    checker(ffi::GetRef<Stmt>(sref->stmt));
+    auto checker = ffi::make_object<BlockIterTypeAndAffineBindingChecker>(self, top);
+    checker->Visit(ffi::GetRef<Stmt>(sref->stmt));
   }
 
   explicit BlockPropertyError(IRModule mod, SBlock block) : mod_(mod), block_(std::move(block)) {}
@@ -201,7 +236,7 @@ class BlockPropertyError : public ScheduleError {
   SBlock block_;
 };
 
-class HasAnnotationOrThreadBindingError : public ScheduleError {
+class HasAnnotationOrThreadBindingError : public ScheduleErrorContextObj {
  public:
   explicit HasAnnotationOrThreadBindingError(IRModule mod, For loop)
       : mod_(mod), loop_(std::move(loop)) {}
@@ -222,7 +257,7 @@ class HasAnnotationOrThreadBindingError : public ScheduleError {
   For loop_;
 };
 
-class OuterNotInnerParent : public ScheduleError {
+class OuterNotInnerParent : public ScheduleErrorContextObj {
  public:
   explicit OuterNotInnerParent(IRModule mod, For outer, For inner)
       : mod_(mod), outer_(std::move(outer)), inner_(std::move(inner)) {}
@@ -244,7 +279,7 @@ class OuterNotInnerParent : public ScheduleError {
   For inner_;
 };
 
-class NotOnlyChildError : public ScheduleError {
+class NotOnlyChildError : public ScheduleErrorContextObj {
  public:
   explicit NotOnlyChildError(IRModule mod, For outer, For inner)
       : mod_(mod), outer_(std::move(outer)), inner_(std::move(inner)) {}
@@ -266,7 +301,7 @@ class NotOnlyChildError : public ScheduleError {
   For inner_;
 };
 
-class NotSingleInferFactorError : public ScheduleError {
+class NotSingleInferFactorError : public ScheduleErrorContextObj {
  public:
   explicit NotSingleInferFactorError(IRModule mod) : mod_(mod) {}
 
@@ -284,7 +319,7 @@ class NotSingleInferFactorError : public ScheduleError {
   IRModule mod_;
 };
 
-class WrongFactorProductError : public ScheduleError {
+class WrongFactorProductError : public ScheduleErrorContextObj {
  public:
   explicit WrongFactorProductError(IRModule mod, For loop) : mod_(mod), loop_(std::move(loop)) {}
 
@@ -304,7 +339,7 @@ class WrongFactorProductError : public ScheduleError {
   For loop_;
 };
 
-class LoopMultiAppearanceError : public ScheduleError {
+class LoopMultiAppearanceError : public ScheduleErrorContextObj {
  public:
   explicit LoopMultiAppearanceError(IRModule mod, For loop) : mod_(mod), loop_(std::move(loop)) {}
 
@@ -323,7 +358,7 @@ class LoopMultiAppearanceError : public ScheduleError {
   For loop_;
 };
 
-class LoopsNotAChainError : public ScheduleError {
+class LoopsNotAChainError : public ScheduleErrorContextObj {
  public:
   enum class ProblemKind { kNotUnderAScope, kHaveNonSingleBranchStmt };
 
@@ -360,7 +395,7 @@ class LoopsNotAChainError : public ScheduleError {
   ProblemKind kind_;
 };
 
-class DependentLoopError : public ScheduleError {
+class DependentLoopError : public ScheduleErrorContextObj {
  public:
   enum class PrimitiveKind { kFuse, kReorder };
   explicit DependentLoopError(IRModule mod, For loop, ffi::String inner_var, PrimitiveKind kind)
@@ -401,18 +436,18 @@ ffi::Array<StmtSRef> Split(ScheduleState self, const StmtSRef& loop_sref,
   // - The execution order has not changed. (The block executes with the same args and the same
   // order with before.
   // Step 1. Check correctness
-  const ForNode* loop = TVM_SREF_TO_FOR(loop_sref);
-  if (!loop->annotations.empty() || loop->thread_binding.has_value()) {
-    throw HasAnnotationOrThreadBindingError(self->mod, ffi::GetRef<For>(loop));
+  const ForObj* loop = TVM_SREF_TO_FOR(loop_sref);
+  if (!loop->annotations.empty()) {
+    throw MakeScheduleError<HasAnnotationOrThreadBindingError>(self->mod, ffi::GetRef<For>(loop));
   }
   // Currently, loops not starting with 0 are not supported
-  arith::Analyzer analyzer;
+  sym::Analyzer analyzer;
   CheckLoopStartsWithZero(self, loop_sref, analyzer.get());
 
   // Find the most common dtype
   PrimType dtype = PrimType::Int(32);
   {
-    int bits = loop->loop_var.ty().bits();
+    int bits = loop->var.ty().bits();
     for (const PrimExpr& factor : factors) {
       bits = std::max(bits, factor.ty().bits());
     }
@@ -424,32 +459,34 @@ ffi::Array<StmtSRef> Split(ScheduleState self, const StmtSRef& loop_sref,
   new_loop_vars.reserve(n);
   for (int i = 0; i < n; i++) {
     const PrimExpr& factor = factors[i];
-    Var var = loop->loop_var.CopyWithSuffix("_" + std::to_string(i)).CopyWithDType(dtype);
+    Var var = loop->var.CopyWithSuffix("_" + std::to_string(i)).CopyWithDType(dtype);
     substitute_value = substitute_value * factor + var.as_or_throw<PrimExpr>();
-    analyzer->Bind(var, Range::FromMinExtent(IntImm(dtype, 0), tvm::cast(dtype, factor)));
+    {
+      auto context = analyzer->GetConstraintContext();
+      context->Append(sym::RangeConstraint(
+          var, Range::FromMinExtent(IntImm(dtype, 0), tvm::prim::cast(factor, dtype))));
+      analyzer->SyncConstraintContext(context);
+    }
     new_loop_vars.emplace_back(std::move(var));
   }
   ffi::Map<SBlock, SBlock> opaque_block_reuse;
   Stmt new_stmt = loop->body;
-  new_stmt = SubstituteVarAndCollectOpaqueBlock(
-      [&](const Var& v) -> ffi::Optional<Expr> {
-        if (v.same_as(loop->loop_var)) {
-          return substitute_value;
-        } else {
-          return std::nullopt;
-        }
-      },
-      &opaque_block_reuse)(std::move(new_stmt));
+  new_stmt = ffi::make_object<SubstituteVarAndCollectOpaqueBlock>(
+                 ffi::Map<Var, PrimExpr>{{loop->var, substitute_value}}, &opaque_block_reuse)
+                 ->Mutate(new_stmt, InplaceMode::kAllow)
+                 .ValueOrUnchanged(std::move(new_stmt));
   // Step 3. Update predicate to guard the loop
-  PrimExpr predicate = substitute_value < loop->extent;
-  if (!disable_predication &&
-      !analyzer->CanProve(predicate, arith::ProofStrength::kSymbolicBound)) {
-    new_stmt = BlockPredicateAppender(/*predicate=*/predicate)(std::move(new_stmt));
+  PrimExpr predicate = substitute_value < Range::GetExtentFromBeginEnd(loop->begin, loop->end);
+  if (!disable_predication && !analyzer->CanProve(predicate, sym::ProofStrength::kSymbolicBound)) {
+    new_stmt = ffi::make_object<BlockPredicateAppender>(/*predicate=*/predicate)
+                   ->Mutate(new_stmt, InplaceMode::kAllow)
+                   .ValueOrUnchanged(std::move(new_stmt));
   }
   // Step 4. Generate nested loops to replace the original loop and simplify the binding
   for (int i = n - 1; i >= 0; i--) {
     new_stmt =
-        For(new_loop_vars[i].as_or_throw<PrimVar>(), 0, factors[i], ForKind::kSerial, new_stmt);
+        For(new_loop_vars[i].as_or_throw<PrimVar>(), 0, factors[i],
+            IntImm(new_loop_vars[i].as_or_throw<PrimVar>().ty(), 1), ForKind::kDefault, new_stmt);
   }
   new_stmt = IterMapSimplifyBlockBinding::SimplifyBindings(std::move(new_stmt), GetLoops(loop_sref),
                                                            opaque_block_reuse.CopyOnWrite(),
@@ -459,25 +496,30 @@ ffi::Array<StmtSRef> Split(ScheduleState self, const StmtSRef& loop_sref,
   result_srefs.reserve(n);
   for (int i = 0; i < n; i++) {
     result_srefs.push_back(self->stmt2ref.at(new_stmt.get()));
-    const ForNode* outer_loop = TVM_TYPE_AS(new_stmt, ForNode);
-    new_stmt = outer_loop->body;
+    if (i + 1 < n) {
+      const ForObj* outer_loop = TVM_TYPE_AS(new_stmt, ForObj);
+      TVM_FFI_ICHECK_EQ(outer_loop->body->size(), 1);
+      new_stmt = outer_loop->body->seq[0];
+    }
   }
   return result_srefs;
 }
 
-class BufferIndicesMapExtractor : public StmtExprVisitor {
+class TensorIndicesMapExtractor : public StmtExprVisitor {
  public:
-  explicit BufferIndicesMapExtractor(Var loop_var) : loop_var_(loop_var) {}
+  using StmtExprVisitor::Visit_;
 
-  static ffi::Map<ffi::String, ffi::Array<ffi::String>> Extract(Var loop_var, SBlock& block) {
-    BufferIndicesMapExtractor extractor(loop_var);
-    extractor(std::move(block->body));
-    return extractor.buffer_indices_map;
+  explicit TensorIndicesMapExtractor(Var loop_var) : loop_var_(loop_var) {}
+
+  static ffi::Map<TensorVar, ffi::Array<Var>> Extract(Var loop_var, SBlock& block) {
+    auto extractor = ffi::make_object<TensorIndicesMapExtractor>(loop_var);
+    extractor->Visit(std::move(block->body));
+    return extractor->tensor_indices_map;
   }
 
  private:
-  void VisitStmt_(const BufferStoreNode* store) final {
-    ffi::Array<ffi::String> indices;
+  ffi::Optional<VisitInterrupt> Visit_(const TensorStoreObj* store) final {
+    ffi::Array<Var> indices;
     bool check_ = false;
     for (size_t i = 0; i < store->indices.size(); i++) {
       auto var = store->indices[i].as<PrimVar>();
@@ -485,15 +527,16 @@ class BufferIndicesMapExtractor : public StmtExprVisitor {
         check_ = true;
         break;
       }
-      indices.push_back(var.value()->name);
+      indices.push_back(var.value());
     }
-    if (buffer_indices_map.find(store->buffer.name()) == buffer_indices_map.end() && !check_)
-      buffer_indices_map.Set(store->buffer.name(), indices);
-    StmtExprVisitor::VisitStmt_(store);
+    if (tensor_indices_map.find(store->dest.as_or_throw<TensorVar>()) == tensor_indices_map.end() &&
+        !check_)
+      tensor_indices_map.Set(store->dest.as_or_throw<TensorVar>(), indices);
+    return StmtExprVisitor::Visit_(store);
   }
 
-  void VisitExpr_(const BufferLoadNode* load) final {
-    ffi::Array<ffi::String> indices;
+  ffi::Optional<VisitInterrupt> Visit_(const TensorLoadObj* load) final {
+    ffi::Array<Var> indices;
     bool check_ = false;
     for (size_t i = 0; i < load->indices.size(); i++) {
       auto var = load->indices[i].as<PrimVar>();
@@ -501,30 +544,30 @@ class BufferIndicesMapExtractor : public StmtExprVisitor {
         check_ = true;
         break;
       }
-      indices.push_back(var.value()->name);
+      indices.push_back(var.value());
     }
-    if (buffer_indices_map.find(load->buffer.name()) == buffer_indices_map.end() && !check_)
-      buffer_indices_map.Set(load->buffer.name(), indices);
-    StmtExprVisitor::VisitExpr_(load);
+    TensorVar tensor = load->source.as_or_throw<tvm::tirx::TensorVar>();
+    if (tensor_indices_map.find(tensor) == tensor_indices_map.end() && !check_) {
+      tensor_indices_map.Set(tensor, indices);
+    }
+    return StmtExprVisitor::Visit_(load);
   }
 
-  void VisitStmt_(const SBlockNode* op) final { StmtVisitor::VisitStmt_(op); }
-
   Var loop_var_;
-  ffi::Map<ffi::String, ffi::Array<ffi::String>> buffer_indices_map;
+  ffi::Map<TensorVar, ffi::Array<Var>> tensor_indices_map;
 };
 
-ffi::Array<BufferRegion> MutateBufferRegion(
-    ffi::Map<ffi::String, ffi::Array<ffi::String>> buffer_indices_map,
-    ffi::Map<ffi::String, Range> index_range_map, ffi::Array<BufferRegion> region_arr) {
-  // Update the region with new Ranges and return new BufferRegion
-  ffi::Array<BufferRegion> new_region_arr =
-      MutateArray(region_arr, [&buffer_indices_map, &index_range_map](const BufferRegion& region) {
-        BufferRegion new_region = region;
-        auto it = buffer_indices_map.find(new_region->buffer.name());
-        if (it == buffer_indices_map.end()) return new_region;
+ffi::Array<TensorRegion> MutateTensorRegion(ffi::Map<TensorVar, ffi::Array<Var>> tensor_indices_map,
+                                            ffi::Map<Var, Range> index_range_map,
+                                            ffi::Array<TensorRegion> region_arr) {
+  // Update the region with new Ranges and return new TensorRegion
+  ffi::Array<TensorRegion> new_region_arr =
+      region_arr.Map([&tensor_indices_map, &index_range_map](const TensorRegion& region) {
+        TensorRegion new_region = region;
+        auto it = tensor_indices_map.find(new_region->source.as_or_throw<TensorVar>());
+        if (it == tensor_indices_map.end()) return new_region;
 
-        ffi::Array<ffi::String> old_indices = buffer_indices_map[new_region->buffer.name()];
+        ffi::Array<Var> old_indices = (*it).second;
         ffi::Array<Range> new_ranges;
         for (size_t i = 0; i < old_indices.size(); i++) {
           new_ranges.push_back(index_range_map[old_indices[i]]);
@@ -537,12 +580,17 @@ ffi::Array<BufferRegion> MutateBufferRegion(
 
 class BlockMutator : public StmtExprMutator {
  public:
+  using StmtExprMutator::Mutate;
+  using StmtExprMutator::Mutate_;
+
   explicit BlockMutator(Var new_loop_var, PrimExpr min, PrimExpr extent)
       : new_loop_var_(new_loop_var), min_(min), extent_(extent) {}
 
  private:
-  Stmt VisitStmt_(const SBlockNode* _op) final {
-    SBlock new_block = StmtMutator::VisitStmt_(_op).as_or_throw<SBlock>();
+  UnchangedOr<Stmt> Mutate_(const SBlockObj* _op, InplaceMode inplace_mode) final {
+    SBlock new_block = StmtExprMutator::Mutate_(_op, inplace_mode)
+                           .ValueOrUnchanged(ffi::GetRef<Stmt>(_op))
+                           .as_or_throw<SBlock>();
 
     // If iter_vars.size() is 0, then the block most probably be an Opaque block
     if (new_block->iter_vars.size() == 0 || inner_iter_var_index == -1) {
@@ -555,7 +603,7 @@ class BlockMutator : public StmtExprMutator {
     inner_iter_var_index = -1;
     // As we are working on cloned block, we need to create new instances of iter_var
     ffi::Array<IterVar> new_iter_vars =
-        MutateArray(new_block->iter_vars, [this, &iter_var_](const IterVar& iter) {
+        new_block->iter_vars.Map([this, &iter_var_](const IterVar& iter) {
           auto dtype = iter->var.ty();
           // Create new Var instance for each IterVar
           Var new_var = Var(iter->var->name, iter->var.ty());
@@ -563,7 +611,8 @@ class BlockMutator : public StmtExprMutator {
           new_iter.CopyOnWrite()->var = new_var.as_or_throw<PrimVar>();
           // Change the domain of IterVar corresponding to partitioned loop_var
           if (iter_var_.same_as(iter->var)) {
-            new_iter.CopyOnWrite()->dom = Range(tvm::cast(dtype, min_), tvm::cast(dtype, extent_));
+            new_iter.CopyOnWrite()->dom =
+                Range(tvm::prim::cast(min_, dtype), tvm::prim::cast(extent_, dtype));
           }
           return new_iter;
         });
@@ -576,23 +625,25 @@ class BlockMutator : public StmtExprMutator {
     }
 
     // Get the (iter_var, new Range) map
-    ffi::Map<ffi::String, Range> index_range_map;
+    ffi::Map<Var, Range> index_range_map;
     for (size_t i = 0; i < new_block->iter_vars.size(); i++) {
       IterVar iter = new_block->iter_vars[i];
-      index_range_map.Set(iter->var->name, iter->dom);
+      // The body still uses the original Vars until substitution below. Their
+      // identities distinguish axes even when producer names are empty or equal.
+      index_range_map.Set(_op->iter_vars[i]->var, iter->dom.value());
     }
 
-    // Get the (BufferVar, indices) map
-    ffi::Map<ffi::String, ffi::Array<ffi::String>> buffer_indices_map =
-        BufferIndicesMapExtractor::Extract(new_loop_var_, new_block);
-    ffi::Array<BufferRegion> new_writes =
-        MutateBufferRegion(buffer_indices_map, index_range_map, new_block->writes);
+    // Get the (TensorVar, indices) map
+    ffi::Map<TensorVar, ffi::Array<Var>> tensor_indices_map =
+        TensorIndicesMapExtractor::Extract(new_loop_var_, new_block);
+    ffi::Array<TensorRegion> new_writes =
+        MutateTensorRegion(tensor_indices_map, index_range_map, new_block->writes);
     if (!new_block->writes.same_as(new_writes)) {
       // Update the writes with new_writes
       new_block.CopyOnWrite()->writes = std::move(new_writes);
     }
-    ffi::Array<BufferRegion> new_reads =
-        MutateBufferRegion(buffer_indices_map, index_range_map, new_block->reads);
+    ffi::Array<TensorRegion> new_reads =
+        MutateTensorRegion(tensor_indices_map, index_range_map, new_block->reads);
     if (!new_block->reads.same_as(new_reads)) {
       // Update the reads with new_reads
       new_block.CopyOnWrite()->reads = std::move(new_reads);
@@ -604,11 +655,19 @@ class BlockMutator : public StmtExprMutator {
     }
 
     // Update all instances of old iter_vars in the block with new iter_vars
-    auto block_stmt = tirx::Substitute(new_block, var_map);
+    auto f_substitute = [&var_map](
+                            const Var& var,
+                            TVMFFIDefRegionKind kind) -> ffi::Expected<ffi::UnchangedOr<ffi::Any>> {
+      if (kind != kTVMFFIDefRegionKindNone) return ffi::Unchanged();
+      if (auto repl = var_map.Get(var)) return ffi::Any(*std::move(repl));
+      return ffi::Unchanged();
+    };
+    auto block_stmt = ffi::StructuralMap<ffi::WalkOrder::kPreOrder>(new_block, f_substitute)
+                          .as_or_throw<SBlock>();
     return block_stmt;
   }
 
-  Stmt VisitStmt_(const SBlockRealizeNode* realize) final {
+  UnchangedOr<Stmt> Mutate_(const SBlockRealizeObj* realize, InplaceMode inplace_mode) final {
     ffi::Array<PrimExpr> iter_values = realize->iter_values;
     for (size_t i = 0; i < iter_values.size(); i++) {
       if (new_loop_var_.same_as(iter_values[i])) {
@@ -617,18 +676,30 @@ class BlockMutator : public StmtExprMutator {
         break;
       }
     }
-    SBlockRealize stmt = StmtExprMutator::VisitStmt_(realize).as_or_throw<SBlockRealize>();
+    SBlockRealize stmt = StmtExprMutator::Mutate_(realize, inplace_mode)
+                             .ValueOrUnchanged(ffi::GetRef<Stmt>(realize))
+                             .as_or_throw<SBlockRealize>();
     return stmt;
   }
 
-  Stmt VisitStmt_(const ForNode* op) final {
-    For res = StmtMutator::VisitStmt_(op).as_or_throw<For>();
-    Var new_var = Var(op->loop_var->name, op->loop_var.ty());
+  UnchangedOr<Stmt> Mutate_(const ForObj* op, InplaceMode inplace_mode) final {
+    For res = StmtExprMutator::Mutate_(op, inplace_mode)
+                  .ValueOrUnchanged(ffi::GetRef<Stmt>(op))
+                  .as_or_throw<For>();
+    Var new_var = Var(op->var->name, op->var.ty());
 
-    if (!op->loop_var.same_as(new_var)) {
+    if (!op->var.same_as(new_var)) {
       // If the partioned loop contains nested for loop, then create new iteration variable instance
-      res.CopyOnWrite()->body = tirx::Substitute(res->body, {{op->loop_var, new_var}});
-      res.CopyOnWrite()->loop_var = new_var.as_or_throw<PrimVar>();
+      auto f_substitute = [old_var = op->var, &new_var](const Var& var, TVMFFIDefRegionKind kind)
+          -> ffi::Expected<ffi::UnchangedOr<ffi::Any>> {
+        if (kind != kTVMFFIDefRegionKindNone) return ffi::Unchanged();
+        if (var.same_as(old_var)) return ffi::Any(new_var);
+        return ffi::Unchanged();
+      };
+      res.CopyOnWrite()->body =
+          ffi::StructuralMap<ffi::WalkOrder::kPreOrder>(res->body, f_substitute)
+              .as_or_throw<Stmt>();
+      res.CopyOnWrite()->var = new_var.as_or_throw<PrimVar>();
     }
     return res;
   }
@@ -638,51 +709,63 @@ class BlockMutator : public StmtExprMutator {
   int inner_iter_var_index = -1;
 };
 
-const ffi::String get_sblock_name(Stmt loop_body) {
-  const SBlockRealizeNode* blk_realize = loop_body.as<SBlockRealizeNode>();
-  if (blk_realize == nullptr) {
-    return get_sblock_name(loop_body.as<ForNode>()->body);
+const ffi::String get_sblock_name(SeqStmt loop_body) {
+  TVM_FFI_ICHECK_EQ(loop_body->size(), 1);
+  const Stmt& child = loop_body->seq[0];
+  if (const auto* block_realize = child.as<SBlockRealizeObj>()) {
+    return block_realize->block->name_hint;
   }
-  return blk_realize->block->name_hint;
+  return get_sblock_name(child.as_or_throw<For>()->body);
 }
 
 ffi::Array<StmtSRef> LoopPartition(ScheduleState self, const StmtSRef& loop_sref,
                                    const ffi::Array<PrimExpr>& factors, bool preserve_unit_iters) {
-  const ForNode* loop = TVM_SREF_TO_FOR(loop_sref);
-  if (!loop->annotations.empty() || loop->thread_binding.has_value()) {
-    throw HasAnnotationOrThreadBindingError(self->mod, ffi::GetRef<For>(loop));
+  const ForObj* loop = TVM_SREF_TO_FOR(loop_sref);
+  if (!loop->annotations.empty()) {
+    throw MakeScheduleError<HasAnnotationOrThreadBindingError>(self->mod, ffi::GetRef<For>(loop));
   }
 
-  arith::Analyzer analyzer;
+  sym::Analyzer analyzer;
   // Find the most common dtype
   PrimType dtype = PrimType::Int(32);
   {
-    int bits = loop->loop_var.ty().bits();
+    int bits = loop->var.ty().bits();
     for (const PrimExpr& factor : factors) {
       bits = std::max(bits, factor.ty().bits());
     }
     dtype = PrimType::Int(bits);
   }
 
-  ffi::String block_name = get_sblock_name(loop->body) + "_" + loop->loop_var->name;
+  ffi::String block_name = get_sblock_name(loop->body) + "_" + loop->var->name;
   int n = factors.size();
-  PrimExpr min_value = loop->min;
-  PrimExpr extent_value;
+  PrimExpr min_value = loop->begin;
 
   ffi::Array<Stmt> block_partitions;
   block_partitions.reserve(n);
 
   // Iterate over each pair of factors and create partition
   for (int i = 0; i < n; i++) {
-    extent_value = analyzer->Simplify(factors[i]);
-    Var new_loop_var = loop->loop_var.CopyWithSuffix(std::to_string(i)).CopyWithDType(dtype);
-    Stmt loop_body = tirx::Substitute(loop->body, {{loop->loop_var, new_loop_var}});
+    PrimExpr extent_value = analyzer->Simplify(factors[i]);
+    Var new_loop_var = loop->var.CopyWithSuffix(std::to_string(i)).CopyWithDType(dtype);
+    // The widened dtype is intentional: partition factors determine the common loop dtype.
+    auto f_substitute = [old_var = loop->var, &new_loop_var](
+                            const Var& var,
+                            TVMFFIDefRegionKind kind) -> ffi::Expected<ffi::UnchangedOr<ffi::Any>> {
+      if (kind != kTVMFFIDefRegionKindNone) return ffi::Unchanged();
+      if (var.same_as(old_var)) return ffi::Any(new_loop_var);
+      return ffi::Unchanged();
+    };
+    Stmt loop_body =
+        ffi::StructuralMap<ffi::WalkOrder::kPreOrder>(loop->body, f_substitute).as_or_throw<Stmt>();
 
     // Create new block with new reference to each variable/stmt/expr in the existing block
-    loop_body = BlockMutator(new_loop_var, min_value, extent_value)(std::move(loop_body));
+    loop_body = ffi::make_object<BlockMutator>(new_loop_var, min_value, extent_value)
+                    ->Mutate(loop_body, InplaceMode::kAllow)
+                    .ValueOrUnchanged(std::move(loop_body));
     // Create new for loop with appropriate range
-    auto for_node = For(new_loop_var.as_or_throw<PrimVar>(), min_value, extent_value - min_value,
-                        ForKind::kSerial, loop_body);
+    auto for_node =
+        For(new_loop_var.as_or_throw<PrimVar>(), min_value, extent_value,
+            IntImm(new_loop_var.as_or_throw<PrimVar>().ty(), 1), ForKind::kDefault, loop_body);
 
     const auto& partition_block_name = block_name + std::to_string(i) + "_partition";
     // Create partition_block for the partitioned for loop
@@ -695,7 +778,7 @@ ffi::Array<StmtSRef> LoopPartition(ScheduleState self, const StmtSRef& loop_sref
 
   // Create common block with all the partitioned blocks as its children blocks
   SBlockRealize common({}, IntImm::Bool(true),
-                       SBlock({}, {}, {}, block_name + "_common", tirx::SeqStmt(block_partitions)));
+                       SBlock({}, {}, {}, block_name + "_common", SeqStmt(block_partitions)));
 
   // Replace existing loop with the newly created common block
   self->Replace(loop_sref, common, {});
@@ -710,19 +793,25 @@ ffi::Array<StmtSRef> LoopPartition(ScheduleState self, const StmtSRef& loop_sref
   ffi::Array<StmtSRef> partition_srefs;
   partition_srefs.reserve(n);
   for (int i = 0; i < n; i++) {
-    StmtSRef partition_loop_sref =
-        self->stmt2ref.at(block_partitions[i].as<SBlockRealizeNode>()->block->body.get());
+    const SeqStmt& body = block_partitions[i].as<SBlockRealizeObj>()->block->body;
+    TVM_FFI_ICHECK_EQ(body->size(), 1);
+    StmtSRef partition_loop_sref = self->stmt2ref.at(body->seq[0].get());
     partition_srefs.push_back(partition_loop_sref);
   }
   return partition_srefs;
 }
 
-class LoopReconstructor : private StmtMutator {
+class LoopReconstructor : public StmtExprMutator {
  public:
+  using StmtExprMutator::Mutate;
+  using StmtExprMutator::Mutate_;
+  UnchangedOr<ffi::Any> Mutate(ffi::AnyView value, InplaceMode inplace_mode) override {
+    if (value.as<ExprObj>()) return ffi::Unchanged();
+    return StmtExprMutator::Mutate(value, inplace_mode);
+  }
+
   explicit LoopReconstructor(SBlock scope_root, const std::vector<std::vector<For>>& loops)
       : scope_root_(scope_root), loops_(loops) {}
-
-  using StmtMutator::operator();
 
   /*!
    * \brief Create the new nest loops induced by the given loops
@@ -735,62 +824,56 @@ class LoopReconstructor : private StmtMutator {
       ffi::Map<Var, PrimExpr> var_map;
       for (size_t j = 0; j < loops_[i].size(); j++) {
         if (i == 0) {
-          Var merged_var = loops_[i][j]->loop_var.CopyWithSuffix("_m");
+          Var merged_var = loops_[i][j]->var.CopyWithSuffix("_m");
           new_loop_vars.push_back(merged_var);
-          new_loop_extents.push_back(loops_[i][j]->extent);
+          new_loop_extents.push_back(
+              Range::GetExtentFromBeginEnd(loops_[i][j]->begin, loops_[i][j]->end));
         }
-        var_map.Set(loops_[i][j]->loop_var, new_loop_vars[j].as_or_throw<PrimExpr>());
+        var_map.Set(loops_[i][j]->var, new_loop_vars[j].as_or_throw<PrimExpr>());
       }
-      auto new_stmt = Substitute(loops_[i][0]->body, var_map);
+      auto f_substitute =
+          [&var_map](const Var& var,
+                     TVMFFIDefRegionKind kind) -> ffi::Expected<ffi::UnchangedOr<ffi::Any>> {
+        if (kind != kTVMFFIDefRegionKindNone) return ffi::Unchanged();
+        if (auto repl = var_map.Get(var)) return ffi::Any(*std::move(repl));
+        return ffi::Unchanged();
+      };
+      auto new_stmt =
+          ffi::StructuralMap<ffi::WalkOrder::kPreOrder>(loops_[i][0]->body, f_substitute)
+              .as_or_throw<Stmt>();
       new_stmts.push_back(new_stmt);
       this->need_remove_loop_.push_back(loops_[i].back());
     }
-    auto new_loop = For(new_loop_vars[0].as_or_throw<PrimVar>(), IntImm::Int32(0),
-                        new_loop_extents[0], ForKind::kSerial, SeqStmt(std::move(new_stmts)));
+    auto new_loop =
+        For(new_loop_vars[0].as_or_throw<PrimVar>(), IntImm::Int32(0), new_loop_extents[0],
+            IntImm(new_loop_vars[0].as_or_throw<PrimVar>().ty(), 1), ForKind::kDefault,
+            SeqStmt(std::move(new_stmts)));
     this->new_inner_loop_ = new_loop;
     for (size_t i = 1; i < new_loop_vars.size(); ++i) {
       const Var& loop_var = new_loop_vars[i];
       const PrimExpr& loop_extent = new_loop_extents[i];
       new_loop = For(loop_var.as_or_throw<PrimVar>(), IntImm::Int32(0), loop_extent,
-                     ForKind::kSerial, new_loop);
+                     IntImm(loop_var.as_or_throw<PrimVar>().ty(), 1), ForKind::kDefault, new_loop);
     }
     this->new_outer_loop_ = new_loop;
   }
 
  private:
-  Stmt VisitStmt_(const SBlockNode* block) final {
+  UnchangedOr<Stmt> Mutate_(const SBlockObj* block, InplaceMode inplace_mode) final {
     if (block != scope_root_.get()) {
-      return ffi::GetRef<SBlock>(block);
+      return ffi::Unchanged();
     }
-    return StmtMutator::VisitStmt_(block);
+    return StmtExprMutator::Mutate_(block, inplace_mode);
   }
 
-  Stmt VisitStmt_(const ForNode* loop) final {
+  UnchangedOr<Stmt> Mutate_(const ForObj* loop, InplaceMode inplace_mode) final {
     if (ffi::GetRef<For>(loop) == need_remove_loop_.back()) {
-      return new_outer_loop_;
+      return new_outer_loop_.value();
     } else if (std::count(need_remove_loop_.begin(), need_remove_loop_.end(),
                           ffi::GetRef<For>(loop))) {
       return Evaluate(0);
     }
-    return StmtMutator::VisitStmt_(loop);
-  }
-
-  Stmt VisitStmt_(const SeqStmtNode* seq_stmt) final {
-    auto ret = StmtMutator::VisitSeqStmt_(seq_stmt, true).as_or_throw<SeqStmt>();
-    ffi::Array<Stmt> filtered;
-    for (Stmt stmt : ret->seq) {
-      if (!is_no_op(stmt)) {
-        filtered.push_back(std::move(stmt));
-      }
-    }
-    ret = SeqStmt(filtered);
-    if (ret->size() == 0) {
-      return Evaluate(0);
-    } else if (ret->size() == 1) {
-      return ret->seq[0];
-    } else {
-      return ret;
-    }
+    return StmtExprMutator::Mutate_(loop, inplace_mode);
   }
 
  public:
@@ -799,9 +882,9 @@ class LoopReconstructor : private StmtMutator {
   /*! \brief The given loops to be merge */
   const std::vector<std::vector<For>>& loops_;
   /*! \brief The outermost new loop to replace the original loop */
-  For new_outer_loop_{nullptr};
+  ffi::Optional<For> new_outer_loop_;
   /*! \brief The innermost new loop to replace the original loop */
-  For new_inner_loop_{nullptr};
+  ffi::Optional<For> new_inner_loop_;
   /*! \brief The loops to be removed */
   std::vector<For> need_remove_loop_;
 };
@@ -811,8 +894,8 @@ StmtSRef Merge(ScheduleState self, const ffi::Array<StmtSRef>& loop_srefs) {
   // - The total repeat number has not changed for each direct child block.
   // - The execution order has not changed. (The block executes with the same
   //   args and the same order with before.)
-  arith::Analyzer analyzer;
-  StmtSRef scope_root_sref;
+  sym::Analyzer analyzer;
+  ffi::Optional<StmtSRef> scope_root_sref;
   StmtSRef lca = GetSRefLowestCommonAncestor(loop_srefs);
   std::vector<std::vector<For>> lca_nest_loops;
   // Step 1. check correctness
@@ -824,20 +907,22 @@ StmtSRef Merge(ScheduleState self, const ffi::Array<StmtSRef>& loop_srefs) {
     std::vector<PrimExpr> nest_loop_i_extents;
     std::vector<For> nest_loop_i_loops;
     for (auto p = sref.get(); p != lca.get(); p = p->parent) {
-      if (auto loop = p->StmtAs<ForNode>()) {
-        if (!loop->annotations.empty() || loop->thread_binding.has_value()) {
-          throw HasAnnotationOrThreadBindingError(self->mod, ffi::GetRef<For>(loop));
+      if (auto loop = p->StmtAs<ForObj>()) {
+        if (!loop->annotations.empty()) {
+          throw MakeScheduleError<HasAnnotationOrThreadBindingError>(self->mod,
+                                                                     ffi::GetRef<For>(loop));
         }
         CheckLoopStartsWithZero(self, ffi::GetRef<StmtSRef>(p), analyzer.get());
         nest_loop_i_loops.push_back(ffi::GetRef<For>(loop));
-        nest_loop_i_extents.push_back(loop->extent);
+        nest_loop_i_extents.push_back(Range::GetExtentFromBeginEnd(loop->begin, loop->end));
       }
     }
     lca_nest_loops.push_back(nest_loop_i_loops);
-    const ForNode* outer_loop = nullptr;
+    const ForObj* outer_loop = nullptr;
     for (auto iter = nest_loop_i_loops.rbegin(); iter != nest_loop_i_loops.rend(); ++iter) {
-      if (outer_loop && !outer_loop->body.same_as(*iter)) {
-        throw NotOnlyChildError(self->mod, ffi::GetRef<For>(outer_loop), *iter);
+      if (outer_loop &&
+          (outer_loop->body->size() != 1 || !outer_loop->body->seq[0].same_as(*iter))) {
+        throw MakeScheduleError<NotOnlyChildError>(self->mod, ffi::GetRef<For>(outer_loop), *iter);
       }
       outer_loop = (*iter).get();
     }
@@ -846,7 +931,7 @@ StmtSRef Merge(ScheduleState self, const ffi::Array<StmtSRef>& loop_srefs) {
       nest_loop_loops = nest_loop_i_loops;
       nest_loop_extents = nest_loop_i_extents;
     } else {
-      if (scope_root_sref_.get() != scope_root_sref.get()) {
+      if (scope_root_sref_.get() != scope_root_sref.value().get()) {
         TVM_FFI_THROW(ScheduleError) << "Expected the loops to be under the same block scope.";
         throw;
       }
@@ -866,13 +951,14 @@ StmtSRef Merge(ScheduleState self, const ffi::Array<StmtSRef>& loop_srefs) {
     }
   }
   // Step 2. Create merged loops and replace the original loops
-  SBlock scope_root = ffi::GetRef<SBlock>(scope_root_sref->StmtAs<SBlockNode>());
-  LoopReconstructor reconstructor(scope_root, lca_nest_loops);
-  reconstructor.MakeNewLoop();
-  SBlock new_scope_root = reconstructor(scope_root).as_or_throw<SBlock>();
+  SBlock scope_root = ffi::GetRef<SBlock>(scope_root_sref.value()->StmtAs<SBlockObj>());
+  auto reconstructor = ffi::make_object<LoopReconstructor>(scope_root, lca_nest_loops);
+  reconstructor->MakeNewLoop();
+  SBlock new_scope_root =
+      reconstructor->Mutate(scope_root).ValueOrUnchanged(scope_root).as_or_throw<SBlock>();
   // Step 3. Do the actual replacement
-  self->Replace(scope_root_sref, new_scope_root, {{scope_root, new_scope_root}});
-  return self->stmt2ref.at(reconstructor.new_inner_loop_.get());
+  self->Replace(scope_root_sref.value(), new_scope_root, {{scope_root, new_scope_root}});
+  return self->stmt2ref.at(reconstructor->new_inner_loop_.value().get());
 }
 
 StmtSRef Fuse(ScheduleState self, const ffi::Array<StmtSRef>& loop_srefs,
@@ -881,88 +967,88 @@ StmtSRef Fuse(ScheduleState self, const ffi::Array<StmtSRef>& loop_srefs,
   // - The total repeat number has not changed for each direct child block.
   // - The execution order has not changed. (The block executes with the same
   //   args and the same order with before.)
-  std::vector<const ForNode*> loops;
+  std::vector<const ForObj*> loops;
   loops.reserve(loop_srefs.size());
-  StmtSRef outer_loop_sref{nullptr};
-  const ForNode* outer_loop = nullptr;
-  arith::Analyzer analyzer;
-  std::unordered_set<const VarNode*> outer_loop_vars;
+  ffi::Optional<StmtSRef> outer_loop_sref;
+  const ForObj* outer_loop = nullptr;
+  sym::Analyzer analyzer;
+  std::unordered_set<const VarObj*> outer_loop_vars;
   // Step 1. check correctness
   for (const StmtSRef& sref : loop_srefs) {
-    const ForNode* loop = TVM_SREF_TO_FOR(sref);
-    if (!loop->annotations.empty() || loop->thread_binding.has_value()) {
-      throw HasAnnotationOrThreadBindingError(self->mod, ffi::GetRef<For>(loop));
+    const ForObj* loop = TVM_SREF_TO_FOR(sref);
+    if (!loop->annotations.empty()) {
+      throw MakeScheduleError<HasAnnotationOrThreadBindingError>(self->mod, ffi::GetRef<For>(loop));
     }
-    if (outer_loop_sref.defined()) {
-      if (sref->parent != outer_loop_sref.get()) {
-        throw OuterNotInnerParent(self->mod, ffi::GetRef<For>(outer_loop), ffi::GetRef<For>(loop));
+    if (outer_loop_sref.has_value()) {
+      if (sref->parent != outer_loop_sref.value().get()) {
+        throw MakeScheduleError<OuterNotInnerParent>(self->mod, ffi::GetRef<For>(outer_loop),
+                                                     ffi::GetRef<For>(loop));
       }
-      if (!outer_loop->body.same_as(ffi::GetRef<For>(loop))) {
-        throw NotOnlyChildError(self->mod, ffi::GetRef<For>(outer_loop), ffi::GetRef<For>(loop));
+      if (outer_loop->body->size() != 1 ||
+          !outer_loop->body->seq[0].same_as(ffi::GetRef<For>(loop))) {
+        throw MakeScheduleError<NotOnlyChildError>(self->mod, ffi::GetRef<For>(outer_loop),
+                                                   ffi::GetRef<For>(loop));
       }
     }
     outer_loop_sref = sref;
     outer_loop = loop;
     CheckLoopStartsWithZero(self, sref, analyzer.get());
-    const VarNode* used_var = nullptr;
-    auto f_contain = [&outer_loop_vars, &used_var](const VarNode* var) {
-      if (outer_loop_vars.count(var)) {
-        used_var = var;
-        return true;
-      }
-      return false;
+    auto walkfn = [&outer_loop_vars](const Var& var) -> ffi::Expected<ffi::WalkResult> {
+      return outer_loop_vars.count(var.get()) ? ffi::WalkResult::Interrupt(ffi::VisitInterrupt(var))
+                                              : ffi::WalkResult::Advance();
     };
-    if (UsesVar(loop->extent, f_contain)) {
-      throw DependentLoopError(self->mod, ffi::GetRef<For>(loop), used_var->name,
-                               DependentLoopError::PrimitiveKind::kFuse);
+    auto result = ffi::StructuralWalk<ffi::WalkOrder::kPreOrder>(
+        Range::GetExtentFromBeginEnd(loop->begin, loop->end), walkfn);
+    if (result.has_value()) {
+      Var used_var = result.value()->value.cast<Var>();
+      throw MakeScheduleError<DependentLoopError>(self->mod, ffi::GetRef<For>(loop), used_var->name,
+                                                  DependentLoopError::PrimitiveKind::kFuse);
     }
-    outer_loop_vars.insert(loop->loop_var.get());
+    outer_loop_vars.insert(loop->var.get());
     loops.push_back(loop);
   }
   // Step 2. Create fused loop var and replace the original loop vars
   std::string suffix;
   int n = loops.size();
-  int bits = loops[0]->loop_var.ty().bits();
+  int bits = loops[0]->var.ty().bits();
   for (int i = 1; i < n; i++) {
-    suffix += "_" + loops[i]->loop_var->name;
-    bits = std::max(bits, loops[i]->loop_var.ty().bits());
+    suffix += "_" + loops[i]->var->name;
+    bits = std::max(bits, loops[i]->var.ty().bits());
   }
   suffix += "_fused";
 
-  Var fused_var = loops[0]->loop_var.CopyWithSuffix(suffix).CopyWithDType(PrimType::Int(bits));
+  Var fused_var = loops[0]->var.CopyWithSuffix(suffix).CopyWithDType(PrimType::Int(bits));
   ffi::Array<PrimExpr> substitute_value;
   substitute_value.resize(loops.size());
   PrimExpr lower = 1;
   for (int i = static_cast<int>(loops.size()) - 1; i > 0; i--) {
-    PrimExpr next_lower = analyzer->canonical_simplify(loops[i]->extent * lower);
+    PrimExpr next_lower = analyzer->canonical_simplify(
+        Range::GetExtentFromBeginEnd(loops[i]->begin, loops[i]->end) * lower);
     substitute_value.Set(
-        i, is_one(loops[i]->extent)
+        i, IsOne(Range::GetExtentFromBeginEnd(loops[i]->begin, loops[i]->end))
                ? PrimExpr(0)
                : floordiv(floormod(fused_var.as_or_throw<PrimExpr>(), next_lower), lower));
     lower = next_lower;
   }
-  substitute_value.Set(0, is_one(loops[0]->extent)
+  substitute_value.Set(0, IsOne(Range::GetExtentFromBeginEnd(loops[0]->begin, loops[0]->end))
                               ? PrimExpr(0)
                               : floordiv(fused_var.as_or_throw<PrimExpr>(), lower));
   Stmt new_stmt = loops.back()->body;
   ffi::Map<SBlock, SBlock> opaque_block_reuse;
-  auto f_substitute = [&](const Var& v) -> ffi::Optional<Expr> {
-    for (int i = 0; i < n; i++) {
-      if (v.same_as(loops[i]->loop_var)) {
-        return substitute_value[i];
-      }
-    }
-    return std::nullopt;
-  };
+  ffi::Map<Var, PrimExpr> substitutions;
+  for (int i = 0; i < n; ++i) substitutions.Set(loops[i]->var, substitute_value[i]);
   new_stmt =
-      SubstituteVarAndCollectOpaqueBlock(f_substitute, &opaque_block_reuse)(std::move(new_stmt));
+      ffi::make_object<SubstituteVarAndCollectOpaqueBlock>(substitutions, &opaque_block_reuse)
+          ->Mutate(new_stmt, InplaceMode::kAllow)
+          .ValueOrUnchanged(std::move(new_stmt));
   // Step 3. Generate a loop to replace the original loops
   PrimExpr fused_extent = 1;
   for (int i = 0; i < n; i++) {
-    fused_extent *= loops[i]->extent;
+    fused_extent *= Range::GetExtentFromBeginEnd(loops[i]->begin, loops[i]->end);
   }
   fused_extent = analyzer->Simplify(fused_extent);
-  new_stmt = For(fused_var.as_or_throw<PrimVar>(), 0, fused_extent, ForKind::kSerial, new_stmt);
+  new_stmt = For(fused_var.as_or_throw<PrimVar>(), 0, fused_extent,
+                 IntImm(fused_var.as_or_throw<PrimVar>().ty(), 1), ForKind::kDefault, new_stmt);
   new_stmt = IterMapSimplifyBlockBinding::SimplifyBindings(
       std::move(new_stmt), GetLoops(loop_srefs[0]), opaque_block_reuse.CopyOnWrite(),
       preserve_unit_iters);
@@ -977,15 +1063,15 @@ StmtSRef Fuse(ScheduleState self, const ffi::Array<StmtSRef>& loop_srefs,
  * \return A set containing all loops in the array
  * \throws ScheduleError If there are duplicate loops in the array
  */
-std::unordered_set<const StmtSRefNode*> CollectLoopsIntoSet(
+std::unordered_set<const StmtSRefObj*> CollectLoopsIntoSet(
     const ScheduleState& self, const ffi::Array<StmtSRef>& ordered_loop_srefs) {
-  std::unordered_set<const StmtSRefNode*> loop_srefs;
+  std::unordered_set<const StmtSRefObj*> loop_srefs;
   loop_srefs.reserve(ordered_loop_srefs.size());
   for (const StmtSRef& loop_sref : ordered_loop_srefs) {
     auto inserted = loop_srefs.insert(loop_sref.get());
     if (!inserted.second) {
-      const ForNode* loop = TVM_SREF_TO_FOR(loop_sref);
-      throw LoopMultiAppearanceError(self->mod, ffi::GetRef<For>(loop));
+      const ForObj* loop = TVM_SREF_TO_FOR(loop_sref);
+      throw MakeScheduleError<LoopMultiAppearanceError>(self->mod, ffi::GetRef<For>(loop));
     }
   }
   return loop_srefs;
@@ -998,23 +1084,23 @@ std::unordered_set<const StmtSRefNode*> CollectLoopsIntoSet(
  * \return A pair containing the top and bottom boundary of the reorder range
  * \throws ScheduleError If the loops to be reordered is not in a chain
  */
-std::pair<const StmtSRefNode*, const StmtSRefNode*> GetBoundaryOfReorderRange(
-    const ScheduleState& self, const std::unordered_set<const StmtSRefNode*>& loop_srefs) {
-  const StmtSRefNode* top = nullptr;
-  const StmtSRefNode* bottom = *loop_srefs.begin();
-  std::unordered_set<const StmtSRefNode*> visited;
+std::pair<const StmtSRefObj*, const StmtSRefObj*> GetBoundaryOfReorderRange(
+    const ScheduleState& self, const std::unordered_set<const StmtSRefObj*>& loop_srefs) {
+  const StmtSRefObj* top = nullptr;
+  const StmtSRefObj* bottom = *loop_srefs.begin();
+  std::unordered_set<const StmtSRefObj*> visited;
   bool scope_block_visited = false;
   bool first_traversal = true;
-  for (const StmtSRefNode* loop_sref : loop_srefs) {
+  for (const StmtSRefObj* loop_sref : loop_srefs) {
     if (visited.count(loop_sref)) {
       continue;
     }
-    for (const StmtSRefNode* v = loop_sref;; v = v->parent) {
+    for (const StmtSRefObj* v = loop_sref;; v = v->parent) {
       // Case 1. If `v` corresponds to a block, stop traversal.
-      if (v->stmt->IsInstance<SBlockNode>()) {
+      if (v->stmt->IsInstance<SBlockObj>()) {
         if (scope_block_visited) {
-          throw LoopsNotAChainError(self->mod, std::nullopt,
-                                    LoopsNotAChainError::ProblemKind::kNotUnderAScope);
+          throw MakeScheduleError<LoopsNotAChainError>(
+              self->mod, std::nullopt, LoopsNotAChainError::ProblemKind::kNotUnderAScope);
         }
         scope_block_visited = true;
         break;
@@ -1023,8 +1109,9 @@ std::pair<const StmtSRefNode*, const StmtSRefNode*> GetBoundaryOfReorderRange(
       // `bottom`.
       if (visited.count(v)) {
         if (v != bottom) {
-          throw LoopsNotAChainError(self->mod, ffi::GetRef<Stmt>(v->stmt),
-                                    LoopsNotAChainError::ProblemKind::kHaveNonSingleBranchStmt);
+          throw MakeScheduleError<LoopsNotAChainError>(
+              self->mod, ffi::GetRef<Stmt>(v->stmt),
+              LoopsNotAChainError::ProblemKind::kHaveNonSingleBranchStmt);
         }
         bottom = loop_sref;
         break;
@@ -1050,18 +1137,19 @@ std::pair<const StmtSRefNode*, const StmtSRefNode*> GetBoundaryOfReorderRange(
  * \return An array containing all the loops in the reorder range
  * \throws ScheduleError If some loop in the reorder range is not single-branch
  */
-std::vector<const StmtSRefNode*> GetLoopsInReorderRange(const ScheduleState& self,
-                                                        const StmtSRefNode* top,
-                                                        const StmtSRefNode* bottom) {
-  std::vector<const StmtSRefNode*> chain;
-  for (const StmtSRefNode* loop_sref = bottom; loop_sref != top;) {
-    const StmtSRefNode* parent_loop_sref = loop_sref->parent;
-    const ForNode* outer = parent_loop_sref->StmtAs<ForNode>();
-    const ForNode* inner = loop_sref->StmtAs<ForNode>();
+std::vector<const StmtSRefObj*> GetLoopsInReorderRange(const ScheduleState& self,
+                                                       const StmtSRefObj* top,
+                                                       const StmtSRefObj* bottom) {
+  std::vector<const StmtSRefObj*> chain;
+  for (const StmtSRefObj* loop_sref = bottom; loop_sref != top;) {
+    const StmtSRefObj* parent_loop_sref = loop_sref->parent;
+    const ForObj* outer = parent_loop_sref->StmtAs<ForObj>();
+    const ForObj* inner = loop_sref->StmtAs<ForObj>();
     TVM_FFI_ICHECK(outer != nullptr && inner != nullptr);
-    if (outer->body.get() != inner) {
-      throw LoopsNotAChainError(self->mod, ffi::GetRef<For>(outer),
-                                LoopsNotAChainError::ProblemKind::kHaveNonSingleBranchStmt);
+    if (outer->body->size() != 1 || outer->body->seq[0].get() != inner) {
+      throw MakeScheduleError<LoopsNotAChainError>(
+          self->mod, ffi::GetRef<For>(outer),
+          LoopsNotAChainError::ProblemKind::kHaveNonSingleBranchStmt);
     }
     chain.push_back(loop_sref);
     loop_sref = parent_loop_sref;
@@ -1080,44 +1168,46 @@ std::vector<const StmtSRefNode*> GetLoopsInReorderRange(const ScheduleState& sel
  * \throws ScheduleError If the domain of an outer loop depends on any of the inner loops after
  * reordering
  */
-For ConstructNewLoopChain(const ScheduleState& self, std::vector<const StmtSRefNode*> chain,
+For ConstructNewLoopChain(const ScheduleState& self, std::vector<const StmtSRefObj*> chain,
                           const ffi::Array<StmtSRef>& ordered_loop_srefs,
-                          const std::unordered_set<const StmtSRefNode*>& loop_srefs) {
-  std::unordered_set<const VarNode*> inner_vars;
+                          const std::unordered_set<const StmtSRefObj*>& loop_srefs) {
+  std::unordered_set<const VarObj*> inner_vars;
   inner_vars.reserve(chain.size());
-  For new_loop{nullptr};
+  ffi::Optional<For> new_loop;
   int index = static_cast<int>(ordered_loop_srefs.size()) - 1;
-  for (const StmtSRefNode* loop_sref : chain) {
-    const ForNode* copy = nullptr;
+  for (const StmtSRefObj* loop_sref : chain) {
+    const ForObj* copy = nullptr;
     if (loop_srefs.count(loop_sref)) {
-      copy = ordered_loop_srefs[index]->StmtAs<ForNode>();
+      copy = ordered_loop_srefs[index]->StmtAs<ForObj>();
       --index;
     } else {
-      copy = loop_sref->StmtAs<ForNode>();
+      copy = loop_sref->StmtAs<ForObj>();
     }
     TVM_FFI_ICHECK(copy != nullptr);
-    ffi::ObjectPtr<ForNode> n = ffi::make_object<ForNode>(*copy);
-    if (new_loop.defined()) {
-      n->body = new_loop;
+    ffi::ObjectPtr<ForObj> n = ffi::make_object<ForObj>(*copy);
+    if (new_loop.has_value()) {
+      n->body = new_loop.value();
     } else {
-      n->body = loop_sref->StmtAs<ForNode>()->body;
+      n->body = loop_sref->StmtAs<ForObj>()->body;
     }
-    const VarNode* used_var = nullptr;
-    auto f_contain = [&inner_vars, &used_var](const VarNode* var) {
-      if (inner_vars.count(var)) {
-        used_var = var;
-        return true;
-      }
-      return false;
+    auto walkfn = [&inner_vars](const Var& var) -> ffi::Expected<ffi::WalkResult> {
+      return inner_vars.count(var.get()) ? ffi::WalkResult::Interrupt(ffi::VisitInterrupt(var))
+                                         : ffi::WalkResult::Advance();
     };
-    if (UsesVar(copy->min, f_contain) || UsesVar(copy->extent, f_contain)) {
-      throw DependentLoopError(self->mod, ffi::GetRef<For>(copy), used_var->name,
-                               DependentLoopError::PrimitiveKind::kReorder);
+    auto result = ffi::StructuralWalk<ffi::WalkOrder::kPreOrder>(copy->begin, walkfn);
+    if (!result.has_value()) {
+      result = ffi::StructuralWalk<ffi::WalkOrder::kPreOrder>(
+          Range::GetExtentFromBeginEnd(copy->begin, copy->end), walkfn);
     }
-    inner_vars.insert(copy->loop_var.get());
+    if (result.has_value()) {
+      Var used_var = result.value()->value.cast<Var>();
+      throw MakeScheduleError<DependentLoopError>(self->mod, ffi::GetRef<For>(copy), used_var->name,
+                                                  DependentLoopError::PrimitiveKind::kReorder);
+    }
+    inner_vars.insert(copy->var.get());
     new_loop = For(std::move(n));
   }
-  return new_loop;
+  return new_loop.value();
 }
 
 void Reorder(ScheduleState self, const ffi::Array<StmtSRef>& ordered_loop_srefs) {
@@ -1125,8 +1215,7 @@ void Reorder(ScheduleState self, const ffi::Array<StmtSRef>& ordered_loop_srefs)
     return;
   }
   // Step 1. Check uniqueness and collect the input loop srefs into a set
-  std::unordered_set<const StmtSRefNode*> loop_srefs =
-      CollectLoopsIntoSet(self, ordered_loop_srefs);
+  std::unordered_set<const StmtSRefObj*> loop_srefs = CollectLoopsIntoSet(self, ordered_loop_srefs);
   // Step 2. Gather loops to be reordered
   // For each loop sref in the input sref array, traverse upwards along its parent pointer in the
   // sref tree, and stop on either a block, or a previously-visited loop
@@ -1136,7 +1225,7 @@ void Reorder(ScheduleState self, const ffi::Array<StmtSRef>& ordered_loop_srefs)
   // the previous traversals
   auto [top, bottom] = GetBoundaryOfReorderRange(self, loop_srefs);
   // Step 3. Collect all loops in the chain and check the loops are single-branch
-  std::vector<const StmtSRefNode*> chain = GetLoopsInReorderRange(self, top, bottom);
+  std::vector<const StmtSRefObj*> chain = GetLoopsInReorderRange(self, top, bottom);
   // Step 4. Check the block below has all its block_var to be data-parallel or reduction,
   // and the block has an affine binding wrt top of the loop range.
   BlockPropertyError::CheckBlockIterTypeAndAffineBinding(self, top, bottom);
@@ -1147,41 +1236,49 @@ void Reorder(ScheduleState self, const ffi::Array<StmtSRef>& ordered_loop_srefs)
 }
 
 StmtSRef AddUnitLoop(ScheduleState self, StmtSRef sref) {
-  if (sref->stmt->IsInstance<ForNode>()) {
-    For new_loop =
-        For(PrimVar("u", PrimType::Int(32)), 0, 1, ForKind::kSerial, ffi::GetRef<Stmt>(sref->stmt));
+  if (sref->stmt->IsInstance<ForObj>()) {
+    For new_loop = For(PrimVar("u", PrimType::Int(32)), 0, 1, IntImm(PrimType::Int(32), 1),
+                       ForKind::kDefault, ffi::GetRef<Stmt>(sref->stmt));
     self->Replace(sref, new_loop, {});
     return self->stmt2ref.at(new_loop.get());
   }
-  class NewLoopCreator : public StmtMutator {
+  class NewLoopCreator : public StmtExprMutator {
    public:
-    explicit NewLoopCreator(const StmtNode* src_block) : src_block_(src_block) {}
-
-    Stmt VisitStmt_(const SBlockRealizeNode* realize) final {
-      if (realize->block.get() == src_block_) {
-        new_loop_ = For(PrimVar("u", PrimType::Int(32)), 0, 1, ForKind::kSerial,
-                        ffi::GetRef<SBlockRealize>(realize));
-        return new_loop_;
-      }
-      return StmtMutator::VisitStmt_(realize);
+    using StmtExprMutator::Mutate;
+    using StmtExprMutator::Mutate_;
+    UnchangedOr<ffi::Any> Mutate(ffi::AnyView value, InplaceMode inplace_mode) override {
+      if (value.as<ExprObj>()) return ffi::Unchanged();
+      return StmtExprMutator::Mutate(value, inplace_mode);
     }
 
-    const StmtNode* src_block_;
-    For new_loop_{nullptr};
+    explicit NewLoopCreator(const StmtObj* src_block) : src_block_(src_block) {}
+
+    UnchangedOr<Stmt> Mutate_(const SBlockRealizeObj* realize, InplaceMode inplace_mode) final {
+      if (realize->block.get() == src_block_) {
+        new_loop_ = For(PrimVar("u", PrimType::Int(32)), 0, 1, IntImm(PrimType::Int(32), 1),
+                        ForKind::kDefault, ffi::GetRef<SBlockRealize>(realize));
+        return new_loop_.value();
+      }
+      return StmtExprMutator::Mutate_(realize, inplace_mode);
+    }
+
+    const StmtObj* src_block_;
+    ffi::Optional<For> new_loop_;
   };
 
   TVM_FFI_CHECK(sref->parent != nullptr, ValueError) << "Cannot add loops on top of the root block";
   StmtSRef parent_sref = ffi::GetRef<StmtSRef>(sref->parent);
-  NewLoopCreator creator(sref->stmt);
-  Stmt new_stmt = creator(ffi::GetRef<Stmt>(parent_sref->stmt));
-  if (new_stmt->IsInstance<ForNode>()) {
+  auto creator = ffi::make_object<NewLoopCreator>(sref->stmt);
+  Stmt new_stmt = creator->Mutate(ffi::GetRef<Stmt>(parent_sref->stmt))
+                      .ValueOrUnchanged(ffi::GetRef<Stmt>(parent_sref->stmt));
+  if (new_stmt->IsInstance<ForObj>()) {
     self->Replace(parent_sref, std::move(new_stmt), {});
   } else {
-    SBlock old_parent_block = ffi::GetRef<SBlock>(parent_sref->StmtAs<SBlockNode>());
+    SBlock old_parent_block = ffi::GetRef<SBlock>(parent_sref->StmtAs<SBlockObj>());
     SBlock new_parent_block = new_stmt.as_or_throw<SBlock>();
     self->Replace(parent_sref, new_stmt, {{old_parent_block, new_parent_block}});
   }
-  return self->stmt2ref.at(creator.new_loop_.get());
+  return self->stmt2ref.at(creator->new_loop_.value().get());
 }
 
 /******** InstructionKind Registration ********/
@@ -1207,20 +1304,19 @@ struct SplitTraits : public UnpackedInstTraits<SplitTraits> {
 
   static ffi::Array<LoopRV> UnpackedApplyToSchedule(Schedule sch, LoopRV loop_rv,
                                                     ffi::Array<ffi::Optional<ExprRV>> factors,
-                                                    IntImm preserve_unit_iters,
-                                                    IntImm disable_predication) {
-    return sch->Split(loop_rv, factors, preserve_unit_iters->value != 0,
-                      disable_predication->value != 0);
+                                                    bool preserve_unit_iters,
+                                                    bool disable_predication) {
+    return sch->Split(loop_rv, factors, preserve_unit_iters, disable_predication);
   }
 
   static ffi::String UnpackedAsPython(ffi::Array<ffi::String> outputs, ffi::String loop_rv,
-                                      ffi::Array<Any> factors, IntImm preserve_unit_iters,
-                                      IntImm disable_predication) {
+                                      ffi::Array<Any> factors, bool preserve_unit_iters,
+                                      bool disable_predication) {
     PythonAPICall py("split");
     py.Input("loop", loop_rv);
     py.Input("factors", factors);
-    py.Input("preserve_unit_iters", preserve_unit_iters->value != 0);
-    py.Input("disable_predication", disable_predication->value != 0);
+    py.Input("preserve_unit_iters", preserve_unit_iters);
+    py.Input("disable_predication", disable_predication);
     py.OutputList(outputs);
     return py.Str();
   }
@@ -1250,16 +1346,16 @@ struct LoopPartitionTraits : public UnpackedInstTraits<LoopPartitionTraits> {
 
   static ffi::Array<LoopRV> UnpackedApplyToSchedule(Schedule sch, LoopRV loop_rv,
                                                     ffi::Array<ffi::Optional<ExprRV>> factors,
-                                                    IntImm preserve_unit_iters) {
-    return sch->LoopPartition(loop_rv, factors, preserve_unit_iters->value != 0);
+                                                    bool preserve_unit_iters) {
+    return sch->LoopPartition(loop_rv, factors, preserve_unit_iters);
   }
 
   static ffi::String UnpackedAsPython(ffi::Array<ffi::String> outputs, ffi::String loop_rv,
-                                      ffi::Array<Any> factors, IntImm preserve_unit_iters) {
+                                      ffi::Array<Any> factors, bool preserve_unit_iters) {
     PythonAPICall py("loop_partition");
     py.Input("loop", loop_rv);
     py.Input("factors", factors);
-    py.Input("preserve_unit_iters", preserve_unit_iters->value != 0);
+    py.Input("preserve_unit_iters", preserve_unit_iters);
     py.OutputList(outputs);
     return py.Str();
   }
@@ -1315,18 +1411,17 @@ struct FuseTraits : public UnpackedInstTraits<FuseTraits> {
   }
 
   static LoopRV UnpackedApplyToSchedule(Schedule sch, ffi::Array<LoopRV> loop_rvs,
-                                        IntImm preserve_unit_iters) {
-    return sch->Fuse(loop_rvs, preserve_unit_iters->value != 0);
+                                        bool preserve_unit_iters) {
+    return sch->Fuse(loop_rvs, preserve_unit_iters);
   }
 
   static ffi::String UnpackedAsPython(ffi::Array<ffi::String> outputs,
-                                      ffi::Array<ffi::String> loop_rvs,
-                                      IntImm preserve_unit_iters) {
+                                      ffi::Array<ffi::String> loop_rvs, bool preserve_unit_iters) {
     PythonAPICall py("fuse");
     for (const ffi::String& loop_rv : loop_rvs) {
       py.Input("", loop_rv);
     }
-    py.Input("preserve_unit_iters", preserve_unit_iters->value != 0);
+    py.Input("preserve_unit_iters", preserve_unit_iters);
     py.SingleOutput(outputs);
     return py.Str();
   }
@@ -1397,12 +1492,14 @@ struct AddUnitLoopTraits : public UnpackedInstTraits<AddUnitLoopTraits> {
   friend struct ::tvm::s_tir::UnpackedInstTraits;
 };
 
-TVM_REGISTER_INST_KIND_TRAITS(SplitTraits);
-TVM_REGISTER_INST_KIND_TRAITS(LoopPartitionTraits);
-TVM_REGISTER_INST_KIND_TRAITS(MergeTraits);
-TVM_REGISTER_INST_KIND_TRAITS(FuseTraits);
-TVM_REGISTER_INST_KIND_TRAITS(ReorderTraits);
-TVM_REGISTER_INST_KIND_TRAITS(AddUnitLoopTraits);
+TVM_FFI_STATIC_INIT_BLOCK() {
+  RegisterInstructionKind<SplitTraits>();
+  RegisterInstructionKind<LoopPartitionTraits>();
+  RegisterInstructionKind<MergeTraits>();
+  RegisterInstructionKind<FuseTraits>();
+  RegisterInstructionKind<ReorderTraits>();
+  RegisterInstructionKind<AddUnitLoopTraits>();
+}
 
 }  // namespace s_tir
 }  // namespace tvm

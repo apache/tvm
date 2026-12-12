@@ -19,13 +19,13 @@
 ONNX Backend Tests
 ===================
 Systematically verify the Relax ONNX importer using the official ONNX
-Backend Test Suite (node-level tests only).  Each test loads a small
-ONNX model with protobuf reference inputs/outputs and checks that the
-Relax-imported model produces numerically correct results.
+Backend Test Suite.  Each test loads a small ONNX model with protobuf
+reference inputs/outputs and checks that the Relax-imported model
+produces numerically correct results.
 
-Only ``onnx.backend.test.data.node`` tests are registered here; real,
-simple, and PyTorch model tests are out of scope for importer-level
-semantic verification.
+Currently ``_INCLUDE_OPS`` selects node-level operator tests.  Other
+test classes (real/simple/PyTorch models) remain available in
+``backend_test.test_cases`` and can be enabled explicitly in the future.
 
 """
 
@@ -41,6 +41,7 @@ import onnx.backend.test
 from onnx.backend.base import Backend, BackendRep
 
 import tvm
+import tvm_tirx
 from tvm import relax
 from tvm.relax.frontend.onnx import from_onnx
 
@@ -58,9 +59,9 @@ class TVMRelaxBackendRep(BackendRep):
         self._func_param_names = func_param_names
         self._graph_input_names = graph_input_names
 
-        with tvm.transform.PassContext(opt_level=3):
+        with tvm_tirx.ir.transform.PassContext(opt_level=3):
             ex = tvm.compile(mod, target="llvm")
-        self._vm = relax.VirtualMachine(ex, tvm.cpu())
+        self._vm = relax.VirtualMachine(ex, tvm_tirx.cpu())
 
     def run(self, inputs, **kwargs):
         # Map positional inputs to names.  The runner loads one .pb per
@@ -83,7 +84,7 @@ class TVMRelaxBackendRep(BackendRep):
         self._vm.invoke_stateful("main")
         output = self._vm.get_outputs("main")
 
-        if isinstance(output, tvm.runtime.Tensor | np.ndarray):
+        if isinstance(output, tvm_tirx.runtime.Tensor | np.ndarray):
             return (output.numpy() if hasattr(output, "numpy") else output,)
         if isinstance(output, tuple | list):
             return tuple(o.numpy() if hasattr(o, "numpy") else np.array(o) for o in output)
@@ -168,6 +169,7 @@ _INCLUDE_OPS = [
     "less",
     "less_equal",
     "lrn",
+    "logsoftmax",
     "matmul",
     "matmulinteger",
     "mean",
@@ -179,6 +181,8 @@ _INCLUDE_OPS = [
     "not",
     "or",
     "reciprocal",
+    "relu",
+    "reversesequence",
     "round",
     "scatternd",
     "sigmoid",
@@ -187,6 +191,7 @@ _INCLUDE_OPS = [
     "sinh",
     "size",
     "slice",
+    "softmax",
     "spacetodepth",
     "sqrt",
     "squeeze",
@@ -196,6 +201,8 @@ _INCLUDE_OPS = [
     "tanh",
     "tile",
     "transpose",
+    "tril",
+    "triu",
     "unique",
     "unsqueeze",
     "where",
@@ -233,5 +240,16 @@ class _AllowlistedBackendTest(onnx.backend.test.BackendTest):
 
 
 backend_test = _AllowlistedBackendTest(TVMRelaxBackend, __name__)
+
+# A small number of model-level tests (e.g. from PyTorch converted models)
+# have names that collide with the node-level include patterns above.  The
+# current adapter is focused on node-level protobuf test cases, so exclude
+# those known collisions explicitly rather than limiting the test classes.
+_EXCLUDE_PATTERNS = [
+    r"^test_softmax_functional_dim3_cpu$",
+    r"^test_softmax_lastdim_cpu$",
+]
+for _pattern in _EXCLUDE_PATTERNS:
+    backend_test.exclude(_pattern)
 
 globals().update(backend_test.test_cases)

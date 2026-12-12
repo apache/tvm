@@ -16,9 +16,10 @@
     under the License.
 
 
-tvm.tirx.transform
-------------------
-.. automodule:: tvm.tirx.transform
+Compiler Transforms
+===================
+
+.. automodule:: tvm_tirx.tirx.transform
    :members:
    :exclude-members: Attrs, PrimExpr, Op, Call
    :imported-members:

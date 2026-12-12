@@ -21,6 +21,8 @@
  * \file src/relax/ir/type.cc
  * \brief Relax type system.
  */
+#include <tvm/ffi/extra/structural_mutate.h>
+#include <tvm/ffi/extra/structural_visit.h>
 #include <tvm/ffi/function.h>
 #include <tvm/ffi/reflection/registry.h>
 #include <tvm/relax/type.h>
@@ -28,17 +30,43 @@
 namespace tvm {
 namespace relax {
 
-TVM_FFI_STATIC_INIT_BLOCK() { PackedFuncTypeNode::RegisterReflection(); }
+namespace {
 
-PackedFuncType::PackedFuncType(Span span) : Type(ffi::UnsafeInit{}) {
-  ffi::ObjectPtr<PackedFuncTypeNode> n = ffi::make_object<PackedFuncTypeNode>();
-  n->span = span;
+TVM_FFI_INLINE ffi::Expected<ffi::Optional<ffi::VisitInterrupt>> PackedFuncTypeVisit(
+    ffi::StructuralVisitorObj*, ffi::AnyView) noexcept {
+  return std::nullopt;
+}
+
+TVM_FFI_INLINE ffi::Expected<ffi::UnchangedOr<ffi::Any>> PackedFuncTypeMutate(
+    ffi::StructuralMutatorObj*, ffi::AnyView) noexcept {
+  return ffi::Unchanged();
+}
+
+TVM_FFI_INLINE ffi::Expected<ffi::UnchangedOr<ffi::Any>> PackedFuncTypeMaybeInplaceMutate(
+    ffi::StructuralMutatorObj*, ffi::AnyView) noexcept {
+  return ffi::Unchanged();
+}
+
+}  // namespace
+
+PackedFuncType::PackedFuncType(Location loc) : Type(ffi::UnsafeInit{}) {
+  ffi::ObjectPtr<PackedFuncTypeObj> n = ffi::make_object<PackedFuncTypeObj>();
+  n->loc = loc;
   data_ = std::move(n);
 }
 
 TVM_FFI_STATIC_INIT_BLOCK() {
   namespace refl = tvm::ffi::reflection;
-  refl::GlobalDef().def("relax.PackedFuncType", [](Span span) { return PackedFuncType(span); });
+  PackedFuncTypeObj::RegisterReflection();
+  refl::TypeAttrDef<PackedFuncTypeObj>()
+      .attr(ffi::type_attr::kStructuralVisit,
+            ffi::FStructuralVisit::FromNative<&PackedFuncTypeVisit>())
+      .attr(ffi::type_attr::kStructuralMutate,
+            ffi::FStructuralMutate::FromNative<&PackedFuncTypeMutate>())
+      .attr(ffi::type_attr::kStructuralMaybeInplaceMutate,
+            ffi::FStructuralMutate::FromNative<&PackedFuncTypeMaybeInplaceMutate>());
+
+  refl::GlobalDef().def("relax.PackedFuncType", [](Location loc) { return PackedFuncType(loc); });
 }
 
 }  // namespace relax

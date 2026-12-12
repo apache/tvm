@@ -23,11 +23,13 @@
  */
 #include <tvm/ffi/function.h>
 #include <tvm/ffi/reflection/registry.h>
+#include <tvm/ir/expr.h>
+#include <tvm/ir/prim/expr.h>
+#include <tvm/ir/prim/op.h>
+#include <tvm/s_tir/stmt_functor.h>
 #include <tvm/s_tir/transform.h>
-#include <tvm/tirx/builtin.h>
-#include <tvm/tirx/expr.h>
-#include <tvm/tirx/op_attr_types.h>
-#include <tvm/tirx/stmt_functor.h>
+#include <tvm/tirx/op/attr.h>
+#include <tvm/tirx/op/memory.h>
 
 namespace tvm {
 namespace s_tir {
@@ -35,29 +37,29 @@ using namespace tvm::tirx;
 
 // For now, rewrite unsafe select expression to if_then_else
 // TODO(tqchen) pattern matching to support masked load
-class UnsafeExprDetector : public ExprFunctor<bool(const Expr& n)> {
+class UnsafeExprDetector : public tvm::ExprFunctor<bool(const Expr& n)> {
  public:
   // select itself is always considered safe if condition is safe
   // Because we will issue guard to make sure it is.
-  bool VisitExpr_(const SelectNode* op) { return VisitExpr(op->condition); }
-  bool VisitExpr_(const CallNode* op) {
-    if (op->op.same_as(builtin::if_then_else())) {
-      return VisitExpr(op->args[0].as_or_throw<PrimExpr>());
-    } else if (op->op.same_as(builtin::address_of())) {
-      if (const auto* load = op->args[0].as<BufferLoadNode>()) {
+  bool Dispatch_(const prim::SelectObj* op) { return Dispatch(op->condition); }
+  bool Dispatch_(const CallObj* op) {
+    if (op->op.same_as(prim::if_then_else_op())) {
+      return Dispatch(op->args[0].as_or_throw<PrimExpr>());
+    } else if (op->op.same_as(tirx::address_of_op())) {
+      if (const auto* load = op->args[0].as<TensorLoadObj>()) {
         for (const auto& index : load->indices) {
-          if (VisitExpr(index)) {
+          if (Dispatch(index)) {
             return true;
           }
         }
         return false;
       }
-      return VisitExpr(op->args[0]);
+      return Dispatch(op->args[0]);
     } else if (auto opt = op->op.as<Op>()) {
-      auto effect_kind = static_cast<CallEffectKind>(op_call_effect_[opt.value()]);
+      auto effect_kind = op_call_effect_[opt.value()];
       if (effect_kind == CallEffectKind::kPure || effect_kind == CallEffectKind::kExprAnnotation) {
         for (const Expr& arg : op->args) {
-          if (VisitExpr(arg)) return true;
+          if (Dispatch(arg)) return true;
         }
         return false;
       } else {
@@ -67,63 +69,75 @@ class UnsafeExprDetector : public ExprFunctor<bool(const Expr& n)> {
       return true;
     }
   }
-  bool VisitExpr_(const BufferLoadNode* op) {
+  bool Dispatch_(const TensorLoadObj* op) {
     // Load is considered unsafe.
     return true;
   }
-  bool VisitExpr_(const AddNode* op) final { return BinaryOp(op); }
-  bool VisitExpr_(const SubNode* op) final { return BinaryOp(op); }
-  bool VisitExpr_(const MulNode* op) final { return BinaryOp(op); }
-  bool VisitExpr_(const DivNode* op) final { return BinaryOp(op); }
-  bool VisitExpr_(const ModNode* op) final { return BinaryOp(op); }
-  bool VisitExpr_(const FloorDivNode* op) final { return BinaryOp(op); }
-  bool VisitExpr_(const FloorModNode* op) final { return BinaryOp(op); }
-  bool VisitExpr_(const MinNode* op) final { return BinaryOp(op); }
-  bool VisitExpr_(const MaxNode* op) final { return BinaryOp(op); }
-  bool VisitExpr_(const EQNode* op) final { return BinaryOp(op); }
-  bool VisitExpr_(const NENode* op) final { return BinaryOp(op); }
-  bool VisitExpr_(const LTNode* op) final { return BinaryOp(op); }
-  bool VisitExpr_(const LENode* op) final { return BinaryOp(op); }
-  bool VisitExpr_(const GTNode* op) final { return BinaryOp(op); }
-  bool VisitExpr_(const GENode* op) final { return BinaryOp(op); }
-  bool VisitExpr_(const AndNode* op) final { return BinaryOp(op); }
-  bool VisitExpr_(const OrNode* op) final { return BinaryOp(op); }
-  bool VisitExpr_(const NotNode* op) final { return VisitExpr(op->a); }
-  bool VisitExpr_(const LetNode* op) final { return VisitExpr(op->body) || VisitExpr(op->value); }
-  bool VisitExpr_(const CastNode* op) final { return VisitExpr(op->value); }
-  bool VisitExpr_(const BroadcastNode* op) final { return VisitExpr(op->value); }
-  bool VisitExpr_(const RampNode* op) final { return VisitExpr(op->base) && VisitExpr(op->stride); }
-  bool VisitExpr_(const ShuffleNode* op) final {
+  bool Dispatch_(const prim::AddObj* op) final { return BinaryOp(op); }
+  bool Dispatch_(const prim::SubObj* op) final { return BinaryOp(op); }
+  bool Dispatch_(const prim::MulObj* op) final { return BinaryOp(op); }
+  bool Dispatch_(const prim::DivObj* op) final { return BinaryOp(op); }
+  bool Dispatch_(const prim::ModObj* op) final { return BinaryOp(op); }
+  bool Dispatch_(const prim::FloorDivObj* op) final { return BinaryOp(op); }
+  bool Dispatch_(const prim::FloorModObj* op) final { return BinaryOp(op); }
+  bool Dispatch_(const prim::MinObj* op) final { return BinaryOp(op); }
+  bool Dispatch_(const prim::MaxObj* op) final { return BinaryOp(op); }
+  bool Dispatch_(const prim::EQObj* op) final { return BinaryOp(op); }
+  bool Dispatch_(const prim::NEObj* op) final { return BinaryOp(op); }
+  bool Dispatch_(const prim::LTObj* op) final { return BinaryOp(op); }
+  bool Dispatch_(const prim::LEObj* op) final { return BinaryOp(op); }
+  bool Dispatch_(const prim::GTObj* op) final { return BinaryOp(op); }
+  bool Dispatch_(const prim::GEObj* op) final { return BinaryOp(op); }
+  bool Dispatch_(const prim::AndObj* op) final { return BinaryOp(op); }
+  bool Dispatch_(const prim::OrObj* op) final { return BinaryOp(op); }
+  bool Dispatch_(const prim::LShiftObj* op) final { return BinaryOp(op); }
+  bool Dispatch_(const prim::RShiftObj* op) final { return BinaryOp(op); }
+  bool Dispatch_(const prim::BitwiseAndObj* op) final { return BinaryOp(op); }
+  bool Dispatch_(const prim::BitwiseOrObj* op) final { return BinaryOp(op); }
+  bool Dispatch_(const prim::BitwiseXorObj* op) final { return BinaryOp(op); }
+  bool Dispatch_(const prim::BitwiseNotObj* op) final { return Dispatch(op->a); }
+  bool Dispatch_(const prim::NotObj* op) final { return Dispatch(op->a); }
+  bool Dispatch_(const prim::LetObj* op) final { return Dispatch(op->body) || Dispatch(op->value); }
+  bool Dispatch_(const prim::CastObj* op) final { return Dispatch(op->value); }
+  bool Dispatch_(const prim::BroadcastObj* op) final { return Dispatch(op->value); }
+  bool Dispatch_(const prim::RampObj* op) final {
+    return Dispatch(op->base) && Dispatch(op->stride);
+  }
+  bool Dispatch_(const prim::ShuffleObj* op) final {
     for (PrimExpr e : op->vectors) {
-      if (VisitExpr(e)) return true;
+      if (Dispatch(e)) return true;
     }
     return false;
   }
-  bool VisitExpr_(const VarNode* op) final { return false; }
-  bool VisitExpr_(const IntImmNode* op) final { return false; }
-  bool VisitExpr_(const FloatImmNode* op) final { return false; }
-  bool VisitExpr_(const StringImmNode* op) final { return false; }
+  bool Dispatch_(const VarObj* op) final { return false; }
+  bool Dispatch_(const IntImmObj* op) final { return false; }
+  bool Dispatch_(const FloatImmObj* op) final { return false; }
+  bool Dispatch_(const StringImmObj* op) final { return false; }
 
  private:
   template <typename T>
   bool BinaryOp(const T* op) {
-    return VisitExpr(op->a) || VisitExpr(op->b);
+    return Dispatch(op->a) || Dispatch(op->b);
   }
 
-  OpAttrMap<TCallEffectKind> op_call_effect_ = Op::GetAttrMap<TCallEffectKind>("TCallEffectKind");
+  OpAttrMap<CallEffectKind> op_call_effect_ = Op::GetAttrMap(tvm::op_attr::kCallEffectKind);
 };
 
 class UnsafeSelectRewriter : public StmtExprMutator {
  public:
-  Expr VisitExpr_(const SelectNode* op) {
-    PrimExpr expr = StmtExprMutator::VisitExpr_(op).as_or_throw<PrimExpr>();
-    op = expr.as<SelectNode>();
+  using StmtExprMutator::Mutate;
+  using StmtExprMutator::Mutate_;
+
+  UnchangedOr<PrimExpr> Mutate_(const prim::SelectObj* op, InplaceMode inplace_mode) {
+    PrimExpr expr =
+        StmtExprMutator::Mutate_(op, inplace_mode).ValueOrUnchanged(ffi::GetRef<PrimExpr>(op));
+    op = expr.as<prim::SelectObj>();
     UnsafeExprDetector unsafe;
     PrimType cond_ty = op->condition.ty();
     bool cond_is_scalar_bool = cond_ty.MatchesCode(DLDataTypeCode::kDLBool) && cond_ty.IsScalar();
-    if ((unsafe.VisitExpr(op->true_value) || unsafe.VisitExpr(op->false_value)) &&
+    if ((unsafe.Dispatch(op->true_value) || unsafe.Dispatch(op->false_value)) &&
         cond_is_scalar_bool) {
-      return Call(op->ty.as_or_throw<PrimType>(), builtin::if_then_else(),
+      return Call(op->ty.as_or_throw<PrimType>(), prim::if_then_else_op(),
                   {op->condition, op->true_value, op->false_value})
           .as_or_throw<PrimExpr>();
     } else {
@@ -132,17 +146,23 @@ class UnsafeSelectRewriter : public StmtExprMutator {
   }
 };
 
-Stmt RewriteUnsafeSelect(Stmt stmt) { return UnsafeSelectRewriter()(std::move(stmt)); }
+Stmt RewriteUnsafeSelect(Stmt stmt) {
+  return ffi::make_object<UnsafeSelectRewriter>()
+      ->Mutate(stmt, InplaceMode::kAllow)
+      .ValueOrUnchanged(std::move(stmt));
+}
 
 namespace transform {
 
 Pass RewriteUnsafeSelect() {
-  auto pass_func = [](PrimFunc f, IRModule m, PassContext ctx) {
+  auto pass_func = [](Function f, IRModule m, PassContext ctx) {
     auto* n = f.CopyOnWrite();
-    n->body = UnsafeSelectRewriter()(std::move(n->body));
+    n->body = ffi::make_object<UnsafeSelectRewriter>()
+                  ->Mutate(n->body, InplaceMode::kAllow)
+                  .ValueOrUnchanged(std::move(n->body));
     return f;
   };
-  return CreatePrimFuncPass(pass_func, 0, "s_tir.RewriteUnsafeSelect", {});
+  return CreateFunctionPass(pass_func, 0, "s_tir.RewriteUnsafeSelect");
 }
 
 TVM_FFI_STATIC_INIT_BLOCK() {

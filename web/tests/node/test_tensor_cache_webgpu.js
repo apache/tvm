@@ -39,7 +39,18 @@ function createInstance() {
   );
 }
 
-function createMockGPUDevice({ detachWriteSources = false } = {}) {
+function createDeferred() {
+  let resolve;
+  const promise = new Promise((resolvePromise) => {
+    resolve = resolvePromise;
+  });
+  return { promise, resolve };
+}
+
+function createMockGPUDevice({
+  detachWriteSources = false,
+  lost = new Promise(() => {}),
+} = {}) {
   const buffers = [];
   const writes = [];
   const queue = {
@@ -65,7 +76,7 @@ function createMockGPUDevice({ detachWriteSources = false } = {}) {
   };
   const device = {
     queue,
-    lost: new Promise(() => {}),
+    lost,
     addEventListener: jest.fn(),
     pushErrorScope: jest.fn(),
     popErrorScope: jest.fn(() => Promise.resolve(null)),
@@ -94,7 +105,34 @@ function createArtifactCache(manifest, shard) {
   };
 }
 
-test("WebGPU tensor cache uploads pass-through records directly", async () => {
+test("an external owner can defer disposal after device loss", async () => {
+  const lost = createDeferred();
+  const tvm = createInstance();
+  const dispose = jest.spyOn(tvm, "dispose");
+  const gpu = createMockGPUDevice({ lost: lost.promise });
+  const log = jest.spyOn(console, "error").mockImplementation(() => {});
+  try {
+    tvm.initWebGPU(gpu.device);
+    tvm.setDeviceLostAutoDispose(false);
+
+    lost.resolve({ reason: "unknown", message: "test device loss" });
+    await lost.promise;
+    await Promise.resolve();
+
+    expect(dispose).not.toHaveBeenCalled();
+
+    tvm.dispose();
+    expect(dispose).toHaveBeenCalledTimes(1);
+  } finally {
+    if (dispose.mock.calls.length === 0) {
+      tvm.dispose();
+    }
+    dispose.mockRestore();
+    log.mockRestore();
+  }
+});
+
+test("WebGPU tensor cache uploads pass-through records and decodes BF16 in place", async () => {
   const tvm = createInstance();
   const gpu = createMockGPUDevice();
   tvm.initWebGPU(gpu.device);
@@ -150,8 +188,11 @@ test("WebGPU tensor cache uploads pass-through records directly", async () => {
   };
 
   const originalDecode = tvm.ctx.arrayDecodeStorage;
+  const originalInplace = tvm.ctx.arrayDecodeBF16ToF32Inplace;
   const decode = jest.fn((...args) => originalDecode(...args));
+  const inplace = jest.fn((...args) => originalInplace(...args));
   tvm.ctx.arrayDecodeStorage = decode;
+  tvm.ctx.arrayDecodeBF16ToF32Inplace = inplace;
   try {
     await tvm.fetchTensorCache(
       "https://example.test/model/",
@@ -159,9 +200,8 @@ test("WebGPU tensor cache uploads pass-through records directly", async () => {
       { artifactCache: createArtifactCache(manifest, shard) },
     );
 
-    expect(decode).toHaveBeenCalledTimes(1);
-    expect(decode.mock.calls[0][2]).toBe("f32-to-bf16");
-    expect(decode.mock.calls[0][3]).toBe("float32");
+    expect(decode).not.toHaveBeenCalled();
+    expect(inplace).toHaveBeenCalledTimes(1);
     expect(gpu.writes.map((write) => Array.from(write.snapshot))).toEqual([
       [1, 2, 3, 4, 5, 6, 7, 8],
       [9, 10, 11, 12],
@@ -170,6 +210,7 @@ test("WebGPU tensor cache uploads pass-through records directly", async () => {
     ]);
   } finally {
     tvm.ctx.arrayDecodeStorage = originalDecode;
+    tvm.ctx.arrayDecodeBF16ToF32Inplace = originalInplace;
     tvm.tensorCacheClear();
     tvm.dispose();
   }

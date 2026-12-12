@@ -55,7 +55,7 @@ std::tuple<DFPattern, ffi::TypedFunction<Expr(Expr, ffi::Map<DFPattern, Expr>)>>
     auto weights = matches[pat_weights];
     auto indices = matches[pat_indices];
 
-    const auto* take_call = matches[pat_rhs].as<CallNode>();
+    const auto* take_call = matches[pat_rhs].as<CallObj>();
     TVM_FFI_CHECK(take_call, InternalError) << "Match of relax.take operator should produce Call, "
                                             << "but instead produces " << matches[pat_rhs]
                                             << " with type " << matches[pat_rhs]->GetTypeKey();
@@ -64,16 +64,16 @@ std::tuple<DFPattern, ffi::TypedFunction<Expr(Expr, ffi::Map<DFPattern, Expr>)>>
         << "Attributes for relax.take operator should be TakeAttrs, "
         << "but were instead " << take_call->attrs << " with type " << take_call->GetTypeKey();
 
-    const auto* lhs_ty = lhs->ty.as<TensorTypeNode>();
+    const auto* lhs_ty = lhs->ty.as<TensorTypeObj>();
     if (!lhs_ty) return expr;
 
-    const auto* weights_ty = weights->ty.as<TensorTypeNode>();
+    const auto* weights_ty = weights->ty.as<TensorTypeObj>();
     if (!weights_ty) return expr;
 
-    const auto* indices_ty = indices->ty.as<TensorTypeNode>();
+    const auto* indices_ty = indices->ty.as<TensorTypeObj>();
     if (!indices_ty) return expr;
 
-    const auto* matmul_ty = expr->ty.as<TensorTypeNode>();
+    const auto* matmul_ty = expr->ty.as<TensorTypeObj>();
     if (!matmul_ty) return expr;
 
     if (!attrs->axis.has_value()) return expr;
@@ -83,7 +83,8 @@ std::tuple<DFPattern, ffi::TypedFunction<Expr(Expr, ffi::Map<DFPattern, Expr>)>>
         weights_ty->IsUnknownNdim())
       return expr;
 
-    if (indices_ty->ndim == 1 && axis + 1 == weights_ty->ndim) {
+    // The sole axis of vector weights is a reduction axis.
+    if (weights_ty->ndim >= 2 && indices_ty->ndim == 1 && axis + 1 == weights_ty->ndim) {
       // Simpler case.  The activations may have batch dimensions, but
       // the weights do not.
 
@@ -94,7 +95,7 @@ std::tuple<DFPattern, ffi::TypedFunction<Expr(Expr, ffi::Map<DFPattern, Expr>)>>
       // out_table.shape = [*batch, table_size]
       auto out_table = matmul(lhs, weights, std::nullopt);
       // new_output.shape = [*batch, outfeatures]
-      auto new_output = take(out_table, indices, matmul_ty->ndim - 1);
+      auto new_output = take(out_table, indices, matmul_ty->ndim - 1, attrs->mode);
 
       return new_output;
     } else if (lhs_ty->ndim == 3 && weights_ty->ndim == 3 && indices_ty->ndim == 1 && axis == 0 &&
@@ -130,7 +131,7 @@ std::tuple<DFPattern, ffi::TypedFunction<Expr(Expr, ffi::Map<DFPattern, Expr>)>>
       // operations.
 
       // duplicated_output.shape = [batch1, batch2, batch1, outfeatures]
-      auto duplicated_output = take(indexed_output, indices, 2);
+      auto duplicated_output = take(indexed_output, indices, 2, attrs->mode);
       // new_output.shape = [batch1, batch2, outfeatures]
       auto new_output = einsum(Tuple({duplicated_output}), "ijik->ijk");
 
@@ -151,7 +152,7 @@ Pass ReorderTakeAfterMatmul() {
     auto [pattern, rewriter] = CreatePatterns();
     return RewriteCall(pattern, rewriter, func);
   };
-  return CreateFunctionPass(pass_func, 1, "ReorderTakeAfterMatmul", {});
+  return CreateFunctionPass(pass_func, 1, "ReorderTakeAfterMatmul");
 }
 
 TVM_FFI_STATIC_INIT_BLOCK() {

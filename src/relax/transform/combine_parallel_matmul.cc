@@ -17,7 +17,6 @@
  * under the License.
  */
 
-#include <tvm/arith/analyzer.h>
 #include <tvm/ffi/reflection/registry.h>
 #include <tvm/relax/analysis.h>
 #include <tvm/relax/dataflow_matcher.h>
@@ -25,6 +24,7 @@
 #include <tvm/relax/expr_functor.h>
 #include <tvm/relax/transform.h>
 #include <tvm/relax/type.h>
+#include <tvm/sym/analyzer.h>
 
 #include <optional>
 #include <unordered_map>
@@ -38,6 +38,7 @@
 
 namespace tvm {
 namespace relax {
+using namespace tvm::prim;
 
 using FCheck = ffi::TypedFunction<bool(Var, ffi::Array<Var>, ffi::Array<Var>, ffi::Map<Var, Expr>)>;
 
@@ -78,6 +79,7 @@ struct SplitInfo {
   ffi::Optional<Var> bias;
   PrimExpr split_size;
   DFPattern pattern_to_replace;
+  DLDataType out_dtype;
 };
 
 Patterns CreatePatterns(const BranchInfo& branch_info) {
@@ -118,7 +120,7 @@ ffi::TypedFunction<ffi::Map<Var, Expr>(ffi::Map<DFPattern, Var>, ffi::Map<Var, E
     const Patterns& patterns, const BranchInfo& branch_info, FCheck check) {
   auto batch_dims_compatible = [](size_t rhs_dim, const std::vector<size_t>& indices,
                                   const std::vector<ffi::Array<PrimExpr>>& rhs_shapes) {
-    arith::Analyzer ana;
+    sym::Analyzer ana;
     for (auto ind : indices) {
       TVM_FFI_ICHECK_EQ(static_cast<int>(rhs_shapes[ind].size()), rhs_dim);
       // -2 for reduction and concat axes
@@ -163,7 +165,9 @@ ffi::TypedFunction<ffi::Map<Var, Expr>(ffi::Map<DFPattern, Var>, ffi::Map<Var, E
         }
         PrimExpr split_size = GetTensorType(rhs)->GetShape().value()[rhs_dim - 1];
         DFPattern pattern_to_replace = patterns_to_replace[index];
-        splits.push_back(SplitInfo{rhs, bias, split_size, pattern_to_replace});
+        DLDataType out_dtype =
+            GetTensorType(matchings[patterns.matmul[index]])->dtype.value()->dtype;
+        splits.push_back(SplitInfo{rhs, bias, split_size, pattern_to_replace, out_dtype});
       }
       // At most one dynamic output shape can be part of the combined
       // matmul, and it must be the last item in the split.  Use
@@ -171,7 +175,7 @@ ffi::TypedFunction<ffi::Map<Var, Expr>(ffi::Map<DFPattern, Var>, ffi::Map<Var, E
       // consistent order for all static shapes, and to consistently
       // select the same dynamic weight to participate.
       auto is_dynamic_split = [](const SplitInfo& split) -> bool {
-        return !split.split_size->IsInstance<IntImmNode>();
+        return !split.split_size->IsInstance<IntImmObj>();
       };
       std::stable_sort(splits.begin(), splits.end(),
                        [&is_dynamic_split](const auto& a, const auto& b) {
@@ -185,6 +189,12 @@ ffi::TypedFunction<ffi::Map<Var, Expr>(ffi::Map<DFPattern, Var>, ffi::Map<Var, E
       }
 
       if (splits.size() == 1) {
+        continue;
+      }
+
+      if (std::any_of(splits.begin() + 1, splits.end(), [&](const SplitInfo& split) {
+            return split.out_dtype != splits[0].out_dtype;
+          })) {
         continue;
       }
 
@@ -202,9 +212,7 @@ ffi::TypedFunction<ffi::Map<Var, Expr>(ffi::Map<DFPattern, Var>, ffi::Map<Var, E
       }
 
       auto concat_rhs = concat(Tuple(rhs), rhs_dim - 1);
-      DLDataType out_dtype =
-          GetTensorType(matchings[patterns.matmul[indices[0]]])->dtype.value()->dtype;
-      auto matmul_combined = matmul(lhs, concat_rhs, out_dtype);
+      auto matmul_combined = matmul(lhs, concat_rhs, splits[0].out_dtype);
 
       if (branch_info.bias_dim) {
         auto bias_dim = GetTensorType(bias[0])->ndim;
@@ -229,10 +237,10 @@ ffi::TypedFunction<ffi::Map<Var, Expr>(ffi::Map<DFPattern, Var>, ffi::Map<Var, E
       int split_index = 0;
       ffi::Array<IntImm> sections;
       for (size_t i = 0; i + 1 < splits.size(); i++) {
-        auto width = splits[i].split_size.as<IntImmNode>();
+        auto width = splits[i].split_size.as<IntImmObj>();
         TVM_FFI_CHECK(width, InternalError)
             << "All splits except the last one must have a static shape";
-        split_index += width->value;
+        split_index = (split_index + width->value).as<int>().value();
         sections.push_back(IntImm::Int64(split_index));
       }
 
@@ -278,10 +286,10 @@ std::vector<BranchInfo> GetBranchInfo(Function f) {
 
   auto create_group = [&](DFPattern pat) {
     // Maps a LHS matrix to consumer parallel matmuls
-    std::unordered_map<const VarNode*, BranchInfo> groups;
+    std::unordered_map<const VarObj*, BranchInfo> groups;
 
     PostOrderVisit(f, [&](const Expr& e) {
-      if (!e->IsInstance<CallNode>()) return;
+      if (!e->IsInstance<CallObj>()) return;
 
       auto match = ExtractMatchedExpr(pat, e, bindings);
       if (!match) return;
@@ -325,7 +333,7 @@ std::vector<BranchInfo> GetBranchInfo(Function f) {
     return groups;
   };
 
-  std::unordered_map<const VarNode*, BranchInfo> groups_activation;
+  std::unordered_map<const VarObj*, BranchInfo> groups_activation;
   for (size_t i = 0; i < activations.size(); ++i) {
     auto groups = create_group(bias_activation_pat[i]);
     groups_activation.merge(std::move(groups));
@@ -381,10 +389,9 @@ Pass CombineParallelMatmul(FCheck check) {
   auto pass_func = [=](Function f, IRModule m, PassContext pc) {
     return relax::CombineParallelMatmul(f, check);
   };
-  return CreateFunctionPass(/*pass_function=*/pass_func,            //
-                            /*opt_level=*/0,                        //
-                            /*pass_name=*/"CombineParallelMatmul",  //
-                            /*required=*/{});
+  return CreateFunctionPass(/*pass_function=*/pass_func,  //
+                            /*opt_level=*/0,              //
+                            /*pass_name=*/"CombineParallelMatmul");
 }
 
 TVM_FFI_STATIC_INIT_BLOCK() {

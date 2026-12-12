@@ -25,7 +25,7 @@
 #ifndef TVM_RELAX_OP_VISION_MULTIBOX_TRANSFORM_LOC_H_
 #define TVM_RELAX_OP_VISION_MULTIBOX_TRANSFORM_LOC_H_
 
-#include <tvm/relax/attrs/vision.h>
+#include <tvm/relax/op/vision.h>
 
 #include "../op_common.h"
 
@@ -34,7 +34,7 @@ namespace relax {
 
 /*! \brief Decode SSD box encodings and prepare class scores (TFLite-compatible). */
 Expr multibox_transform_loc(Expr cls_pred, Expr loc_pred, Expr anchor, bool clip, double threshold,
-                            ffi::Array<double> variances, bool keep_background);
+                            ffi::Array<double> variances, bool keep_background, bool apply_softmax);
 
 }  // namespace relax
 }  // namespace tvm

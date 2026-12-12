@@ -39,12 +39,15 @@ import tvm_ffi
 from onnx import ModelProto, TensorProto, helper, numpy_helper
 
 import tvm
-import tvm.testing
+import tvm_tirx
+import tvm_tirx.testing
 from tvm import relax
+from tvm.relax import script as R
 from tvm.relax.frontend.onnx import from_onnx
-from tvm.script import ir as I
-from tvm.script import relax as R
-from tvm.script import tirx as T
+from tvm.s_tir import script as Ts
+from tvm_tirx import tirx
+from tvm_tirx.script import ir as I
+from tvm_tirx.script import tirx as T
 
 bg = np.random.MT19937(0)
 rg = np.random.Generator(bg)
@@ -54,7 +57,7 @@ def collect_relax_call_ops(func):
     call_ops = set()
 
     def _visit(expr):
-        if isinstance(expr, relax.Call) and isinstance(expr.op, tvm.ir.Op):
+        if isinstance(expr, relax.Call) and isinstance(expr.op, tvm_tirx.ir.Op):
             call_ops.add(expr.op.name)
 
     relax.analysis.post_order_visit(func.body, _visit)
@@ -154,9 +157,9 @@ def check_correctness(
     # Separate model from parameters.
     tvm_model, params = relax.frontend.detach_params(tvm_model)
     # Compile the relax graph into a VM then run.
-    with tvm.transform.PassContext(opt_level=3):
+    with tvm_tirx.ir.transform.PassContext(opt_level=3):
         ex = tvm.compile(tvm_model, target="llvm")
-        vm = relax.VirtualMachine(ex, tvm.cpu())
+        vm = relax.VirtualMachine(ex, tvm_tirx.cpu())
     # Prepare inputs.
     input_list = [inputs[key.name] for key in tvm_model["main"].params if key.name in inputs]
     if params:
@@ -190,19 +193,19 @@ def check_correctness(
             assert len(tvm_out) == len(ort_out), "Unequal number of outputs"
             for tvm_out_i, ort_out_i in zip(tvm_out, ort_out):
                 _check_output(tvm_out_i, ort_out_i)
-        elif isinstance(tvm_out, tvm.runtime.Tensor) and isinstance(ort_out, np.ndarray):
+        elif isinstance(tvm_out, tvm_tirx.runtime.Tensor) and isinstance(ort_out, np.ndarray):
             if check_dtypes:
                 assert tvm_out.numpy().dtype == ort_out.dtype
-            tvm.testing.assert_allclose(tvm_out.numpy(), ort_out, rtol=rtol, atol=atol)
+            tvm_tirx.testing.assert_allclose(tvm_out.numpy(), ort_out, rtol=rtol, atol=atol)
         elif isinstance(tvm_out, tvm_ffi.Shape) and isinstance(ort_out, np.ndarray):
-            shape_out = tvm.runtime.tensor([int(i) for i in tvm_out])
+            shape_out = tvm_tirx.runtime.tensor([int(i) for i in tvm_out])
             if check_dtypes:
                 assert _get_numpy_subdtype(shape_out.numpy()) == _get_numpy_subdtype(ort_out)
-            tvm.testing.assert_allclose(shape_out.numpy(), ort_out, rtol=rtol, atol=atol)
+            tvm_tirx.testing.assert_allclose(shape_out.numpy(), ort_out, rtol=rtol, atol=atol)
         elif isinstance(tvm_out, int | float | bool) and isinstance(ort_out, np.ndarray):
             if check_dtypes:
                 assert _get_numpy_subdtype(np.array(tvm_out)) == _get_numpy_subdtype(ort_out)
-            tvm.testing.assert_allclose(np.array(tvm_out), ort_out, rtol=rtol, atol=atol)
+            tvm_tirx.testing.assert_allclose(np.array(tvm_out), ort_out, rtol=rtol, atol=atol)
         else:
             raise ValueError(f"Unsupported types: {type(tvm_out)}, {type(ort_out)}")
 
@@ -234,9 +237,9 @@ def run_in_tvm(
     tvm_model = relax.transform.LegalizeOps()(tvm_model)
     tvm_model, params = relax.frontend.detach_params(tvm_model)
 
-    with tvm.transform.PassContext(opt_level=3):
+    with tvm_tirx.ir.transform.PassContext(opt_level=3):
         ex = tvm.compile(tvm_model, target="llvm")
-        vm = relax.VirtualMachine(ex, tvm.cpu())
+        vm = relax.VirtualMachine(ex, tvm_tirx.cpu())
 
     input_list = [inputs[key.name] for key in tvm_model["main"].params if key.name in inputs]
     if params:
@@ -362,7 +365,7 @@ def verify_binary_scalar(op_name, attrs={}, domain=None, dtype=TensorProto.INT32
         "Mul": np.multiply,
         "Div": np.divide,
         "Pow": np.power,
-        "Mod": np.mod if attrs.get("fmod", 0) else np.fmod,
+        "Mod": np.fmod if attrs.get("fmod", 0) else np.mod,
     }[op_name]
     expected_value = op(lhs, rhs).astype(dtype_str)
 
@@ -376,7 +379,7 @@ def verify_binary_scalar(op_name, attrs={}, domain=None, dtype=TensorProto.INT32
                 R.output(gv)
             return gv
 
-    tvm.ir.assert_structural_equal(tvm_model, Expected)
+    tvm_tirx.ir.assert_structural_equal(tvm_model, Expected)
 
 
 @pytest.mark.parametrize("dynamic", [True, False])
@@ -450,7 +453,7 @@ def test_matmulinteger16():
         model.ir_version = 11
 
         tvm_model = from_onnx(model, opset=18, keep_params_in_input=True)
-        tvm.ir.assert_structural_equal(tvm_model, expected)
+        tvm_tirx.ir.assert_structural_equal(tvm_model, expected)
 
     @I.ir_module
     class ExpectedInt16:
@@ -582,6 +585,56 @@ def test_concat_with_param_tensor_keeps_runtime_param():
     np.testing.assert_array_equal(params["main"][0].numpy(), weight_np)
 
 
+@pytest.mark.parametrize(
+    "op_name,np_op",
+    [
+        ("Less", np.less),
+        ("LessOrEqual", np.less_equal),
+        ("Greater", np.greater),
+        ("GreaterOrEqual", np.greater_equal),
+    ],
+)
+@pytest.mark.parametrize("np_dtype", ["int32", "float32"])
+def test_constant_comparison_outputs_bool(op_name, np_op, np_dtype):
+    a_np = np.array([[1], [5]], dtype=np_dtype)
+    b_np = np.array([[3]], dtype=np_dtype)
+    rhs_np = np.array([[3]], dtype=np_dtype)
+    graph = helper.make_graph(
+        [
+            helper.make_node("Identity", ["d"], ["dummy"]),
+            helper.make_node("Concat", ["a", "b"], ["lhs"], axis=0),
+            helper.make_node(op_name, ["lhs", "rhs"], ["y"]),
+        ],
+        "constant_comparison",
+        [helper.make_tensor_value_info("d", TensorProto.INT32, [1])],
+        [
+            helper.make_tensor_value_info("y", TensorProto.BOOL, [3, 1]),
+            helper.make_tensor_value_info("dummy", TensorProto.INT32, [1]),
+        ],
+        initializer=[
+            numpy_helper.from_array(a_np, "a"),
+            numpy_helper.from_array(b_np, "b"),
+            numpy_helper.from_array(rhs_np, "rhs"),
+        ],
+    )
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 18)], ir_version=9)
+    onnx.checker.check_model(model)
+
+    mod = from_onnx(model, opset=18, shape_dict={"d": [1]}, keep_params_in_input=False)
+    constants = []
+
+    def collect_constants(expr):
+        if isinstance(expr, tvm_tirx.ir.GenericConst):
+            constants.append(expr.value.numpy())
+
+    relax.analysis.post_order_visit(mod["main"].body, collect_constants)
+    folded_outputs = [arr for arr in constants if arr.shape == (3, 1)]
+    assert len(folded_outputs) == 1
+    expected = np_op(np.concatenate([a_np, b_np], axis=0), rhs_np)
+    np.testing.assert_array_equal(folded_outputs[0], expected)
+    assert folded_outputs[0].dtype == np.dtype("bool")
+
+
 @pytest.mark.parametrize("op_name", ["Add", "Sub", "Mul", "Div", "Pow"])
 def test_binary(op_name: str):
     verify_binary(op_name, [1, 32], [1, 32], [1, 32])
@@ -632,7 +685,37 @@ def test_div_integer_constant_folding_truncates_toward_zero():
                 R.output(gv)
             return gv
 
-    tvm.ir.assert_structural_equal(tvm_model, Expected)
+    tvm_tirx.ir.assert_structural_equal(tvm_model, Expected)
+
+
+def test_div_integer_constant_folding_preserves_int64_precision():
+    dividend_values = np.array([2**53 + 1, 2**53 + 3, -(2**53 + 3), -5, 5], dtype=np.int64)
+    divisor_values = np.array([1, 1, 1, 2, -2], dtype=np.int64)
+    expected = np.array([2**53 + 1, 2**53 + 3, -(2**53 + 3), -2, -2], dtype=np.int64)
+
+    a = numpy_helper.from_array(dividend_values, name="a")
+    b = numpy_helper.from_array(divisor_values, name="b")
+    node = helper.make_node("Div", ["a", "b"], ["y"])
+    graph = helper.make_graph(
+        [node],
+        "div_integer_constant_precision",
+        [],
+        [helper.make_tensor_value_info("y", TensorProto.INT64, [5])],
+        initializer=[a, b],
+    )
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 18)])
+    model.ir_version = 9
+
+    tvm_model = from_onnx(model, opset=18, keep_params_in_input=False)
+    folded_outputs = []
+
+    def collect_constants(expr):
+        if isinstance(expr, tvm_tirx.ir.GenericConst):
+            folded_outputs.append(expr.value.numpy())
+
+    relax.analysis.post_order_visit(tvm_model["main"].body, collect_constants)
+    assert len(folded_outputs) == 1
+    np.testing.assert_array_equal(folded_outputs[0], expected)
 
 
 @pytest.mark.parametrize(
@@ -684,7 +767,7 @@ def test_div_integer_primexpr_folding_truncates_toward_zero(input_size, divisor_
                 R.output(gv)
             return gv
 
-    tvm.ir.assert_structural_equal(tvm_model, Expected)
+    tvm_tirx.ir.assert_structural_equal(tvm_model, Expected)
 
 
 @pytest.mark.parametrize("int_mode", [True, False])
@@ -695,6 +778,31 @@ def test_mod(int_mode: bool):
         dtype, fmod = TensorProto.FLOAT, 1
     verify_binary("Mod", [1, 32], [1, 32], [1, 32], attrs={"fmod": fmod}, dtype=dtype)
     verify_binary_scalar("Mod", attrs={"fmod": fmod}, dtype=dtype)
+
+
+@pytest.mark.parametrize(
+    "fmod, dtype, a_vals, b_vals",
+    [
+        (0, TensorProto.INT32, [-5, 5, -5, 5], [3, 3, -3, -3]),
+        (1, TensorProto.INT32, [-5, 5, -5, 5], [3, 3, -3, -3]),
+        (1, TensorProto.FLOAT, [-5.5, 5.5, -5.5, 5.5], [3.0, 3.0, -3.0, -3.0]),
+    ],
+)
+def test_mod_constant_fold_negative_operands(fmod, dtype, a_vals, b_vals):
+    """Mod over two constants is folded at import time. The folded value must
+    match onnxruntime for negative operands, where integer mod (sign follows
+    divisor) and fmod (sign follows dividend) disagree."""
+    a = make_constant_node("a", dtype, [4], a_vals)
+    b = make_constant_node("b", dtype, [4], b_vals)
+    mod_node = helper.make_node("Mod", ["a", "b"], ["c"], fmod=fmod)
+    graph = helper.make_graph(
+        [a, b, mod_node],
+        "mod_constant_fold_test",
+        inputs=[],
+        outputs=[helper.make_tensor_value_info("c", dtype, [4])],
+    )
+    model = helper.make_model(graph, producer_name="mod_constant_fold_test")
+    check_correctness(model)
 
 
 SHAPE_PARAMS = [
@@ -749,7 +857,7 @@ def test_multi_input_broadcasting():
         )
         model = helper.make_model(graph, producer_name="multi_input_test")
         tvm_model = from_onnx(model, keep_params_in_input=True)
-        tvm.ir.assert_structural_equal(tvm_model, expected)
+        tvm_tirx.ir.assert_structural_equal(tvm_model, expected)
 
     def make_expected(op_name, input_shapes, output_shape):
         input_shapes = [tuple(shape) for shape in input_shapes]
@@ -903,6 +1011,221 @@ def test_multi_input_constant_rank_axis_bounds(op_name, rank):
     check_correctness(helper.make_model(graph), opset=13)
 
 
+def _make_onnx_min_max_model(
+    x_shape: list,
+    y_shape: list,
+    out_shape: list,
+    op_name: str = "Min",
+    graph_name: str = "test_graph",
+) -> onnx.ModelProto:
+    """Construct a Min/Max ONNX model.
+
+    Args:
+        x_shape: Shape of the first input tensor
+        y_shape: Shape of the second input tensor
+        out_shape: Shape of the output tensor
+        op_name: The operation name, either "Min" or "Max"
+        graph_name: The name of the ONNX graph
+
+    Returns:
+        An ONNX ModelProto object representing the Min/Max operation.
+    """
+    x = helper.make_tensor_value_info("x", TensorProto.FLOAT, x_shape)
+    y = helper.make_tensor_value_info("y", TensorProto.FLOAT, y_shape)
+    out = helper.make_tensor_value_info("out", TensorProto.FLOAT, out_shape)
+
+    graph = helper.make_graph(
+        [helper.make_node(op_name, ["x", "y"], ["out"])],
+        graph_name,
+        [x, y],
+        [out],
+    )
+    return helper.make_model(graph, opset_imports=[helper.make_opsetid("", 18)])
+
+
+def _make_expected_broadcast_ir_min(
+    x_shape: tuple,
+    y_shape: tuple,
+):
+    """Generate expected broadcast IR module for Min operation.
+
+    Args:
+        x_shape: Shape of the first input tensor
+        y_shape: Shape of the second input tensor
+
+    Returns:
+        Expected IR module for the Min operation.
+    """
+
+    n = T.dynamic("n", "int64")
+
+    @I.ir_module
+    class ExpectedMin:
+        @R.function
+        def main(
+            x: R.Tensor((n, x_shape[1]), dtype="float32"),
+            y: R.Tensor((n, y_shape[1]), dtype="float32"),
+        ) -> R.Tensor((n, 4), dtype="float32"):
+            R.func_attr({"num_input": 2})
+            with R.dataflow():
+                lv = R.broadcast_to(x, R.shape((n, 4)))
+                lv1 = R.broadcast_to(y, R.shape((n, 4)))
+                lv2 = R.stack((lv, lv1), axis=0)
+                gv = R.min(lv2, axis=[0], keepdims=False)
+                R.output(gv)
+            return gv
+
+    return ExpectedMin
+
+
+def _make_expected_broadcast_ir_max(
+    x_shape: tuple,
+    y_shape: tuple,
+):
+    """Generate expected broadcast IR module for Max operation.
+
+    Args:
+        x_shape: Shape of the first input tensor
+        y_shape: Shape of the second input tensor
+
+    Returns:
+        Expected IR module for the Max operation.
+    """
+
+    n = T.dynamic("n", "int64")
+
+    @I.ir_module
+    class ExpectedMax:
+        @R.function
+        def main(
+            x: R.Tensor((n, x_shape[1]), dtype="float32"),
+            y: R.Tensor((n, y_shape[1]), dtype="float32"),
+        ) -> R.Tensor((n, 4), dtype="float32"):
+            R.func_attr({"num_input": 2})
+            with R.dataflow():
+                lv = R.broadcast_to(x, R.shape((n, 4)))
+                lv1 = R.broadcast_to(y, R.shape((n, 4)))
+                lv2 = R.stack((lv, lv1), axis=0)
+                gv = R.max(lv2, axis=[0], keepdims=False)
+                R.output(gv)
+            return gv
+
+    return ExpectedMax
+
+
+def _test_symbolic_broadcast_case(
+    x_shape: list,
+    y_shape: list,
+    out_shape: list,
+    op_name: str,
+    graph_name: str,
+    should_pass: bool = True,
+    error_pattern: str | None = None,
+):
+    """Execute a single symbolic broadcast test case.
+
+    Args:
+        x_shape: Shape of the first input tensor
+        y_shape: Shape of the second input tensor
+        out_shape: Shape of the output tensor
+        op_name: The operation name, either "Min" or "Max"
+        graph_name: The name of the ONNX graph
+        should_pass: Whether the test is expected to pass or raise an error
+        error_pattern: The expected error message pattern if should_pass is False
+    """
+    model = _make_onnx_min_max_model(x_shape, y_shape, out_shape, op_name, graph_name)
+    onnx.checker.check_model(model)
+
+    if should_pass:
+        tvm_model = from_onnx(model, opset=18, keep_params_in_input=True)
+        if op_name == "Min":
+            expected = _make_expected_broadcast_ir_min(tuple(x_shape), tuple(y_shape))
+        else:
+            expected = _make_expected_broadcast_ir_max(tuple(x_shape), tuple(y_shape))
+        tvm_tirx.ir.assert_structural_equal(tvm_model, expected)
+    else:
+        with pytest.raises(ValueError, match=error_pattern):
+            from_onnx(model, opset=18, keep_params_in_input=True)
+
+
+def test_multi_input_broadcasting_symbolic_shapes():
+    """Comprehensive test for symbolic shape broadcasting in Min/Max operations.
+
+    Tests four levels:
+    1. LEVEL 1 - Compile-time: Import and symbolic dimension handling (4 cases)
+    2. LEVEL 2 - Shape lowering: Pass through LegalizeOps pipeline
+    3. LEVEL 3 - IR verification: Check broadcast_to operations
+    4. LEVEL 4 - Conservative rejection: Verify symbolic vs non-1 constant is rejected
+
+    When dimensions are symbolic (not constant), broadcasting should handle them correctly
+    without raising "Cannot use and / or / not operator to Expr".
+    Conservative rejection prevents silent miscompilation where TOPI cannot correctly handle
+    symbolic source dimensions in broadcast operations.
+    """
+    # LEVEL 1 - Compile-time: Import and symbolic dimension handling (4 cases)
+    _test_symbolic_broadcast_case(
+        x_shape=["n", 4],
+        y_shape=["n", 4],
+        out_shape=["n", 4],
+        op_name="Min",
+        graph_name="min_symbolic_broadcast",
+    )
+
+    _test_symbolic_broadcast_case(
+        x_shape=["n", 4],
+        y_shape=["n", 4],
+        out_shape=["n", 4],
+        op_name="Max",
+        graph_name="max_symbolic_broadcast",
+    )
+
+    _test_symbolic_broadcast_case(
+        x_shape=["n", 1],
+        y_shape=["n", 4],
+        out_shape=["n", 4],
+        op_name="Min",
+        graph_name="min_mixed_symbolic_broadcast",
+    )
+
+    _test_symbolic_broadcast_case(
+        x_shape=["n", 4],
+        y_shape=["m", 4],
+        out_shape=["n", 4],
+        op_name="Min",
+        graph_name="min_different_symbolic",
+        should_pass=False,
+        error_pattern="Cannot broadcast symbolic dimensions",
+    )
+
+    # LEVEL 2 - Shape lowering: Pass through LegalizeOps pipeline
+    model_lower = _make_onnx_min_max_model(
+        ["n", 4], ["n", 4], ["n", 4], "Min", "min_shape_lower_test"
+    )
+    onnx.checker.check_model(model_lower)
+
+    tvm_model = from_onnx(model_lower, opset=18, keep_params_in_input=True)
+
+    tvm_model = relax.transform.DecomposeOpsForInference()(tvm_model)
+    tvm_model = relax.transform.LegalizeOps()(tvm_model)
+
+    tvm_model, _ = relax.frontend.detach_params(tvm_model)
+
+    # LEVEL 3 - IR verification: Check broadcast_to operations
+    ir_str = str(tvm_model)
+    assert "broadcast" in ir_str, "IR should contain broadcast operation"
+
+    # LEVEL 4 - Conservative rejection: Verify symbolic vs non-1 constant is rejected
+    _test_symbolic_broadcast_case(
+        x_shape=["n", 4],
+        y_shape=[2, 4],
+        out_shape=[2, 4],
+        op_name="Min",
+        graph_name="min_symbolic_vs_constant",
+        should_pass=False,
+        error_pattern="runtime value of symbolic dimension is unknown",
+    )
+
+
 @pytest.mark.parametrize("op_name", ["Min", "Max", "Sum", "Mean"])
 @pytest.mark.parametrize("shape", [[], [5], [2, 3]])
 def test_multi_input_constant_single_input(op_name, shape):
@@ -924,6 +1247,41 @@ def test_multi_input_constant_single_input(op_name, shape):
         outputs=[helper.make_tensor_value_info("output", TensorProto.FLOAT, shape)],
     )
     check_correctness(helper.make_model(graph), opset=13)
+
+
+@pytest.mark.parametrize("op_name", ["Min", "Max", "Sum", "Mean"])
+@pytest.mark.parametrize("num_inputs", [1, 2, 3])
+def test_multi_input_unknown_static_shape(op_name, num_inputs):
+    """An input with no static shape imports instead of raising len(None).
+
+    A Slice with runtime starts/ends lowers to R.dynamic_strided_slice, whose
+    struct info is R.Tensor(dtype=..., ndim=k) with shape None. That reaches
+    MultiInputBase, where compute_broadcast_shape used to call len() on it.
+    The model is valid ONNX and onnxruntime executes it.
+    """
+    slice_node = helper.make_node(
+        "Slice", ["x", "starts", "ends", "axes"], ["sliced"], name="slice0"
+    )
+    other_names = [f"y{i}" for i in range(num_inputs - 1)]
+    op_node = helper.make_node(op_name, ["sliced", *other_names], ["output"], name="op0")
+
+    graph = helper.make_graph(
+        [slice_node, op_node],
+        f"slice_then_{op_name.lower()}",
+        inputs=[
+            helper.make_tensor_value_info("x", TensorProto.FLOAT, [4, 3]),
+            helper.make_tensor_value_info("starts", TensorProto.INT64, [1]),
+            helper.make_tensor_value_info("ends", TensorProto.INT64, [1]),
+            helper.make_tensor_value_info("axes", TensorProto.INT64, [1]),
+        ]
+        + [helper.make_tensor_value_info(name, TensorProto.FLOAT, [2, 3]) for name in other_names],
+        outputs=[helper.make_tensor_value_info("output", TensorProto.FLOAT, [2, 3])],
+    )
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 13)])
+    onnx.checker.check_model(model, full_check=True)
+
+    tvm_model = from_onnx(model, keep_params_in_input=True)
+    assert "dynamic_strided_slice" in str(tvm_model)
 
 
 @pytest.mark.parametrize("op_name", ["And", "Or", "Xor"])
@@ -1005,7 +1363,7 @@ def test_reciprocal_ir():
                 R.output(gv)
             return gv
 
-    tvm.ir.assert_structural_equal(tvm_model, Expected)
+    tvm_tirx.ir.assert_structural_equal(tvm_model, Expected)
 
 
 def test_identity_ir():
@@ -1022,7 +1380,7 @@ def test_identity_ir():
                 R.output(gv)
             return gv
 
-    tvm.ir.assert_structural_equal(tvm_model, Expected)
+    tvm_tirx.ir.assert_structural_equal(tvm_model, Expected)
 
 
 def test_elu_ir():
@@ -1044,7 +1402,7 @@ def test_elu_ir():
                 R.output(gv)
             return gv
 
-    tvm.ir.assert_structural_equal(tvm_model, Expected)
+    tvm_tirx.ir.assert_structural_equal(tvm_model, Expected)
 
 
 def test_hardswish_ir():
@@ -1066,7 +1424,7 @@ def test_hardswish_ir():
                 R.output(gv)
             return gv
 
-    tvm.ir.assert_structural_equal(tvm_model, Expected)
+    tvm_tirx.ir.assert_structural_equal(tvm_model, Expected)
 
 
 def test_softsign_ir():
@@ -1085,7 +1443,7 @@ def test_softsign_ir():
                 R.output(gv)
             return gv
 
-    tvm.ir.assert_structural_equal(tvm_model, Expected)
+    tvm_tirx.ir.assert_structural_equal(tvm_model, Expected)
 
 
 def test_hardmax_ir():
@@ -1109,7 +1467,20 @@ def test_hardmax_ir():
                 R.output(gv)
             return gv
 
-    tvm.ir.assert_structural_equal(tvm_model, Expected)
+    tvm_tirx.ir.assert_structural_equal(tvm_model, Expected)
+
+
+@pytest.mark.parametrize("opset", [11, 13])
+@pytest.mark.parametrize("axis", [0, 1, -1])
+@pytest.mark.parametrize("symbolic", [False, True], ids=["static", "symbolic"])
+def test_hardmax(opset, axis, symbolic):
+    shape = [2, 3, 4]
+    model = make_unary_model(
+        "Hardmax", ["N", "C", "W"] if symbolic else shape, attrs={"axis": axis}
+    )
+    # Few distinct values, so rows tie and the first maximum must win.
+    x = rg.integers(0, 3, size=shape).astype("float32")
+    check_correctness(model, inputs={"x": x}, opset=opset)
 
 
 def test_legacy_softmax_family_opset11_axis_semantics():
@@ -1128,7 +1499,7 @@ def test_legacy_softmax_family_opset11_axis_semantics():
             opset_imports=[helper.make_opsetid("", 11)],
         )
         tvm_model = from_onnx(model, opset=11, keep_params_in_input=True)
-        tvm.ir.assert_structural_equal(tvm_model, expected)
+        tvm_tirx.ir.assert_structural_equal(tvm_model, expected)
 
     @I.ir_module
     class ExpectedSoftmaxAxis0:
@@ -1325,7 +1696,7 @@ def test_hardmax_opset13_default_axis_ir():
                 R.output(gv)
             return gv
 
-    tvm.ir.assert_structural_equal(tvm_model, Expected)
+    tvm_tirx.ir.assert_structural_equal(tvm_model, Expected)
 
 
 def test_legacy_softmax_family_opset1_ir_semantics():
@@ -1343,7 +1714,7 @@ def test_legacy_softmax_family_opset1_ir_semantics():
             opset_imports=[helper.make_opsetid("", 1)],
         )
         tvm_model = from_onnx(model, opset=1, keep_params_in_input=True)
-        tvm.ir.assert_structural_equal(tvm_model, expected)
+        tvm_tirx.ir.assert_structural_equal(tvm_model, expected)
 
     @I.ir_module
     class ExpectedSoftmax:
@@ -1448,6 +1819,93 @@ def test_cast_nan_inf_to_int8():
     np.testing.assert_array_equal(out_np, expected)
 
 
+def test_castlike_ir():
+    castlike_node = helper.make_node("CastLike", ["a", "b"], ["c"])
+    graph = helper.make_graph(
+        [castlike_node],
+        "castlike_test",
+        inputs=[
+            helper.make_tensor_value_info("a", TensorProto.INT32, [1, 32]),
+            helper.make_tensor_value_info("b", TensorProto.FLOAT, [1]),
+        ],
+        outputs=[helper.make_tensor_value_info("c", TensorProto.FLOAT, [1, 32])],
+    )
+    model = helper.make_model(graph, producer_name="castlike_test")
+    tvm_model = from_onnx(model, opset=15, keep_params_in_input=True)
+
+    @I.ir_module
+    class Expected:
+        @R.function
+        def main(
+            a: R.Tensor((1, 32), dtype="int32"),
+            b: R.Tensor((1,), dtype="float32"),
+        ) -> R.Tensor((1, 32), dtype="float32"):
+            R.func_attr({"num_input": 2})
+            with R.dataflow():
+                gv: R.Tensor((1, 32), dtype="float32") = R.astype(a, "float32")
+                R.output(gv)
+            return gv
+
+    tvm_tirx.ir.assert_structural_equal(tvm_model, Expected)
+
+
+def test_castlike_nan_inf_to_int8():
+    vals = np.array([np.nan, np.inf, -np.inf, 1.9, -1.9], dtype=np.float32)
+    castlike_node = helper.make_node("CastLike", ["data", "like"], ["output"])
+    graph = helper.make_graph(
+        [castlike_node],
+        "castlike_nan_inf_test",
+        inputs=[
+            helper.make_tensor_value_info("data", TensorProto.FLOAT, list(vals.shape)),
+            helper.make_tensor_value_info("like", TensorProto.INT8, [1]),
+        ],
+        outputs=[helper.make_tensor_value_info("output", TensorProto.INT8, list(vals.shape))],
+    )
+    model = helper.make_model(graph, producer_name="castlike_nan_inf_test")
+    inputs = {"data": vals, "like": np.array([0], dtype=np.int8)}
+    check_correctness(model, inputs=inputs, opset=15, check_dtypes=True)
+
+
+@pytest.mark.parametrize("symbolic", [False, True], ids=["static", "symbolic"])
+def test_castlike_shape_expr_data(symbolic: bool):
+    shape_node = helper.make_node("Shape", ["data"], ["data_shape"])
+    castlike_node = helper.make_node("CastLike", ["data_shape", "like"], ["output"])
+    data_shape = ["n", 3] if symbolic else [2, 3]
+    graph = helper.make_graph(
+        [shape_node, castlike_node],
+        "castlike_shape_data_test",
+        inputs=[
+            helper.make_tensor_value_info("data", TensorProto.FLOAT, data_shape),
+            helper.make_tensor_value_info("like", TensorProto.FLOAT, [1]),
+        ],
+        outputs=[helper.make_tensor_value_info("output", TensorProto.FLOAT, [2])],
+    )
+    model = helper.make_model(graph, producer_name="castlike_shape_data_test")
+    inputs = None
+    if symbolic:
+        inputs = {
+            "data": np.ones((2, 3), dtype="float32"),
+            "like": np.zeros((1,), dtype="float32"),
+        }
+    check_correctness(model, inputs=inputs, opset=15, check_dtypes=True)
+
+
+def test_castlike_shape_expr_target():
+    shape_node = helper.make_node("Shape", ["like"], ["like_shape"])
+    castlike_node = helper.make_node("CastLike", ["data", "like_shape"], ["output"])
+    graph = helper.make_graph(
+        [shape_node, castlike_node],
+        "castlike_shape_target_test",
+        inputs=[
+            helper.make_tensor_value_info("data", TensorProto.FLOAT, [3]),
+            helper.make_tensor_value_info("like", TensorProto.FLOAT, [2, 3]),
+        ],
+        outputs=[helper.make_tensor_value_info("output", TensorProto.INT64, [3])],
+    )
+    model = helper.make_model(graph, producer_name="castlike_shape_target_test")
+    check_correctness(model, opset=15, check_dtypes=True)
+
+
 def test_gather():
     def _verify_gather(data_shape, indices, out_shape, expected, axis=0):
         gather_node = helper.make_node("Gather", ["data", "indices"], ["y"], axis=axis)
@@ -1471,7 +1929,7 @@ def test_gather():
             graph, producer_name="gather_test", opset_imports=[helper.make_opsetid("", 14)]
         )
         tvm_model = from_onnx(model, opset=14, keep_params_in_input=True)
-        tvm.ir.assert_structural_equal(tvm_model, expected)
+        tvm_tirx.ir.assert_structural_equal(tvm_model, expected)
 
     @I.ir_module
     class ExpectedRank4Axis0:
@@ -1539,6 +1997,33 @@ def test_gather():
     _verify_gather([5, 4, 3, 2], [0, 1, 3], [3, 4, 3, 2], ExpectedRank4Axis0)
     _verify_gather([3], 0, [], ExpectedScalarIndex)
     _verify_gather([3, 3], [[0, 2]], [3, 1, 2], ExpectedRank2Axis1, 1)
+
+
+def test_gather_indices_from_shape():
+    """Gather from a tensor using the dimensions of another tensor as indices."""
+    shape_node = helper.make_node("Shape", ["shape_source"], ["indices"])
+    gather_node = helper.make_node("Gather", ["data", "indices"], ["y"], axis=0)
+
+    graph = helper.make_graph(
+        [shape_node, gather_node],
+        "gather_indices_from_shape_test",
+        inputs=[
+            helper.make_tensor_value_info("data", TensorProto.FLOAT, [4]),
+            helper.make_tensor_value_info("shape_source", TensorProto.FLOAT, [2, 3]),
+        ],
+        outputs=[helper.make_tensor_value_info("y", TensorProto.FLOAT, [2])],
+    )
+
+    model = helper.make_model(
+        graph,
+        producer_name="gather_indices_from_shape_test",
+        opset_imports=[helper.make_opsetid("", 18)],
+    )
+    input_values = {
+        "data": np.random.randn(4).astype("float32"),
+        "shape_source": np.random.randn(2, 3).astype("float32"),
+    }
+    check_correctness(model, inputs=input_values, opset=18)
 
 
 @pytest.mark.parametrize("index", [0, 2, 3, -1, -4])
@@ -1626,7 +2111,7 @@ def test_gather_shape_constant_index(indices):
     # check_correctness broadcasts a scalar against a one-element tensor, so
     # assert the rank explicitly: only a 0-D index may collapse to a scalar.
     tvm_out = run_in_tvm(model, inputs=input_values)
-    if isinstance(tvm_out, tvm.runtime.Tensor):
+    if isinstance(tvm_out, tvm_tirx.runtime.Tensor):
         out_shape = tuple(tvm_out.numpy().shape)
     else:
         # PrimValue fast-path outputs come back as plain Python scalars.
@@ -1716,7 +2201,7 @@ def test_gather_negative_indices():
             opset_imports=[helper.make_opsetid("", 14)],
         )
         tvm_model = from_onnx(model, opset=14, keep_params_in_input=True)
-        tvm.ir.assert_structural_equal(tvm_model, expected)
+        tvm_tirx.ir.assert_structural_equal(tvm_model, expected)
 
     for axis, indices, out_shape, indices_type in [
         (0, [-1, 0], [2, 4], TensorProto.INT64),
@@ -1765,6 +2250,37 @@ def test_gather_elements(data_shape, indices_shape, axis):
 
 
 @pytest.mark.parametrize(
+    "data_shape, indices_shape, axis",
+    [
+        ([3, 4, 5], [1, 4, 5], 0),
+        ([3, 4, 5], [3, 2, 5], 1),
+        ([3, 4, 5], [3, 4, 2], 2),
+    ],
+)
+def test_gather_elements_negative_indices(data_shape, indices_shape, axis):
+    gather_elements_node = helper.make_node("GatherElements", ["data", "indices"], ["y"], axis=axis)
+
+    graph = helper.make_graph(
+        [gather_elements_node],
+        "gather_elements_negative_indices_test",
+        inputs=[
+            helper.make_tensor_value_info("data", TensorProto.FLOAT, data_shape),
+            helper.make_tensor_value_info("indices", TensorProto.INT64, indices_shape),
+        ],
+        outputs=[helper.make_tensor_value_info("y", TensorProto.FLOAT, indices_shape)],
+    )
+
+    model = helper.make_model(graph, producer_name="gather_elements_negative_indices_test")
+    input_values = {
+        "data": np.random.randn(*data_shape).astype("float32"),
+        "indices": np.random.randint(-data_shape[axis], data_shape[axis], indices_shape).astype(
+            "int64"
+        ),
+    }
+    check_correctness(model, inputs=input_values)
+
+
+@pytest.mark.parametrize(
     "data_shape, indices_shape, batch_dims",
     [
         ([2, 2], [2, 2], 0),
@@ -1797,11 +2313,47 @@ def test_gather_nd(data_shape, indices_shape, batch_dims):
     check_correctness(model, inputs=input_values)
 
 
+@pytest.mark.parametrize(
+    "data_shape, indices_shape, batch_dims",
+    [
+        ([2, 2], [2, 2], 0),
+        ([2, 2], [2, 1], 0),
+        ([2, 2, 2], [1], 0),
+        ([2, 2, 2], [2, 2], 0),
+        ([2, 2, 2], [2, 1, 2], 0),
+        ([2, 2, 2], [2, 2], 1),
+        ([2, 2, 2], [2, 1], 1),
+    ],
+)
+def test_gather_nd_negative_indices(data_shape, indices_shape, batch_dims):
+    gather_nd_node = helper.make_node("GatherND", ["data", "indices"], ["y"], batch_dims=batch_dims)
+
+    graph = helper.make_graph(
+        [gather_nd_node],
+        "gather_nd_negative_indices_test",
+        inputs=[
+            helper.make_tensor_value_info("data", TensorProto.FLOAT, data_shape),
+            helper.make_tensor_value_info("indices", TensorProto.INT64, indices_shape),
+        ],
+        outputs=[helper.make_tensor_value_info("y", TensorProto.FLOAT, None)],
+    )
+
+    model = helper.make_model(graph, producer_name="gather_nd_negative_indices_test")
+    input_values = {
+        "data": np.random.randn(*data_shape).astype("float32"),
+        "indices": np.random.randint(-2, 2, indices_shape).astype("int64"),
+    }
+    check_correctness(model, inputs=input_values)
+
+
 @pytest.mark.parametrize("axis", [0, 1, 2])
 @pytest.mark.parametrize(("name", "opset"), [("Scatter", 10), ("ScatterElements", 11)])
 def test_scatter(axis: int, name: str, opset: int):
-    if axis != 1:
-        pytest.skip("The current topi impl is wrong, which only works for axis=1")
+    if name == "ScatterElements" and axis != 1:
+        pytest.skip(
+            "ScatterElements with indices smaller than data is lowered via scatter_elements, "
+            "which only works for axis=1"
+        )
     input_shape = [16, 16, 16]
     indices_shape = [8, 8, 8]
     updates_shape = [8, 8, 8]
@@ -1820,6 +2372,116 @@ def test_scatter(axis: int, name: str, opset: int):
     model = helper.make_model(graph, producer_name="scatter_test")
     indices = np.random.randint(0, 16, indices_shape)
     check_correctness(model, inputs={"indices": indices}, opset=opset)
+
+
+@pytest.mark.parametrize("indices_dtype", ["int32", "int64"])
+def test_scatter_broadcast(indices_dtype):
+    """Scatter (opset 9/10) whose indices/updates are smaller than data (size-1
+    broadcast dims) must follow the per-entry semantics of the ONNX spec:
+    output[idx[:axis] + (indices[idx],) + idx[axis+1:]] = updates[idx] for each
+    entry idx in indices' own shape. The previous lowering passed such indices
+    directly to scatter_elements, which silently produced wrong values. Both
+    ONNX-permitted indices dtypes (int32/int64) are covered, since the lowered
+    coordinate grid must match the indices dtype."""
+    data_shape = (2, 3, 4)
+    indices_proto = TensorProto.INT32 if indices_dtype == "int32" else TensorProto.INT64
+    rng = np.random.RandomState(0)
+    for axis in [0, 1, 2, -1]:
+        for indices_shape in [(1, 3, 4), (2, 1, 4), (1, 3, 1), (1, 1, 1)]:
+            graph = helper.make_graph(
+                [
+                    helper.make_node(
+                        "Scatter", ["data", "indices", "updates"], ["output"], axis=axis
+                    )
+                ],
+                "scatter_broadcast_test",
+                inputs=[
+                    helper.make_tensor_value_info("data", TensorProto.FLOAT, data_shape),
+                    helper.make_tensor_value_info("indices", indices_proto, list(indices_shape)),
+                    helper.make_tensor_value_info(
+                        "updates", TensorProto.FLOAT, list(indices_shape)
+                    ),
+                ],
+                outputs=[helper.make_tensor_value_info("output", TensorProto.FLOAT, data_shape)],
+            )
+            model = helper.make_model(
+                graph,
+                producer_name="scatter_broadcast_test",
+                opset_imports=[helper.make_opsetid("", 9)],
+            )
+            inputs = {
+                "data": rng.randn(*data_shape).astype("float32"),
+                "indices": rng.randint(0, data_shape[axis % len(data_shape)], indices_shape).astype(
+                    indices_dtype
+                ),
+                "updates": rng.randn(*indices_shape).astype("float32"),
+            }
+            check_correctness(model, inputs=inputs, opset=9, check_dtypes=True)
+
+
+def test_scatter_dynamic_shape():
+    """Dynamic-shape Scatter: when indices is structurally provably equal to data
+    (shared symbolic dims) it still lowers via scatter_elements and is correct;
+    a dynamic indices that is *not* provably equal (e.g. a broadcast size-1 dim)
+    must raise instead of silently emitting wrong values."""
+    n = T.dynamic("N", "int64")
+    rng = np.random.RandomState(1)
+    batch = 5
+
+    # data/indices/updates all share the symbolic batch dim N -> provably equal,
+    # lowered via scatter_elements, correct per ONNX semantics.
+    shape_dict = {"data": [n, 3, 4], "indices": [n, 3, 4], "updates": [n, 3, 4]}
+    graph = helper.make_graph(
+        [helper.make_node("Scatter", ["data", "indices", "updates"], ["output"], axis=0)],
+        "scatter_dynamic_test",
+        inputs=[
+            helper.make_tensor_value_info("data", TensorProto.FLOAT, ["N", 3, 4]),
+            helper.make_tensor_value_info("indices", TensorProto.INT64, ["N", 3, 4]),
+            helper.make_tensor_value_info("updates", TensorProto.FLOAT, ["N", 3, 4]),
+        ],
+        outputs=[helper.make_tensor_value_info("output", TensorProto.FLOAT, ["N", 3, 4])],
+    )
+    model = helper.make_model(
+        graph, producer_name="scatter_dynamic_test", opset_imports=[helper.make_opsetid("", 9)]
+    )
+    model.ir_version = 8
+    data = rng.randn(batch, 3, 4).astype("float32")
+    indices = rng.randint(0, batch, size=(batch, 3, 4)).astype("int64")
+    updates = rng.randn(batch, 3, 4).astype("float32")
+    ort_output = onnxruntime.InferenceSession(
+        model.SerializeToString(), providers=["CPUExecutionProvider"]
+    ).run(None, {"data": data, "indices": indices, "updates": updates})[0]
+    tvm_model = from_onnx(model, shape_dict=shape_dict, opset=9)
+    tvm_model = relax.transform.DecomposeOpsForInference()(tvm_model)
+    tvm_model = relax.transform.LegalizeOps()(tvm_model)
+    with tvm_tirx.ir.transform.PassContext(opt_level=3):
+        ex = tvm.compile(tvm_model, target="llvm")
+        vm = relax.VirtualMachine(ex, tvm_tirx.cpu())
+    vm.set_input("main", data, indices, updates)
+    vm.invoke_stateful("main")
+    tvm_output = vm.get_outputs("main")
+    np.testing.assert_allclose(ort_output, tvm_output.numpy(), rtol=1e-6, atol=1e-6)
+
+    # A dynamic indices that is not provably equal to data (size-1 broadcast dim)
+    # must raise rather than silently produce wrong values.
+    shape_dict_bad = {"data": [n, 3, 4], "indices": [n, 1, 4], "updates": [n, 1, 4]}
+    graph_bad = helper.make_graph(
+        [helper.make_node("Scatter", ["data", "indices", "updates"], ["output"], axis=0)],
+        "scatter_dynamic_bad_test",
+        inputs=[
+            helper.make_tensor_value_info("data", TensorProto.FLOAT, ["N", 3, 4]),
+            helper.make_tensor_value_info("indices", TensorProto.INT64, ["N", 1, 4]),
+            helper.make_tensor_value_info("updates", TensorProto.FLOAT, ["N", 1, 4]),
+        ],
+        outputs=[helper.make_tensor_value_info("output", TensorProto.FLOAT, ["N", 3, 4])],
+    )
+    model_bad = helper.make_model(
+        graph_bad,
+        producer_name="scatter_dynamic_bad_test",
+        opset_imports=[helper.make_opsetid("", 9)],
+    )
+    with pytest.raises(ValueError, match="dynamic"):
+        from_onnx(model_bad, shape_dict=shape_dict_bad, opset=9)
 
 
 @pytest.mark.parametrize(
@@ -1954,6 +2616,38 @@ def test_scatter_nd(reduction):
     verify_scatter_nd([10], [5, 1], [5])
 
 
+@pytest.mark.parametrize("reduction", ["none", "add", "mul"])
+def test_scatter_nd_negative_indices(reduction):
+    def verify_scatter_nd_negative_indices(data_shape, indices_shape, updates_shape):
+        scatter_nd_node = helper.make_node(
+            "ScatterND",
+            ["data", "indices", "updates"],
+            ["output"],
+            reduction=reduction,
+        )
+
+        graph = helper.make_graph(
+            [scatter_nd_node],
+            "scatter_nd_negative_indices_test",
+            inputs=[
+                helper.make_tensor_value_info("data", TensorProto.FLOAT, data_shape),
+                helper.make_tensor_value_info("indices", TensorProto.INT64, indices_shape),
+                helper.make_tensor_value_info("updates", TensorProto.FLOAT, updates_shape),
+            ],
+            outputs=[helper.make_tensor_value_info("output", TensorProto.FLOAT, data_shape)],
+        )
+
+        model = helper.make_model(graph, producer_name="scatter_nd_negative_indices_test")
+
+        indices = np.random.randint(-data_shape[0], data_shape[0], indices_shape)
+        check_correctness(model, inputs={"indices": indices}, opset=16)
+
+    verify_scatter_nd_negative_indices([8], [4, 1], [4])
+    verify_scatter_nd_negative_indices([4, 4, 4], [2, 1], [2, 4, 4])
+    verify_scatter_nd_negative_indices([4, 5, 6], [2, 3, 2], [2, 3, 6])
+    verify_scatter_nd_negative_indices([10], [5, 1], [5])
+
+
 def test_compress():
     def verify_compress(
         tensor_shape: list[int],
@@ -1977,7 +2671,7 @@ def test_compress():
         )
         model = helper.make_model(graph, producer_name="compress_test")
         tvm_model = from_onnx(model, opset=11, keep_params_in_input=True)
-        tvm.ir.assert_structural_equal(tvm_model, expected)
+        tvm_tirx.ir.assert_structural_equal(tvm_model, expected)
 
     def make_expected(tensor_shape: list[int], condition_shape: list[int] | None, axis: int | None):
         if condition_shape is None:
@@ -1988,6 +2682,8 @@ def test_compress():
         if axis is None:
             flat_shape = (int(np.prod(tensor_shape)),)
 
+            num_nonzero = T.dynamic("num_nonzero", "int64")
+
             @I.ir_module
             class ExpectedCompressFlat:
                 @R.function
@@ -1995,7 +2691,6 @@ def test_compress():
                     tensor: R.Tensor(tensor_shape, dtype="float32"),
                     condition: R.Tensor(condition_shape, dtype="bool"),
                 ):
-                    num_nonzero = T.int64()
                     R.func_attr({"num_input": 2})
                     with R.dataflow():
                         lv: R.Tensor((1, num_nonzero), dtype="int64") = R.match_cast(
@@ -2011,6 +2706,8 @@ def test_compress():
 
             return ExpectedCompressFlat
 
+        num_nonzero = T.dynamic("num_nonzero", "int64")
+
         @I.ir_module
         class ExpectedCompressAxis:
             @R.function
@@ -2018,7 +2715,6 @@ def test_compress():
                 tensor: R.Tensor(tensor_shape, dtype="float32"),
                 condition: R.Tensor(condition_shape, dtype="bool"),
             ):
-                num_nonzero = T.int64()
                 R.func_attr({"num_input": 2})
                 with R.dataflow():
                     lv: R.Tensor((1, num_nonzero), dtype="int64") = R.match_cast(
@@ -2071,7 +2767,7 @@ def test_size():
                 R.output(gv)
             return gv
 
-    tvm.ir.assert_structural_equal(tvm_model, Expected)
+    tvm_tirx.ir.assert_structural_equal(tvm_model, Expected)
 
 
 @pytest.mark.parametrize("k", [-1, 0, 1])
@@ -2114,7 +2810,7 @@ def test_gemm():
 
         model = helper.make_model(graph, producer_name="gemm_test")
         tvm_model = from_onnx(model, keep_params_in_input=True)
-        tvm.ir.assert_structural_equal(tvm_model, expected)
+        tvm_tirx.ir.assert_structural_equal(tvm_model, expected)
 
     def make_expected(alpha, beta, useC):
         alpha = 1.0 if alpha is None else alpha
@@ -2296,7 +2992,7 @@ def test_reshape():
         model = helper.make_model(graph, producer_name="reshape_test")
         tvm_model = from_onnx(model, keep_params_in_input=True)
         tvm_model["main"] = tvm_model["main"].without_attr("params")
-        tvm.ir.assert_structural_equal(tvm_model, expected)
+        tvm_tirx.ir.assert_structural_equal(tvm_model, expected)
 
     @I.ir_module
     class ExpectedStaticShape:
@@ -2365,7 +3061,7 @@ def test_reshape_constant_zero_copy_dimension():
 
     output = run_in_tvm(model, opset=14)
 
-    tvm.testing.assert_allclose(output.numpy(), data)
+    tvm_tirx.testing.assert_allclose(output.numpy(), data)
 
 
 def test_reshape_allowzero_literal_zero_dimension():
@@ -2406,7 +3102,7 @@ def test_reshape_allowzero_infers_dimension_without_literal_zero():
 
     output = run_in_tvm(model, {"data": data}, opset=14)
 
-    tvm.testing.assert_allclose(output.numpy(), data.reshape(6, 2))
+    tvm_tirx.testing.assert_allclose(output.numpy(), data.reshape(6, 2))
 
 
 def test_reshape_shape_output():
@@ -2433,7 +3129,7 @@ def test_reshape_shape_output():
         tvm_model = from_onnx(model, keep_params_in_input=True)
         assert len(tvm_model["main"].attrs["params"]) == 1
         tvm_model["main"] = tvm_model["main"].without_attr("params")
-        tvm.ir.assert_structural_equal(tvm_model, expected)
+        tvm_tirx.ir.assert_structural_equal(tvm_model, expected)
 
     @I.ir_module
     class ExpectedFlattenShape:
@@ -2503,7 +3199,7 @@ def test_transpose_scalar():
                 R.output(gv)
             return gv
 
-    tvm.ir.assert_structural_equal(tvm_model, ExpectedScalar)
+    tvm_tirx.ir.assert_structural_equal(tvm_model, ExpectedScalar)
 
     scalar_constant = helper.make_node(
         "Constant",
@@ -2532,7 +3228,7 @@ def test_transpose_scalar():
                 R.output(gv)
             return gv
 
-    tvm.ir.assert_structural_equal(tvm_model, ExpectedConstant)
+    tvm_tirx.ir.assert_structural_equal(tvm_model, ExpectedConstant)
 
 
 def test_transpose_axes_validation():
@@ -2548,7 +3244,7 @@ def test_transpose_axes_validation():
         )
         model = helper.make_model(graph, producer_name=name)
         tvm_model = from_onnx(model, keep_params_in_input=True)
-        tvm.ir.assert_structural_equal(tvm_model, expected)
+        tvm_tirx.ir.assert_structural_equal(tvm_model, expected)
 
     @I.ir_module
     class ExpectedTranspose1D:
@@ -2603,7 +3299,7 @@ def assert_static_unsqueeze_ir(
     tvm_model = from_onnx(model, opset=opset, keep_params_in_input=True)
     if axes_as_param:
         tvm_model["main"] = tvm_model["main"].without_attr("params")
-    tvm.ir.assert_structural_equal(tvm_model, expected)
+    tvm_tirx.ir.assert_structural_equal(tvm_model, expected)
 
 
 def test_unsqueeze():
@@ -2700,6 +3396,11 @@ def test_unsqueeze_dynamic_axes_ir():
     model = helper.make_model(graph, producer_name="unsqueeze_dynamic_axes_ir_test")
     tvm_model = from_onnx(model, opset=13, keep_params_in_input=True)
 
+    unsqueeze_dim_0 = T.dynamic("unsqueeze_dim_0", "int64")
+    unsqueeze_dim_1 = T.dynamic("unsqueeze_dim_1", "int64")
+    unsqueeze_dim_2 = T.dynamic("unsqueeze_dim_2", "int64")
+    unsqueeze_dim_3 = T.dynamic("unsqueeze_dim_3", "int64")
+
     @I.ir_module
     class Expected:
         @R.function
@@ -2708,10 +3409,6 @@ def test_unsqueeze_dynamic_axes_ir():
             axes: R.Tensor((2,), dtype="int64"),
         ) -> R.Tensor(dtype="float32", ndim=4):
             R.func_attr({"num_input": 2})
-            unsqueeze_dim_0 = T.int64()
-            unsqueeze_dim_1 = T.int64()
-            unsqueeze_dim_2 = T.int64()
-            unsqueeze_dim_3 = T.int64()
             with R.dataflow():
                 lv: R.Shape([32, 32]) = R.shape_of(a)
                 lv1: R.Tensor((2,), dtype="bool") = R.less(axes, R.const(0, "int64"))
@@ -2753,7 +3450,7 @@ def test_unsqueeze_dynamic_axes_ir():
                 R.output(gv)
             return gv
 
-    tvm.ir.assert_structural_equal(tvm_model, Expected)
+    tvm_tirx.ir.assert_structural_equal(tvm_model, Expected)
 
 
 def test_unsqueeze_dynamic_axes_rank_validation():
@@ -2867,7 +3564,7 @@ def test_bias_gelu():
                 R.output(gv)
             return gv
 
-    tvm.ir.assert_structural_equal(tvm_model, Expected)
+    tvm_tirx.ir.assert_structural_equal(tvm_model, Expected)
 
 
 def test_fast_gelu():
@@ -2905,7 +3602,7 @@ def test_fast_gelu():
                 R.output(gv)
             return gv
 
-    tvm.ir.assert_structural_equal(tvm_model, Expected)
+    tvm_tirx.ir.assert_structural_equal(tvm_model, Expected)
 
     fast_gelu_with_bias_node = helper.make_node(
         "FastGelu", ["x", "bias"], ["y"], domain="com.microsoft"
@@ -2951,7 +3648,7 @@ def test_fast_gelu():
                 R.output(gv)
             return gv
 
-    tvm.ir.assert_structural_equal(tvm_model_with_bias, ExpectedWithBias)
+    tvm_tirx.ir.assert_structural_equal(tvm_model_with_bias, ExpectedWithBias)
 
 
 def test_clip():
@@ -2970,19 +3667,27 @@ def test_clip():
         model.opset_import[0].version = 14
         tvm_model = from_onnx(model, keep_params_in_input=True)
         if tir_func_names:
-            expected = tvm.IRModule(expected.functions)
+            expected = tvm_tirx.IRModule(expected.functions)
             for name in tir_func_names:
                 expected.update_func(expected.get_global_var(name), tvm_model[name])
-        tvm.ir.assert_structural_equal(tvm_model, expected)
+        tvm_tirx.ir.assert_structural_equal(tvm_model, expected)
 
     @I.ir_module
     class ExpectedClipMinMax:
-        @T.prim_func(private=True, s_tir=True)
-        def maximum(var_input: T.handle, var_min: T.handle, var_output: T.handle):
+        @Ts.function(private=True)
+        def maximum(
+            var_input: T.Tensor((32, 64), "float32"),
+            var_min: T.Tensor((), "float32"),
+            var_output: T.Tensor((32, 64), "float32"),
+        ):
             T.evaluate(0)
 
-        @T.prim_func(private=True, s_tir=True)
-        def minimum(var_input: T.handle, var_max: T.handle, var_output: T.handle):
+        @Ts.function(private=True)
+        def minimum(
+            var_input: T.Tensor((32, 64), "float32"),
+            var_max: T.Tensor((), "float32"),
+            var_output: T.Tensor((32, 64), "float32"),
+        ):
             T.evaluate(0)
 
         @R.function
@@ -3001,7 +3706,7 @@ def test_clip():
                 lv2 = R.call_tir(
                     cls.maximum,
                     (input, lv1),
-                    out_ty=R.Tensor((32, 64), dtype="float32"),
+                    ty_args=[R.Tensor((32, 64), dtype="float32")],
                 )
                 lv3: R.Tensor((), dtype="bool") = R.isnan(max)
                 lv4: R.Tensor((), dtype="float32") = R.where(
@@ -3010,7 +3715,7 @@ def test_clip():
                 lv5 = R.call_tir(
                     cls.minimum,
                     (lv2, lv4),
-                    out_ty=R.Tensor((32, 64), dtype="float32"),
+                    ty_args=[R.Tensor((32, 64), dtype="float32")],
                 )
                 gv: R.Tensor((32, 64), dtype="float32") = lv5
                 R.output(gv)
@@ -3018,8 +3723,12 @@ def test_clip():
 
     @I.ir_module
     class ExpectedClipMin:
-        @T.prim_func(private=True, s_tir=True)
-        def maximum(var_input: T.handle, var_min: T.handle, var_output: T.handle):
+        @Ts.function(private=True)
+        def maximum(
+            var_input: T.Tensor((32, 64), "float32"),
+            var_min: T.Tensor((), "float32"),
+            var_output: T.Tensor((32, 64), "float32"),
+        ):
             T.evaluate(0)
 
         @R.function
@@ -3037,7 +3746,7 @@ def test_clip():
                 lv2 = R.call_tir(
                     cls.maximum,
                     (input, lv1),
-                    out_ty=R.Tensor((32, 64), dtype="float32"),
+                    ty_args=[R.Tensor((32, 64), dtype="float32")],
                 )
                 gv: R.Tensor((32, 64), dtype="float32") = lv2
                 R.output(gv)
@@ -3045,8 +3754,12 @@ def test_clip():
 
     @I.ir_module
     class ExpectedClipMaxOnlyInput:
-        @T.prim_func(private=True, s_tir=True)
-        def maximum(var_input: T.handle, var_min: T.handle, var_output: T.handle):
+        @Ts.function(private=True)
+        def maximum(
+            var_input: T.Tensor((32, 64), "float32"),
+            var_min: T.Tensor((), "float32"),
+            var_output: T.Tensor((32, 64), "float32"),
+        ):
             T.evaluate(0)
 
         @R.function
@@ -3064,7 +3777,7 @@ def test_clip():
                 lv2 = R.call_tir(
                     cls.maximum,
                     (input, lv1),
-                    out_ty=R.Tensor((32, 64), dtype="float32"),
+                    ty_args=[R.Tensor((32, 64), dtype="float32")],
                 )
                 gv: R.Tensor((32, 64), dtype="float32") = lv2
                 R.output(gv)
@@ -3111,12 +3824,16 @@ def test_clip_v6(max, min):
 
     @I.ir_module
     class ExpectedClipV6:
-        @T.prim_func(private=True, s_tir=True)
-        def maximum(var_input: T.handle, var_output: T.handle):
+        @Ts.function(private=True)
+        def maximum(
+            var_input: T.Tensor((32, 64), "float32"), var_output: T.Tensor((32, 64), "float32")
+        ):
             T.evaluate(0)
 
-        @T.prim_func(private=True, s_tir=True)
-        def minimum(var_input: T.handle, var_output: T.handle):
+        @Ts.function(private=True)
+        def minimum(
+            var_input: T.Tensor((32, 64), "float32"), var_output: T.Tensor((32, 64), "float32")
+        ):
             T.evaluate(0)
 
         @R.function
@@ -3127,21 +3844,21 @@ def test_clip_v6(max, min):
                 lv = R.call_tir(
                     cls.maximum,
                     (input,),
-                    out_ty=R.Tensor((32, 64), dtype="float32"),
+                    ty_args=[R.Tensor((32, 64), dtype="float32")],
                 )
                 lv1 = R.call_tir(
                     cls.minimum,
                     (lv,),
-                    out_ty=R.Tensor((32, 64), dtype="float32"),
+                    ty_args=[R.Tensor((32, 64), dtype="float32")],
                 )
                 gv: R.Tensor((32, 64), dtype="float32") = lv1
                 R.output(gv)
             return gv
 
-    expected = tvm.IRModule(ExpectedClipV6.functions)
+    expected = tvm_tirx.IRModule(ExpectedClipV6.functions)
     expected.update_func(expected.get_global_var("maximum"), tvm_model["maximum"])
     expected.update_func(expected.get_global_var("minimum"), tvm_model["minimum"])
-    tvm.ir.assert_structural_equal(tvm_model, expected)
+    tvm_tirx.ir.assert_structural_equal(tvm_model, expected)
 
 
 @pytest.mark.parametrize(
@@ -3215,6 +3932,98 @@ def test_equal():
     check_correctness(model)
 
 
+def _make_where_shape_expr_model(t1_shape, cond_vals, y_vals, cond_is_input=False):
+    """Build an ONNX model whose Where input X comes from a Shape op.
+
+    X = Shape(t1) yields the int64 shape tensor of t1 (e.g. [2, 3]); cond and Y
+    are length-1 or length-rank initializers (or cond is a graph input). Where
+    must follow NumPy-style broadcasting over the element lists.
+    """
+    inits, gin, nodes = [], [], []
+    gin.append(helper.make_tensor_value_info("__t", TensorProto.FLOAT, list(t1_shape)))
+    nodes.append(helper.make_node("Shape", ["__t"], ["X"]))
+    if cond_is_input:
+        gin.append(helper.make_tensor_value_info("cond", TensorProto.BOOL, [len(cond_vals)]))
+    else:
+        inits.append(
+            helper.make_tensor(
+                "cond",
+                TensorProto.BOOL,
+                [len(cond_vals)],
+                list(np.array(cond_vals, dtype=np.bool_)),
+            )
+        )
+    inits.append(
+        helper.make_tensor(
+            "Y", TensorProto.INT64, [len(y_vals)], list(np.array(y_vals, dtype=np.int64))
+        )
+    )
+    nodes.append(helper.make_node("Where", ["cond", "X", "Y"], ["Yout"]))
+    graph = helper.make_graph(
+        nodes,
+        "where_shape_expr_test",
+        gin,
+        [helper.make_tensor_value_info("Yout", TensorProto.INT64, [len(t1_shape)])],
+        inits,
+    )
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 16)])
+    model.ir_version = 8
+    return model
+
+
+def test_where_shape_expr():
+    """Where with a shape tensor (Shape op output) must import and run.
+
+    Regression: a shape expression mixed with a runtime tensor was passed
+    straight to relax.op.where, which raised 'Op(relax.where) requires argument
+    1 (x1) to be a tensor'. The shape expression must be materialized to an
+    int64 tensor first.
+    """
+    # cond is an initializer (1,) -> broadcasts to (2,); x = Shape((2, 3)) = [2, 3]
+    model = _make_where_shape_expr_model((2, 3), [True], [4, 5])
+    check_correctness(model, inputs={"__t": np.ones((2, 3), dtype="float32")}, opset=16)
+
+    # cond is a graph input (2,); x = Shape((2, 3)); y initializer (2,)
+    model = _make_where_shape_expr_model((2, 3), [True, False], [4, 5], cond_is_input=True)
+    check_correctness(
+        model,
+        inputs={
+            "__t": np.ones((2, 3), dtype="float32"),
+            "cond": np.array([True, False], dtype=np.bool_),
+        },
+        opset=16,
+    )
+
+
+@pytest.mark.parametrize(
+    "cond_vals, y_vals, expected",
+    [
+        ([True], [4, 5], [2, 3]),  # cond (1,) broadcasts to (2,)
+        ([True, False], [4], [2, 4]),  # y (1,) broadcasts to (2,)
+        ([True], [4], [2, 3]),  # both (1,) broadcast to (2,)
+        ([True, False], [4, 5], [2, 5]),  # equal lengths (regression)
+    ],
+)
+def test_where_shape_expr_broadcast(cond_vals, y_vals, expected):
+    """The all-constant/shape-expression fast path must broadcast size-1 dims.
+
+    Regression: length-1 element lists were rejected with 'Cannot broadcast
+    condition to x and y' instead of being broadcast to the common length, so
+    e.g. cond=[True] with x=[2, 3] failed to import.
+    """
+    t1_shape = (2, 3)
+    model = _make_where_shape_expr_model(t1_shape, cond_vals, y_vals)
+    feeds = {"__t": np.ones(t1_shape, dtype="float32")}
+    mod = from_onnx(model, shape_dict={"__t": list(t1_shape)})
+    with tvm_tirx.ir.transform.PassContext(opt_level=3):
+        ex = tvm.compile(mod, target="llvm")
+    vm = relax.VirtualMachine(ex, tvm_tirx.cpu())
+    out = vm["main"](feeds["__t"])
+    np.testing.assert_array_equal(
+        np.array([int(i) for i in out], dtype=np.int64), np.array(expected, dtype=np.int64)
+    )
+
+
 def test_shape():
     shape_node = helper.make_node("Shape", ["data"], ["output"])
 
@@ -3240,7 +4049,7 @@ def test_shape():
                 R.output(gv)
             return gv
 
-    tvm.ir.assert_structural_equal(tvm_model, Expected)
+    tvm_tirx.ir.assert_structural_equal(tvm_model, Expected)
 
 
 def test_shape_scalar_input():
@@ -3271,7 +4080,7 @@ def test_shape_scalar_input():
                 R.output(gv)
             return gv
 
-    tvm.ir.assert_structural_equal(tvm_model, Expected)
+    tvm_tirx.ir.assert_structural_equal(tvm_model, Expected)
 
 
 def test_shape_unknown_rank_input():
@@ -3302,7 +4111,7 @@ def test_shape_unknown_rank_input():
     op_names = []
 
     def collect_ops(expr):
-        if isinstance(expr, relax.Call) and isinstance(expr.op, tvm.ir.Op):
+        if isinstance(expr, relax.Call) and isinstance(expr.op, tvm_tirx.ir.Op):
             op_names.append(expr.op.name)
 
     relax.analysis.post_order_visit(tvm_model["main"], collect_ops)
@@ -3397,7 +4206,7 @@ def test_shape_start_end(attrs, expected_shape):
                 R.output(gv)
             return gv
 
-    tvm.ir.assert_structural_equal(tvm_model, Expected)
+    tvm_tirx.ir.assert_structural_equal(tvm_model, Expected)
 
 
 def test_shape_start_end_symbolic():
@@ -3438,20 +4247,21 @@ def test_shape_start_end_symbolic():
         keep_params_in_input=True,
     )
 
+    B = T.dynamic("B", "int64")
+
     @I.ir_module
     class Expected:
         @R.function
         def main(
-            data: R.Tensor((3, "B", 5, 6), dtype="float32"),
+            data: R.Tensor((3, B, 5, 6), dtype="float32"),
         ) -> R.Shape(ndim=2):
-            B = T.int64()
             R.func_attr({"num_input": 1})
             with R.dataflow():
                 gv: R.Shape([B, 5]) = R.shape([B, 5])
                 R.output(gv)
             return gv
 
-    tvm.ir.assert_structural_equal(tvm_model, Expected)
+    tvm_tirx.ir.assert_structural_equal(tvm_model, Expected)
 
 
 def test_shape_start_end_scalar():
@@ -3492,7 +4302,7 @@ def test_shape_start_end_scalar():
         keep_params_in_input=True,
     )
 
-    assert relax.analysis.check_well_formed(tvm_model)
+    relax.analysis.check_well_formed(tvm_model)
 
     # A rank-0 input has a known, empty static shape, so start=1 slices an empty
     # ShapeExpr and folds at import time. This used to fall back to a runtime
@@ -3501,7 +4311,7 @@ def test_shape_start_end_scalar():
     op_names = []
 
     def collect_ops(expr):
-        if isinstance(expr, relax.Call) and isinstance(expr.op, tvm.ir.Op):
+        if isinstance(expr, relax.Call) and isinstance(expr.op, tvm_tirx.ir.Op):
             op_names.append(expr.op.name)
 
     relax.analysis.post_order_visit(tvm_model["main"], collect_ops)
@@ -3518,12 +4328,12 @@ def test_shape_start_end_scalar():
                 R.output(gv)
             return gv
 
-    tvm.ir.assert_structural_equal(tvm_model, Expected)
+    tvm_tirx.ir.assert_structural_equal(tvm_model, Expected)
 
 
 def test_trilu():
     def verify_trilu(upper: bool):
-        node = helper.make_node("Trilu", ["x"], ["y"], upper=upper)
+        node = helper.make_node("Trilu", ["x", ""], ["y"], upper=upper)
         graph = helper.make_graph(
             [node],
             "trilu_test",
@@ -3559,6 +4369,177 @@ def test_trilu_with_const_k(k_value: int):
     check_correctness(model)
 
 
+def test_trilu_initializer_with_params_in_input():
+    k_value = np.array(1, dtype="int64")
+    graph = helper.make_graph(
+        [helper.make_node("Trilu", inputs=["x", "k"], outputs=["y"])],
+        "trilu_initializer_test",
+        inputs=[helper.make_tensor_value_info("x", TensorProto.FLOAT, [2, 3])],
+        initializer=[numpy_helper.from_array(k_value, name="k")],
+        outputs=[helper.make_tensor_value_info("y", TensorProto.FLOAT, [2, 3])],
+    )
+    model = helper.make_model(
+        graph,
+        producer_name="trilu_initializer_test",
+        opset_imports=[helper.make_opsetid("", 14)],
+    )
+
+    tvm_model = from_onnx(model, opset=14, keep_params_in_input=True)
+    assert len(tvm_model["main"].attrs["params"]) == 1
+    np.testing.assert_array_equal(tvm_model["main"].attrs["params"][0].numpy(), k_value)
+    tvm_model["main"] = tvm_model["main"].without_attr("params")
+
+    @I.ir_module
+    class Expected:
+        @R.function
+        def main(
+            x: R.Tensor((2, 3), dtype="float32"),
+            k: R.Tensor((), dtype="int64"),
+        ) -> R.Tensor((2, 3), dtype="float32"):
+            R.func_attr({"num_input": 1})
+            with R.dataflow():
+                gv: R.Tensor((2, 3), dtype="float32") = R.triu(x, 1)
+                R.output(gv)
+            return gv
+
+    tvm_tirx.ir.assert_structural_equal(tvm_model, Expected)
+
+
+@pytest.mark.parametrize("upper", [True, False])
+def test_trilu_dynamic_k_ir(upper: bool):
+    if upper:
+        nodes = [helper.make_node("Trilu", inputs=["x", "k"], outputs=["y"], upper=True)]
+        inputs = [
+            helper.make_tensor_value_info("x", TensorProto.FLOAT, [2, 3]),
+            helper.make_tensor_value_info("k", TensorProto.INT64, []),
+        ]
+        outputs = [helper.make_tensor_value_info("y", TensorProto.FLOAT, [2, 3])]
+    else:
+        index = numpy_helper.from_array(np.array(0, dtype="int64"), name="index")
+        nodes = [
+            helper.make_node("Shape", ["x"], ["x_shape"]),
+            helper.make_node("Constant", [], ["index"], value=index),
+            helper.make_node("Gather", ["x_shape", "index"], ["k"]),
+            helper.make_node("Trilu", ["x", "k"], ["y"], upper=False),
+        ]
+        inputs = [helper.make_tensor_value_info("x", TensorProto.FLOAT, ["m", 3])]
+        outputs = [helper.make_tensor_value_info("y", TensorProto.FLOAT, ["m", 3])]
+
+    graph = helper.make_graph(nodes, "trilu_dynamic_k_graph", inputs, outputs)
+    model = helper.make_model(graph, producer_name="trilu_dynamic_k_graph")
+    tvm_model = from_onnx(model, opset=14, keep_params_in_input=True)
+
+    if upper:
+
+        @I.ir_module
+        class ExpectedTriu:
+            @R.function
+            def main(
+                x: R.Tensor((2, 3), dtype="float32"),
+                k: R.Tensor((), dtype="int64"),
+            ) -> R.Tensor((2, 3), dtype="float32"):
+                R.func_attr({"num_input": 2})
+                with R.dataflow():
+                    lv: R.Tensor((3,), dtype="int64") = R.arange(0, 3, 1, dtype="int64")
+                    lv1: R.Tensor((1, 3), dtype="int64") = R.reshape(lv, R.shape([1, 3]))
+                    lv2: R.Tensor((2,), dtype="int64") = R.arange(0, 2, 1, dtype="int64")
+                    lv3: R.Tensor((2, 1), dtype="int64") = R.reshape(lv2, R.shape([2, 1]))
+                    lv4: R.Tensor((2, 3), dtype="int64") = R.subtract(lv1, lv3)
+                    lv5: R.Tensor((), dtype="int64") = R.astype(k, dtype="int64")
+                    lv6: R.Tensor((2, 3), dtype="bool") = R.greater_equal(lv4, lv5)
+                    lv7: R.Tensor((2, 3), dtype="bool") = R.broadcast_to(lv6, R.shape([2, 3]))
+                    gv: R.Tensor((2, 3), dtype="float32") = R.where(lv7, x, R.const(0.0, "float32"))
+                    R.output(gv)
+                return gv
+
+        expected = ExpectedTriu
+    else:
+        m = T.dynamic("m", "int64")
+
+        @I.ir_module
+        class ExpectedTril:
+            @R.function
+            def main(x: R.Tensor((m, 3), dtype="float32")) -> R.Tensor((m, 3), dtype="float32"):
+                R.func_attr({"num_input": 1})
+                with R.dataflow():
+                    lv: R.Tensor((1,), dtype="int64") = R.shape_to_tensor(R.shape([m]))
+                    lv1: R.Tensor((3,), dtype="int64") = R.arange(0, 3, 1, dtype="int64")
+                    lv2: R.Tensor((1, 3), dtype="int64") = R.reshape(lv1, R.shape([1, 3]))
+                    lv3: R.Tensor((m,), dtype="int64") = R.arange(0, m, 1, dtype="int64")
+                    lv4: R.Tensor((m, 1), dtype="int64") = R.reshape(lv3, R.shape([m, 1]))
+                    lv5: R.Tensor((m, 3), dtype="int64") = R.subtract(lv2, lv4)
+                    lv6: R.Tensor((), dtype="int64") = R.squeeze(lv, axis=[0])
+                    lv7: R.Tensor((m, 3), dtype="bool") = R.less_equal(lv5, lv6)
+                    lv8: R.Tensor((m, 3), dtype="bool") = R.broadcast_to(lv7, R.shape([m, 3]))
+                    gv: R.Tensor((m, 3), dtype="float32") = R.where(lv8, x, R.const(0.0, "float32"))
+                    R.output(gv)
+                return gv
+
+        expected = ExpectedTril
+
+    tvm_tirx.ir.assert_structural_equal(tvm_model, expected)
+
+
+def test_celu_ir():
+    """Check the lowered Relax IR for the Celu operator (opset 12, default alpha)."""
+    model = make_unary_model("Celu", [2, 3])
+    model.opset_import[0].version = 12
+    tvm_model = from_onnx(model, opset=12, keep_params_in_input=True)
+
+    @I.ir_module
+    class Expected:
+        @R.function
+        def main(x: R.Tensor((2, 3), dtype="float32")) -> R.Tensor((2, 3), dtype="float32"):
+            R.func_attr({"num_input": 1})
+            with R.dataflow():
+                lv: R.Tensor((2, 3), dtype="float32") = R.divide(x, R.const(1.0, "float32"))
+                lv1: R.Tensor((2, 3), dtype="float32") = R.exp(lv)
+                lv2: R.Tensor((2, 3), dtype="float32") = R.subtract(R.const(1.0, "float32"), lv1)
+                lv3: R.Tensor((2, 3), dtype="float32") = R.nn.relu(lv2)
+                lv4: R.Tensor((2, 3), dtype="float32") = R.multiply(R.const(-1.0, "float32"), lv3)
+                lv5: R.Tensor((2, 3), dtype="float32") = R.nn.relu(x)
+                gv: R.Tensor((2, 3), dtype="float32") = R.add(lv4, lv5)
+                R.output(gv)
+            return gv
+
+    tvm_tirx.ir.assert_structural_equal(tvm_model, Expected)
+
+    # Custom alpha=0.5
+    model = make_unary_model("Celu", [2, 3], attrs={"alpha": 0.5})
+    model.opset_import[0].version = 12
+    tvm_model = from_onnx(model, opset=12, keep_params_in_input=True)
+
+    @I.ir_module
+    class ExpectedCustomAlpha:
+        @R.function
+        def main(x: R.Tensor((2, 3), dtype="float32")) -> R.Tensor((2, 3), dtype="float32"):
+            R.func_attr({"num_input": 1})
+            with R.dataflow():
+                lv: R.Tensor((2, 3), dtype="float32") = R.divide(x, R.const(0.5, "float32"))
+                lv1: R.Tensor((2, 3), dtype="float32") = R.exp(lv)
+                lv2: R.Tensor((2, 3), dtype="float32") = R.subtract(R.const(1.0, "float32"), lv1)
+                lv3: R.Tensor((2, 3), dtype="float32") = R.nn.relu(lv2)
+                lv4: R.Tensor((2, 3), dtype="float32") = R.multiply(R.const(-0.5, "float32"), lv3)
+                lv5: R.Tensor((2, 3), dtype="float32") = R.nn.relu(x)
+                gv: R.Tensor((2, 3), dtype="float32") = R.add(lv4, lv5)
+                R.output(gv)
+            return gv
+
+    tvm_tirx.ir.assert_structural_equal(tvm_model, ExpectedCustomAlpha)
+
+
+def test_celu():
+    """Check numerical correctness of the Celu operator against onnxruntime."""
+    # Default alpha=1.0
+    check_correctness(make_unary_model("Celu", [2, 3]), opset=12)
+
+    # Custom alpha=0.5
+    check_correctness(make_unary_model("Celu", [2, 3], attrs={"alpha": 0.5}), opset=12)
+
+    # Custom alpha=2.0
+    check_correctness(make_unary_model("Celu", [2, 3], attrs={"alpha": 2.0}), opset=12)
+
+
 def test_selu():
     model = make_unary_model("Selu", [2, 3])
     tvm_model = from_onnx(model, keep_params_in_input=True)
@@ -3583,7 +4564,7 @@ def test_selu():
                 R.output(gv)
             return gv
 
-    tvm.ir.assert_structural_equal(tvm_model, Expected)
+    tvm_tirx.ir.assert_structural_equal(tvm_model, Expected)
 
     model = make_unary_model("Selu", [2, 3], attrs={"alpha": 0.25, "gamma": 0.3})
     tvm_model = from_onnx(model, keep_params_in_input=True)
@@ -3606,7 +4587,7 @@ def test_selu():
                 R.output(gv)
             return gv
 
-    tvm.ir.assert_structural_equal(tvm_model, ExpectedCustom)
+    tvm_tirx.ir.assert_structural_equal(tvm_model, ExpectedCustom)
 
 
 def test_mish():
@@ -3627,7 +4608,7 @@ def test_mish():
                 R.output(gv)
             return gv
 
-    tvm.ir.assert_structural_equal(tvm_model, Expected)
+    tvm_tirx.ir.assert_structural_equal(tvm_model, Expected)
 
 
 def test_prelu():
@@ -3644,7 +4625,7 @@ def test_prelu():
         )
         model = helper.make_model(graph, producer_name="prelu_structural_test")
         tvm_model = from_onnx(model, keep_params_in_input=True)
-        tvm.ir.assert_structural_equal(tvm_model, expected)
+        tvm_tirx.ir.assert_structural_equal(tvm_model, expected)
 
     @I.ir_module
     class ExpectedRankZeroSlope:
@@ -3808,6 +4789,59 @@ def test_prelu_multi_axis_slope():
         check_correctness(model, inputs=inputs, opset=16, check_dtypes=True)
 
 
+def test_softplus_large_values():
+    """ONNX Softplus is y = log(exp(x) + 1) for every finite input. The frontend
+    must not clamp the output to the linear function x beyond a hardcoded threshold
+    (it used to pass threshold=20 to relax.op.nn.softplus). Large float32 inputs,
+    including values beyond that threshold, must still match onnxruntime."""
+    for shape in [[3, 32, 32], [5]]:
+        graph = helper.make_graph(
+            [helper.make_node("Softplus", ["x"], ["y"])],
+            "softplus_large_values",
+            inputs=[helper.make_tensor_value_info("x", TensorProto.FLOAT, shape)],
+            outputs=[helper.make_tensor_value_info("y", TensorProto.FLOAT, shape)],
+        )
+        model = helper.make_model(graph, producer_name="softplus_large_values")
+        inputs = {
+            "x": np.linspace(-10.0, 80.0, np.prod(shape), dtype="float32").reshape(shape),
+        }
+        check_correctness(model, inputs=inputs, opset=14, rtol=1e-6, atol=1e-6)
+
+
+def test_softplus_float64_accuracy():
+    """float64 Softplus must equal log(exp(x) + 1) across the threshold region.
+    Regression: the frontend used to clamp to the linear function x for x > 20,
+    losing ~1.9e-9 at x = 20.1. onnxruntime's CPU EP has no float64 Softplus, so
+    the expected value is computed with the numerically stable form
+    max(x, 0) + log1p(exp(-|x|)), which equals log(exp(x) + 1) mathematically."""
+    xs = np.array([19.0, 20.0, 20.1, 21.0, 25.0, 30.0, 40.0], dtype=np.float64)
+    expected = np.maximum(xs, 0.0) + np.log1p(np.exp(-np.abs(xs)))
+
+    graph = helper.make_graph(
+        [helper.make_node("Softplus", ["x"], ["y"])],
+        "softplus_float64",
+        inputs=[helper.make_tensor_value_info("x", TensorProto.DOUBLE, [len(xs)])],
+        outputs=[helper.make_tensor_value_info("y", TensorProto.DOUBLE, [len(xs)])],
+    )
+    model = helper.make_model(graph, producer_name="softplus_float64")
+    model.opset_import[0].version = 14
+
+    tvm_model = from_onnx(model, opset=14, keep_params_in_input=True)
+    tvm_model = relax.transform.DecomposeOpsForInference()(tvm_model)
+    tvm_model = relax.transform.LegalizeOps()(tvm_model)
+    tvm_model, params = relax.frontend.detach_params(tvm_model)
+
+    with tvm_tirx.ir.transform.PassContext(opt_level=3):
+        ex = tvm.compile(tvm_model, target="llvm")
+        vm = relax.VirtualMachine(ex, tvm_tirx.cpu())
+
+    vm.set_input("main", xs)
+    vm.invoke_stateful("main")
+    tvm_output = vm.get_outputs("main").numpy()
+
+    np.testing.assert_allclose(tvm_output, expected, rtol=1e-12, atol=1e-12)
+
+
 def test_thresholded_relu():
     model = make_unary_model("ThresholdedRelu", [2, 3])
     tvm_model = from_onnx(model, keep_params_in_input=True)
@@ -3819,12 +4853,11 @@ def test_thresholded_relu():
             R.func_attr({"num_input": 1})
             with R.dataflow():
                 lv: R.Tensor((2, 3), dtype="bool") = R.greater(x, R.const(1.0, "float32"))
-                lv1: R.Tensor((2, 3), dtype="float32") = R.astype(lv, dtype="float32")
-                gv: R.Tensor((2, 3), dtype="float32") = R.multiply(lv1, x)
+                gv: R.Tensor((2, 3), dtype="float32") = R.where(lv, x, R.const(0.0, "float32"))
                 R.output(gv)
             return gv
 
-    tvm.ir.assert_structural_equal(tvm_model, Expected)
+    tvm_tirx.ir.assert_structural_equal(tvm_model, Expected)
 
     model = make_unary_model("ThresholdedRelu", [2, 3], attrs={"alpha": -0.01})
     tvm_model = from_onnx(model, keep_params_in_input=True)
@@ -3838,12 +4871,37 @@ def test_thresholded_relu():
                 lv: R.Tensor((2, 3), dtype="bool") = R.greater(
                     x, R.const(-0.0099999997764825821, "float32")
                 )
-                lv1: R.Tensor((2, 3), dtype="float32") = R.astype(lv, dtype="float32")
-                gv: R.Tensor((2, 3), dtype="float32") = R.multiply(lv1, x)
+                gv: R.Tensor((2, 3), dtype="float32") = R.where(lv, x, R.const(0.0, "float32"))
                 R.output(gv)
             return gv
 
-    tvm.ir.assert_structural_equal(tvm_model, ExpectedCustom)
+    tvm_tirx.ir.assert_structural_equal(tvm_model, ExpectedCustom)
+
+
+@pytest.mark.parametrize(
+    "onnx_dtype, np_dtype",
+    [
+        (TensorProto.FLOAT, np.float32),
+        (TensorProto.FLOAT16, np.float16),
+        (TensorProto.DOUBLE, np.float64),
+    ],
+)
+def test_thresholded_relu_nonfinite_and_dtypes(onnx_dtype, np_dtype):
+    # nan and -inf are not above alpha, so they map to 0 (a mask multiply gave nan).
+    xs = np.array([np.nan, -np.inf, -2.0, 0.0, 0.5, 1.0, 2.0, np.inf], dtype=np_dtype)
+    expected = np.where(xs > 1.0, xs, 0).astype(np_dtype)
+    graph = helper.make_graph(
+        [helper.make_node("ThresholdedRelu", ["x"], ["y"], alpha=1.0)],
+        "thresholded_relu_nonfinite",
+        inputs=[helper.make_tensor_value_info("x", onnx_dtype, [len(xs)])],
+        outputs=[helper.make_tensor_value_info("y", onnx_dtype, [len(xs)])],
+    )
+    model = helper.make_model(graph, producer_name="thresholded_relu_nonfinite")
+
+    tvm_output = run_in_tvm(model, inputs={"x": xs}, opset=10).numpy()
+
+    assert tvm_output.dtype == np_dtype
+    np.testing.assert_array_equal(tvm_output, expected)
 
 
 def test_leakyrelu():
@@ -3871,7 +4929,7 @@ def test_hardsigmoid():
                 R.output(gv)
             return gv
 
-    tvm.ir.assert_structural_equal(tvm_model, Expected)
+    tvm_tirx.ir.assert_structural_equal(tvm_model, Expected)
 
     model = make_unary_model("HardSigmoid", [2, 3], attrs={"alpha": 0.3, "beta": 0.4})
     tvm_model = from_onnx(model, keep_params_in_input=True)
@@ -3894,7 +4952,7 @@ def test_hardsigmoid():
                 R.output(gv)
             return gv
 
-    tvm.ir.assert_structural_equal(tvm_model, ExpectedCustom)
+    tvm_tirx.ir.assert_structural_equal(tvm_model, ExpectedCustom)
 
     model = make_unary_model("HardSigmoid", [1, 3, 20, 20], attrs={"alpha": 0.5, "beta": 0.6})
     tvm_model = from_onnx(model, keep_params_in_input=True)
@@ -3919,7 +4977,7 @@ def test_hardsigmoid():
                 R.output(gv)
             return gv
 
-    tvm.ir.assert_structural_equal(tvm_model, ExpectedCustom4D)
+    tvm_tirx.ir.assert_structural_equal(tvm_model, ExpectedCustom4D)
 
 
 def test_shrink():
@@ -3944,7 +5002,7 @@ def test_shrink():
                 R.output(gv)
             return gv
 
-    tvm.ir.assert_structural_equal(tvm_model, Expected)
+    tvm_tirx.ir.assert_structural_equal(tvm_model, Expected)
 
     model = make_unary_model("Shrink", [2, 3], attrs={"lambd": 0.2, "bias": 0.1})
     tvm_model = from_onnx(model, keep_params_in_input=True)
@@ -3975,7 +5033,7 @@ def test_shrink():
                 R.output(gv)
             return gv
 
-    tvm.ir.assert_structural_equal(tvm_model, ExpectedCustom)
+    tvm_tirx.ir.assert_structural_equal(tvm_model, ExpectedCustom)
 
 
 def _make_conv_model(input_shape, weight_shape, stride, dilation, pad, bias, auto_pad):
@@ -4059,7 +5117,7 @@ def _verify_conv_import(auto_pad, stride, dilation, pad, bias, nd, groups):
     def visit(expr):
         if (
             isinstance(expr, relax.Call)
-            and isinstance(expr.op, tvm.ir.Op)
+            and isinstance(expr.op, tvm_tirx.ir.Op)
             and expr.op.name == conv_op_name
         ):
             conv_calls.append(expr)
@@ -4184,7 +5242,7 @@ def _verify_conv_transpose_import(nd, groups, auto_pad, stride, dilation, pad, b
     def visit(expr):
         if (
             isinstance(expr, relax.Call)
-            and isinstance(expr.op, tvm.ir.Op)
+            and isinstance(expr.op, tvm_tirx.ir.Op)
             and expr.op.name == conv_op_name
         ):
             conv_calls.append(expr)
@@ -4252,6 +5310,31 @@ def test_conv_transpose_numerical(nd, groups, auto_pad, stride, dilation, pad, b
         spatial_extent,
     )
     check_correctness(model, opset=14, atol=1e-4)
+
+
+@pytest.mark.parametrize("extra_attrs", [{}, {"pads": [0, 0, 0, 0]}])
+def test_conv_transpose_output_shape(extra_attrs):
+    node = helper.make_node(
+        "ConvTranspose", ["x", "w"], ["y"], strides=[2, 2], output_shape=[4, 4], **extra_attrs
+    )
+    graph = helper.make_graph(
+        [node],
+        "conv_transpose_output_shape",
+        inputs=[
+            helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 1, 2, 2]),
+            helper.make_tensor_value_info("w", TensorProto.FLOAT, [1, 1, 3, 3]),
+        ],
+        outputs=[helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 1, 4, 4])],
+    )
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 11)])
+    check_correctness(
+        model,
+        inputs={
+            "x": np.arange(1, 5, dtype="float32").reshape(1, 1, 2, 2),
+            "w": np.ones((1, 1, 3, 3), dtype="float32"),
+        },
+        opset=11,
+    )
 
 
 @pytest.mark.parametrize("reverse", [True, False])
@@ -4339,6 +5422,154 @@ def test_cumsum_axis_shape_validation():
         from_onnx(model, opset=14, keep_params_in_input=True)
 
 
+def _np_cumprod(x, axis=0, reverse=False, exclusive=False):
+    if reverse:
+        x = np.flip(x, axis=axis)
+    if exclusive:
+        slices = [slice(None)] * x.ndim
+        pad_shape = list(x.shape)
+        pad_shape[axis] = 1
+        ones = np.ones(pad_shape, dtype=x.dtype)
+        slices[axis] = slice(0, -1)
+        x_shifted = np.concatenate([ones, x[tuple(slices)]], axis=axis)
+        res = np.cumprod(x_shifted, axis=axis)
+    else:
+        res = np.cumprod(x, axis=axis)
+    if reverse:
+        res = np.flip(res, axis=axis)
+    return res
+
+
+def _verify_cumprod(model, inputs, expected, opset=26, rtol=1e-5, atol=1e-5):
+    # ONNX Runtime 1.23.2 in TVM CI does not support opset 26 models,
+    # so we compile the imported Relax model and verify against NumPy reference.
+    tvm_model = from_onnx(model, opset=opset, keep_params_in_input=True)
+    tvm_model = relax.transform.DecomposeOpsForInference()(tvm_model)
+    tvm_model = relax.transform.LegalizeOps()(tvm_model)
+    tvm_model, params = relax.frontend.detach_params(tvm_model)
+
+    with tvm_tirx.ir.transform.PassContext(opt_level=3):
+        ex = tvm.compile(tvm_model, target="llvm")
+        vm = relax.VirtualMachine(ex, tvm_tirx.cpu())
+
+    input_list = [inputs[key.name] for key in tvm_model["main"].params if key.name in inputs]
+    if params:
+        input_list += params["main"]
+
+    vm.set_input("main", *input_list)
+    vm.invoke_stateful("main")
+    tvm_output = vm.get_outputs("main").numpy()
+
+    np.testing.assert_allclose(tvm_output, expected, rtol=rtol, atol=atol)
+
+
+@pytest.mark.parametrize("reverse", [True, False])
+@pytest.mark.parametrize("exclusive", [True, False])
+def test_cumprod(reverse, exclusive):
+    cumprod_node = helper.make_node(
+        "CumProd", ["x", "axis"], ["y"], reverse=reverse, exclusive=exclusive
+    )
+    shape = [4, 4]
+    graph = helper.make_graph(
+        [cumprod_node],
+        "cumprod_test",
+        inputs=[
+            helper.make_tensor_value_info("x", TensorProto.FLOAT, shape),
+        ],
+        initializer=[helper.make_tensor("axis", TensorProto.INT64, (), [1])],
+        outputs=[helper.make_tensor_value_info("y", TensorProto.FLOAT, shape)],
+    )
+
+    model = helper.make_model(
+        graph, producer_name="cumprod_test", opset_imports=[helper.make_opsetid("", 26)]
+    )
+    x = np.array(
+        [
+            [1.0, 1.2, 0.9, 1.1],
+            [0.8, 1.5, 0.7, 1.3],
+            [1.1, 0.9, 1.2, 0.8],
+            [1.4, 0.6, 1.0, 1.1],
+        ],
+        dtype=np.float32,
+    )
+    expected = _np_cumprod(x, axis=1, reverse=reverse, exclusive=exclusive)
+    _verify_cumprod(model, inputs={"x": x}, expected=expected)
+
+
+def test_cumprod_int32_1d_axis_initializer():
+    input_shape = [2, 3]
+
+    graph = helper.make_graph(
+        [
+            helper.make_node("CumProd", inputs=["X", "axis"], outputs=["Y"]),
+        ],
+        "cumprod_graph",
+        inputs=[
+            helper.make_tensor_value_info("X", onnx.TensorProto.DOUBLE, input_shape),
+        ],
+        initializer=[helper.make_tensor("axis", onnx.TensorProto.INT32, [1], [0])],
+        outputs=[helper.make_tensor_value_info("Y", onnx.TensorProto.DOUBLE, input_shape)],
+    )
+
+    model = helper.make_model(
+        graph, producer_name="cumprod_graph", opset_imports=[helper.make_opsetid("", 26)]
+    )
+    x = np.array([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]], dtype=np.float64)
+    expected = _np_cumprod(x, axis=0)
+    _verify_cumprod(model, inputs={"X": x}, expected=expected)
+
+
+def test_cumprod_dynamic_axis_not_supported():
+    input_shape = [2, 3]
+
+    graph = helper.make_graph(
+        [
+            helper.make_node("CumProd", inputs=["X", "axis"], outputs=["Y"]),
+        ],
+        "cumprod_dynamic_axis_graph",
+        inputs=[
+            helper.make_tensor_value_info("X", onnx.TensorProto.DOUBLE, input_shape),
+            helper.make_tensor_value_info("axis", onnx.TensorProto.INT32, [1], "axis"),
+        ],
+        outputs=[helper.make_tensor_value_info("Y", onnx.TensorProto.DOUBLE, input_shape)],
+    )
+
+    model = helper.make_model(
+        graph,
+        producer_name="cumprod_dynamic_axis_graph",
+        opset_imports=[helper.make_opsetid("", 26)],
+    )
+    with pytest.raises(ValueError, match="non-constant axis input is not supported"):
+        from_onnx(model, opset=26, keep_params_in_input=True)
+
+
+def test_cumprod_axis_shape_validation():
+    input_shape = [2, 3]
+
+    graph = helper.make_graph(
+        [
+            helper.make_node("CumProd", inputs=["X", "axis"], outputs=["Y"]),
+        ],
+        "cumprod_invalid_axis_shape_graph",
+        inputs=[
+            helper.make_tensor_value_info("X", onnx.TensorProto.DOUBLE, input_shape),
+        ],
+        initializer=[helper.make_tensor("axis", onnx.TensorProto.INT64, [2], [0, 1])],
+        outputs=[helper.make_tensor_value_info("Y", onnx.TensorProto.DOUBLE, input_shape)],
+    )
+
+    model = helper.make_model(
+        graph,
+        producer_name="cumprod_invalid_axis_shape_graph",
+        opset_imports=[helper.make_opsetid("", 26)],
+    )
+    with pytest.raises(
+        ValueError,
+        match=r"axis input must be a scalar \(0-D\) or a single-element 1-D tensor",
+    ):
+        from_onnx(model, opset=26, keep_params_in_input=True)
+
+
 def test_squeeze():
     def verify_squeeze(axis, expected):
         if axis:
@@ -4367,7 +5598,7 @@ def test_squeeze():
         tvm_model = from_onnx(model, opset=13, keep_params_in_input=True)
         if axis:
             tvm_model["main"] = tvm_model["main"].without_attr("params")
-        tvm.ir.assert_structural_equal(tvm_model, expected)
+        tvm_tirx.ir.assert_structural_equal(tvm_model, expected)
 
     @I.ir_module
     class ExpectedSqueezeAxes:
@@ -4431,7 +5662,55 @@ def test_squeeze_axes_attribute():
                 R.output(gv)
             return gv
 
-    tvm.ir.assert_structural_equal(tvm_model, Expected)
+    tvm_tirx.ir.assert_structural_equal(tvm_model, Expected)
+
+
+def test_squeeze_non_unit_axis_raises():
+    # Per the ONNX spec, squeezing an axis whose length is not 1 must raise an error
+    squeeze_node = helper.make_node("Squeeze", ["x", "axes"], ["y"])
+    shape = [2, 3]
+
+    graph = helper.make_graph(
+        [squeeze_node],
+        "squeeze_non_unit_axis_test",
+        inputs=[
+            helper.make_tensor_value_info("x", TensorProto.FLOAT, shape),
+        ],
+        initializer=[helper.make_tensor("axes", TensorProto.INT64, [1], [0])],
+        outputs=[helper.make_tensor_value_info("y", TensorProto.FLOAT, [3])],
+    )
+
+    model = helper.make_model(
+        graph,
+        producer_name="squeeze_non_unit_axis_test",
+        opset_imports=[helper.make_opsetid("", 13)],
+    )
+    with pytest.raises(ValueError, match="has size 2"):
+        from_onnx(model, opset=13, keep_params_in_input=True)
+
+
+def test_squeeze_symbolic_axis_raises():
+    # Squeezing an axis whose extent is symbolic can't be proven to be 1 at import time
+    squeeze_node = helper.make_node("Squeeze", ["x", "axes"], ["y"])
+    shape = ["N", 3]
+
+    graph = helper.make_graph(
+        [squeeze_node],
+        "squeeze_symbolic_axis_test",
+        inputs=[
+            helper.make_tensor_value_info("x", TensorProto.FLOAT, shape),
+        ],
+        initializer=[helper.make_tensor("axes", TensorProto.INT64, [1], [0])],
+        outputs=[helper.make_tensor_value_info("y", TensorProto.FLOAT, [3])],
+    )
+
+    model = helper.make_model(
+        graph,
+        producer_name="squeeze_symbolic_axis_test",
+        opset_imports=[helper.make_opsetid("", 13)],
+    )
+    with pytest.raises(ValueError, match="symbolic extent"):
+        from_onnx(model, opset=13, keep_params_in_input=True)
 
 
 def test_squeeze_constant():
@@ -4462,7 +5741,7 @@ def test_squeeze_constant():
         tvm_model = from_onnx(model, opset=13, keep_params_in_input=True)
         if axis:
             tvm_model["main"] = tvm_model["main"].without_attr("params")
-        tvm.ir.assert_structural_equal(tvm_model, expected)
+        tvm_tirx.ir.assert_structural_equal(tvm_model, expected)
 
     @I.ir_module
     class ExpectedSqueezeConstantAxes:
@@ -4515,22 +5794,23 @@ def test_dynamic_squeeze():
     tvm_model = from_onnx(model, opset=13, keep_params_in_input=True)
     tvm_model["main"] = tvm_model["main"].without_attr("params")
 
+    A = T.dynamic("A", "int64")
+    B = T.dynamic("B", "int64")
+
     @I.ir_module
     class Expected:
         @R.function
         def main(
-            x: R.Tensor((1, "A", "B"), dtype="float32"),
+            x: R.Tensor((1, A, B), dtype="float32"),
             axes: R.Tensor((1,), dtype="int64"),
-        ) -> R.Tensor(("A", "B"), dtype="float32"):
-            A = T.int64()
-            B = T.int64()
+        ) -> R.Tensor((A, B), dtype="float32"):
             R.func_attr({"num_input": 1})
             with R.dataflow():
                 gv: R.Tensor((A, B), dtype="float32") = R.squeeze(x, axis=[0])
                 R.output(gv)
             return gv
 
-    tvm.ir.assert_structural_equal(tvm_model, Expected)
+    tvm_tirx.ir.assert_structural_equal(tvm_model, Expected)
 
 
 def test_squeeze_dynamic_axes_ir():
@@ -4550,6 +5830,10 @@ def test_squeeze_dynamic_axes_ir():
     model = helper.make_model(graph, producer_name="squeeze_dynamic_axes_ir_test")
     tvm_model = from_onnx(model, opset=13, keep_params_in_input=True)
 
+    squeeze_num_keep_dims = T.dynamic("squeeze_num_keep_dims", "int64")
+    squeeze_dim_0 = T.dynamic("squeeze_dim_0", "int64")
+    squeeze_dim_1 = T.dynamic("squeeze_dim_1", "int64")
+
     @I.ir_module
     class Expected:
         @R.function
@@ -4558,9 +5842,6 @@ def test_squeeze_dynamic_axes_ir():
             axes: R.Tensor((2,), dtype="int64"),
         ) -> R.Tensor(dtype="float32", ndim=2):
             R.func_attr({"num_input": 2})
-            squeeze_num_keep_dims = T.int64()
-            squeeze_dim_0 = T.int64()
-            squeeze_dim_1 = T.int64()
             with R.dataflow():
                 lv: R.Shape([1, 32, 1, 32]) = R.shape_of(x)
                 lv1: R.Tensor((2,), dtype="bool") = R.less(axes, R.const(0, "int64"))
@@ -4595,7 +5876,7 @@ def test_squeeze_dynamic_axes_ir():
                 R.output(gv)
             return gv
 
-    tvm.ir.assert_structural_equal(tvm_model, Expected)
+    tvm_tirx.ir.assert_structural_equal(tvm_model, Expected)
 
 
 def test_squeeze_dynamic_axes_rank_validation():
@@ -4643,17 +5924,17 @@ def test_dynamic_shape_squeeze(axis):
     tvm_model["main"] = tvm_model["main"].without_attr("params")
 
     # Use an ordinary symbolic Var for the dynamic shape binding.
-    a = tvm.tirx.Var("A", "int64")
+    a = T.dynamic("A", "int64")
     x = relax.Var("x", relax.TensorType([a], "float32"))
     axes = relax.Var("axes", relax.TensorType([1], "int64"))
-    gv = relax.Var("gv", tvm.ir.PrimType("int64"))
+    gv = relax.Var("gv", tvm_tirx.ir.PrimType("int64"))
     body = relax.SeqExpr([relax.DataflowBlock([relax.VarBinding(gv, a)])], gv)
     # Match the importer boundary, where BlockBuilder populates the SeqExpr result type.
     body = relax.BlockBuilder().normalize(body)
-    expected_func = relax.Function([x, axes], body, tvm.ir.PrimType("int64")).with_attrs(
+    expected_func = relax.Function([x, axes], body, tvm_tirx.ir.PrimType("int64")).with_attrs(
         {"num_input": 1, "global_symbol": "main"}
     )
-    tvm.ir.assert_structural_equal(tvm_model, tvm.IRModule({"main": expected_func}))
+    tvm_tirx.ir.assert_structural_equal(tvm_model, tvm_tirx.IRModule({"main": expected_func}))
 
 
 def test_const():
@@ -4685,7 +5966,88 @@ def test_const():
                 R.output(gv)
             return gv
 
-    tvm.ir.assert_structural_equal(tvm_model, Expected)
+    tvm_tirx.ir.assert_structural_equal(tvm_model, Expected)
+
+
+@pytest.mark.parametrize("opset", [13, 22])
+@pytest.mark.parametrize("symbolic", [False, True])
+@pytest.mark.parametrize("dtype", ["float16", "float32", "float64"])
+@pytest.mark.parametrize("axis", [0, 1, -1, None])
+@pytest.mark.parametrize("p", [1, 2, None])
+def test_lp_normalization(opset, symbolic, dtype, axis, p):
+    attrs = {}
+    if axis is not None:
+        attrs["axis"] = axis
+    if p is not None:
+        attrs["p"] = p
+    tensor_type = helper.np_dtype_to_tensor_dtype(np.dtype(dtype))
+    model = make_unary_model(
+        "LpNormalization",
+        ["N", "C", "W"] if symbolic else [2, 3, 4],
+        attrs=attrs,
+        input_dtype=tensor_type,
+        output_dtype=tensor_type,
+    )
+    model.ir_version = 8
+    model.opset_import[0].version = opset
+    onnx.checker.check_model(model, full_check=True)
+
+    values = (np.arange(24).reshape(2, 3, 4) % 7 - 3).astype(dtype)
+    values[0, 0, :] = 0
+    values[:, 0, 0] = 0
+    values[0, :, 0] = 0
+    if dtype == "float16":
+        values *= 256
+    reference_values = values.astype("float64")
+    norm = np.linalg.norm(
+        reference_values,
+        ord=2 if p is None else p,
+        axis=-1 if axis is None else axis,
+        keepdims=True,
+    )
+    expected = np.divide(
+        reference_values, norm, out=np.zeros_like(reference_values), where=norm != 0
+    ).astype(dtype)
+    actual = run_in_tvm(model, inputs={"x": values}, opset=opset).numpy()
+    assert actual.dtype == values.dtype
+    tolerance = 2e-3 if dtype == "float16" else 1e-6
+    tvm_tirx.testing.assert_allclose(actual, expected, rtol=tolerance, atol=1e-7)
+    # The CI ONNX Runtime supports the equivalent opset 13 kernel for these dtypes.
+    reference_model = ModelProto()
+    reference_model.CopyFrom(model)
+    reference_model.opset_import[0].version = 13
+    ort_output = onnxruntime.InferenceSession(
+        reference_model.SerializeToString(), providers=["CPUExecutionProvider"]
+    ).run(None, {"x": values})[0]
+    tvm_tirx.testing.assert_allclose(actual, ort_output, rtol=tolerance, atol=1e-7)
+
+
+@pytest.mark.parametrize("p", [0, 3])
+def test_lp_normalization_invalid_p(p):
+    model = make_unary_model("LpNormalization", [2, 3], attrs={"p": p})
+    model.opset_import[0].version = 13
+    with pytest.raises(ValueError, match="LpNormalization.*p.*1 or 2"):
+        from_onnx(model, opset=13)
+
+
+@pytest.mark.parametrize("p", [1, 2])
+def test_lp_normalization_bfloat16(p):
+    dtype = helper.tensor_dtype_to_np_dtype(TensorProto.BFLOAT16)
+    model = make_unary_model(
+        "LpNormalization",
+        [2, 3],
+        attrs={"p": p},
+        input_dtype=TensorProto.BFLOAT16,
+        output_dtype=TensorProto.BFLOAT16,
+    )
+    values = np.array([[1, -1, 0], [0, 0, 0]], dtype=dtype)
+    norm = np.linalg.norm(values.astype("float32"), ord=p, axis=-1, keepdims=True)
+    expected = (values.astype("float32") / np.where(norm == 0, 1, norm)).astype(dtype)
+    actual = run_in_tvm(model, inputs={"x": values}, opset=22).numpy()
+    assert actual.dtype == values.dtype
+    tvm_tirx.testing.assert_allclose(
+        actual.astype("float32"), expected.astype("float32"), rtol=1e-2, atol=1e-7
+    )
 
 
 def test_instance_norm():
@@ -4704,7 +6066,7 @@ def test_instance_norm():
 
         model = helper.make_model(graph, producer_name="instance_norm_test")
         tvm_model = from_onnx(model, keep_params_in_input=True)
-        tvm.ir.assert_structural_equal(tvm_model, expected)
+        tvm_tirx.ir.assert_structural_equal(tvm_model, expected)
 
     @I.ir_module
     class Expected4D:
@@ -4770,7 +6132,7 @@ def test_mean_variance_norm():
 
         model = helper.make_model(graph, producer_name="mean_variance_norm_test")
         tvm_model = from_onnx(model, keep_params_in_input=True)
-        tvm.ir.assert_structural_equal(tvm_model, expected)
+        tvm_tirx.ir.assert_structural_equal(tvm_model, expected)
 
     @I.ir_module
     class ExpectedDefaultAxes:
@@ -4930,6 +6292,171 @@ def test_layer_norm():
     from_onnx(model, opset=17, keep_params_in_input=True)
 
 
+def test_layer_norm_optional_outputs():
+    node = helper.make_node(
+        "LayerNormalization",
+        ["input", "scale", "bias"],
+        ["Y", "Mean", "InvStdDev"],
+        axis=-1,
+        epsilon=1e-5,
+    )
+    graph = helper.make_graph(
+        [node],
+        "layer_norm_optional_outputs_test",
+        inputs=[
+            helper.make_tensor_value_info("input", TensorProto.FLOAT, [2, 3, 4]),
+            helper.make_tensor_value_info("scale", TensorProto.FLOAT, [4]),
+            helper.make_tensor_value_info("bias", TensorProto.FLOAT, [4]),
+        ],
+        outputs=[
+            helper.make_tensor_value_info("Y", TensorProto.FLOAT, [2, 3, 4]),
+            helper.make_tensor_value_info("Mean", TensorProto.FLOAT, [2, 3, 1]),
+            helper.make_tensor_value_info("InvStdDev", TensorProto.FLOAT, [2, 3, 1]),
+        ],
+    )
+    model = helper.make_model(
+        graph,
+        producer_name="layer_norm_optional_outputs_test",
+        opset_imports=[helper.make_opsetid("", 17)],
+    )
+    check_correctness(
+        model,
+        inputs={
+            "input": np.arange(24, dtype="float32").reshape(2, 3, 4),
+            "scale": np.ones(4, dtype="float32"),
+            "bias": np.zeros(4, dtype="float32"),
+        },
+        opset=17,
+        check_dtypes=True,
+    )
+
+
+@pytest.mark.parametrize("dtype", ["float32", "float16"])
+@pytest.mark.parametrize("axis", [1, -2])
+@pytest.mark.parametrize(
+    "scale_shape, bias_shape",
+    [((4,), (4,)), ((1, 4), (4,)), ((4, 4), None), ((4, 4), (4, 4))],
+)
+@pytest.mark.parametrize("num_outputs", [1, 2, 3])
+def test_layer_norm_broadcast_parameters(dtype, axis, scale_shape, bias_shape, num_outputs):
+    tensor_type = TensorProto.FLOAT if dtype == "float32" else TensorProto.FLOAT16
+    input_names = ["input", "scale"]
+    input_infos = [
+        helper.make_tensor_value_info("input", tensor_type, [2, 4, 4]),
+        helper.make_tensor_value_info("scale", tensor_type, scale_shape),
+    ]
+    inputs = {
+        "input": np.linspace(-3.0, 5.0, 32).reshape(2, 4, 4).astype(dtype),
+        "scale": np.linspace(0.5, 1.5, int(np.prod(scale_shape)))
+        .reshape(scale_shape)
+        .astype(dtype),
+    }
+    if bias_shape is not None:
+        input_names.append("bias")
+        input_infos.append(helper.make_tensor_value_info("bias", tensor_type, bias_shape))
+        inputs["bias"] = (
+            np.linspace(-0.25, 0.25, int(np.prod(bias_shape))).reshape(bias_shape).astype(dtype)
+        )
+    output_infos = [
+        helper.make_tensor_value_info("Y", tensor_type, [2, 4, 4]),
+        helper.make_tensor_value_info("Mean", TensorProto.FLOAT, [2, 1, 1]),
+        helper.make_tensor_value_info("InvStdDev", TensorProto.FLOAT, [2, 1, 1]),
+    ][:num_outputs]
+    node = helper.make_node(
+        "LayerNormalization", input_names, [info.name for info in output_infos], axis=axis
+    )
+    model = helper.make_model(
+        helper.make_graph([node], "layer_norm_broadcast_parameters", input_infos, output_infos),
+        opset_imports=[helper.make_opsetid("", 17)],
+    )
+    # Some ONNX Runtime versions reject valid broadcasted scale and bias shapes.
+    x = inputs["input"].astype("float32")
+    axes = tuple(range(axis % x.ndim, x.ndim))
+    mean = np.mean(x, axis=axes, keepdims=True)
+    inv_std_dev = 1 / np.sqrt(np.var(x, axis=axes, keepdims=True) + np.float32(1e-5))
+    expected_y = ((x - mean) * inv_std_dev).astype(dtype) * inputs["scale"]
+    if bias_shape is not None:
+        expected_y += inputs["bias"]
+    expected = [expected_y, mean, inv_std_dev][:num_outputs]
+
+    actual = run_in_tvm(model, inputs=inputs, opset=17)
+    actual = [actual] if num_outputs == 1 else actual
+    assert len(actual) == num_outputs
+    tol = 1e-3 if dtype == "float16" else 1e-5
+    for value, reference in zip(actual, expected):
+        value = value.numpy()
+        assert value.dtype == reference.dtype
+        assert value.shape == reference.shape
+        np.testing.assert_allclose(value, reference, rtol=tol, atol=tol)
+
+
+@pytest.mark.parametrize("dtype", ["float32", "float16"])
+@pytest.mark.parametrize(
+    "outputs", [["Y"], ["Y", "", ""], ["Y", "Mean", ""], ["Y", "", "InvStdDev"]]
+)
+@pytest.mark.parametrize("in_subgraph", [False, True])
+def test_layer_norm_optional_output_names(dtype, outputs, in_subgraph):
+    tensor_type = TensorProto.FLOAT if dtype == "float32" else TensorProto.FLOAT16
+    input_infos = [
+        helper.make_tensor_value_info("input", tensor_type, [2, 4]),
+        helper.make_tensor_value_info("scale", tensor_type, [4]),
+    ]
+    output_infos = [
+        helper.make_tensor_value_info(
+            name,
+            tensor_type if name == "Y" else TensorProto.FLOAT,
+            [2, 4] if name == "Y" else [2, 1],
+        )
+        for name in outputs
+        if name
+    ]
+    node = helper.make_node("LayerNormalization", ["input", "scale"], outputs)
+    inputs = {
+        "input": np.array([[1, 2, 4, 8], [10000, 10016, 10032, 10048]], dtype=dtype),
+        "scale": np.array([0.5, 1.5, 2.0, 0.75], dtype=dtype),
+    }
+    if in_subgraph:
+        branch = helper.make_graph([node], "branch", [], output_infos)
+        node = helper.make_node(
+            "If",
+            ["cond"],
+            [info.name for info in output_infos],
+            then_branch=branch,
+            else_branch=branch,
+        )
+        input_infos.append(helper.make_tensor_value_info("cond", TensorProto.BOOL, []))
+        inputs["cond"] = np.array(True)
+    model = helper.make_model(
+        helper.make_graph([node], "layer_norm_optional_outputs", input_infos, output_infos),
+        opset_imports=[helper.make_opsetid("", 17)],
+    )
+    onnx.checker.check_model(model)
+    ops = collect_relax_call_ops(from_onnx(model)["main"])
+    if len(output_infos) == 1:
+        assert "relax.nn.layer_norm" in ops
+        assert "relax.mean" not in ops
+        assert "relax.rsqrt" not in ops
+
+    x = inputs["input"].astype("float32")
+    mean = np.mean(x, axis=-1, keepdims=True)
+    inv_std_dev = 1 / np.sqrt(np.var(x, axis=-1, keepdims=True) + np.float32(1e-5))
+    expected = {
+        "Y": ((x - mean) * inv_std_dev).astype(dtype) * inputs["scale"],
+        "Mean": mean,
+        "InvStdDev": inv_std_dev,
+    }
+    actual = run_in_tvm(model, inputs=inputs, opset=17)
+    actual = [actual] if len(output_infos) == 1 else actual
+    assert len(actual) == len(output_infos)
+    for value, info in zip(actual, output_infos):
+        value = value.numpy()
+        reference = expected[info.name]
+        assert value.dtype == reference.dtype
+        assert value.shape == reference.shape
+        tol = 1e-3 if reference.dtype == np.float16 else 1e-5
+        np.testing.assert_allclose(value, reference, rtol=tol, atol=tol)
+
+
 def test_layer_norm_with_nd_gamma_beta():
     layer_norm_node = helper.make_node(
         "LayerNormalization", ["input", "scale", "bias"], ["Y"], axis=1, epsilon=1e-12
@@ -5007,7 +6534,7 @@ def test_layer_norm_numerical_stability():
     tvm_output = run_in_tvm(model, inputs=inputs, ir_version=9, opset=17)
 
     assert np.isfinite(tvm_output.numpy()).all()
-    tvm.testing.assert_allclose(tvm_output.numpy(), expected)
+    tvm_tirx.testing.assert_allclose(tvm_output.numpy(), expected)
 
 
 def test_rms_norm():
@@ -5247,11 +6774,11 @@ def test_group_norm():
         )
         tvm_model = from_onnx(model, opset=opset, keep_params_in_input=True)
         tvm_model["main"] = tvm_model["main"].without_attr("params")
-        expected = tvm.IRModule(expected.functions)
+        expected = tvm_tirx.IRModule(expected.functions)
         for gv in expected.get_global_vars():
             if gv.name_hint != "main":
                 expected.update_func(gv, tvm_model[gv.name_hint])
-        tvm.ir.assert_structural_equal(tvm_model, expected)
+        tvm_tirx.ir.assert_structural_equal(tvm_model, expected)
 
     for input_shape, scale_shape, bias_shape, num_groups, opset, dtype, dtype_str, stash_type in [
         ([1, 4, 2, 2], [2], [2], 2, 18, TensorProto.FLOAT, "float32", 1),
@@ -5396,7 +6923,7 @@ def test_skiplayernormalization(dynamic):
                     R.output(gv)
                 return gv
 
-        tvm.ir.assert_structural_equal(tvm_model, Expected)
+        tvm_tirx.ir.assert_structural_equal(tvm_model, Expected)
 
     hidden_size = 384
     batch_size = 4
@@ -5475,7 +7002,7 @@ def test_embedlayernormalization():
 
         tvm_model = from_onnx(model, keep_params_in_input=True)
 
-        tvm.ir.assert_structural_equal(tvm_model, expected)
+        tvm_tirx.ir.assert_structural_equal(tvm_model, expected)
 
         # TODO(@anwang2009): onnxruntime v1.9.0 requires empty list for optional argument,
         # but v1.10.0+ requires None instead.
@@ -5675,7 +7202,7 @@ def test_local_response_norm():
                 R.output(gv)
             return gv
 
-    tvm.ir.assert_structural_equal(tvm_model, Expected)
+    tvm_tirx.ir.assert_structural_equal(tvm_model, Expected)
 
 
 COMPOSITE_REDUCE_FUNCS = [
@@ -5744,7 +7271,7 @@ def verify_composite_reduce_axes_attr_ir(
         opset_imports=[helper.make_opsetid("", opset)],
     )
     tvm_model = from_onnx(model, opset=opset, keep_params_in_input=True)
-    tvm.ir.assert_structural_equal(tvm_model, expected, map_free_vars=dynamic)
+    tvm_tirx.ir.assert_structural_equal(tvm_model, expected, map_free_vars=dynamic)
 
 
 def create_reduce_test_parameters_axes_attr():
@@ -5852,6 +7379,22 @@ def test_reduce_funcs_axes_attr_numerical(func, opset, dynamic, keepdims):
     )
 
 
+def test_reduce_sum_legacy_empty_axes():
+    node = helper.make_node("ReduceSum", ["x"], ["y"], keepdims=0)
+    node.attribute.append(helper.make_attribute("axes", [], attr_type=onnx.AttributeProto.INTS))
+    graph = helper.make_graph(
+        [node],
+        "reduce_sum_empty_axes",
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT, [2, 3])],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT, [])],
+    )
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 11)])
+    data = np.arange(6, dtype="float32").reshape(2, 3)
+    executable = relax.build(from_onnx(model), target="llvm")
+    vm = relax.VirtualMachine(executable, tvm_tirx.cpu())
+    np.testing.assert_array_equal(vm["main"](tvm_tirx.runtime.tensor(data)).numpy(), data.sum())
+
+
 def _make_reduce_expected_ir(
     func: str,
     input_shape: list[int],
@@ -5864,7 +7407,7 @@ def _make_reduce_expected_ir(
     def expected_input_shape(shape):
         if not dynamic:
             return tuple(shape)
-        return tuple(f"reduce_dim_{i}" for i in range(len(shape)))
+        return tuple(tirx.Var(f"reduce_dim_{i}", "int64") for i in range(len(shape)))
 
     axis = None if not axes else tuple(axes)
     parser_vars = {
@@ -5950,7 +7493,7 @@ def _make_reduce_expected_ir(
             "",
         ]
     )
-    return tvm.script.from_source(source, extra_vars=parser_vars)
+    return tvm_tirx.script.from_source(source, extra_vars=parser_vars)
 
 
 def test_composite_reduce_funcs_axes_attr_ir():
@@ -6040,7 +7583,7 @@ def verify_composite_reduce_axes_input_ir(
         assert len(tvm_model["main"].attrs["params"]) == 1
         tvm_model["main"] = tvm_model["main"].without_attr("params")
 
-    tvm.ir.assert_structural_equal(tvm_model, expected, map_free_vars=dynamic)
+    tvm_tirx.ir.assert_structural_equal(tvm_model, expected, map_free_vars=dynamic)
 
 
 @pytest.mark.parametrize("func, dynamic, opset", create_reduce_test_parameters_axes_input())
@@ -6207,7 +7750,7 @@ def test_expand():
 
         model = helper.make_model(graph, producer_name=name)
         tvm_model = from_onnx(model, keep_params_in_input=True)
-        tvm.ir.assert_structural_equal(tvm_model, expected)
+        tvm_tirx.ir.assert_structural_equal(tvm_model, expected)
 
     def _assert_expand_dynamic_shapeexpr_ir(name, input_shape, shape_input_shape, expected):
         shape_node = onnx.helper.make_node("Shape", inputs=["in_2"], outputs=["shape"])
@@ -6224,7 +7767,7 @@ def test_expand():
 
         model = helper.make_model(graph, producer_name=name)
         tvm_model = from_onnx(model, keep_params_in_input=True)
-        tvm.ir.assert_structural_equal(tvm_model, expected)
+        tvm_tirx.ir.assert_structural_equal(tvm_model, expected)
 
     @I.ir_module
     class ExpectedSameRank:
@@ -6258,14 +7801,15 @@ def test_expand():
                 R.output(gv)
             return gv
 
+    batch = T.dynamic("batch", "int64")
+
     @I.ir_module
     class ExpectedDynamicShape:
         @R.function
         def main(
             in_: R.Tensor((1, 32, 32), dtype="float32"),
-            in_2: R.Tensor(("batch", 32, 32), dtype="float32"),
-        ) -> R.Tensor(("batch", 32, 32), dtype="float32"):
-            batch = T.int64()
+            in_2: R.Tensor((batch, 32, 32), dtype="float32"),
+        ) -> R.Tensor((batch, 32, 32), dtype="float32"):
             R.func_attr({"num_input": 2})
             with R.dataflow():
                 gv: R.Tensor((batch, 32, 32), dtype="float32") = R.broadcast_to(
@@ -6403,6 +7947,35 @@ def test_expand_incompatible_broadcasting():
     _test_expand_valid_case()
 
 
+@pytest.mark.parametrize(
+    "attribute,value,dtype,tensor_type",
+    [
+        ("value_float", 2.0, "float32", TensorProto.FLOAT),
+        ("value_floats", [2.0, 3.0], "float32", TensorProto.FLOAT),
+        ("value_int", 2, "int64", TensorProto.INT64),
+        ("value_ints", [2, 3], "int64", TensorProto.INT64),
+        ("value_floats", [], "float32", TensorProto.FLOAT),
+        ("value_ints", [], "int64", TensorProto.INT64),
+    ],
+)
+def test_constant_value_attributes(attribute, value, dtype, tensor_type):
+    expected = np.asarray(value, dtype=dtype)
+    if value == []:
+        attr_type = onnx.AttributeProto.FLOATS if dtype == "float32" else onnx.AttributeProto.INTS
+        node = helper.make_node("Constant", [], ["output"])
+        node.attribute.append(helper.make_attribute(attribute, value, attr_type=attr_type))
+    else:
+        node = helper.make_node("Constant", [], ["output"], **{attribute: value})
+    graph = helper.make_graph(
+        [node],
+        "constant_value_attribute",
+        inputs=[],
+        outputs=[helper.make_tensor_value_info("output", tensor_type, list(expected.shape))],
+    )
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 13)])
+    check_correctness(model, opset=13, check_dtypes=True)
+
+
 # TODO(jwfromm) Current approach to dynamic expand is technically not well formed. Reenable once fixed.
 @pytest.mark.skip("Produces ill-formed IR")
 def test_constantofshape():
@@ -6473,7 +8046,7 @@ def test_constantofshape_default_value():
                 R.output(gv)
             return gv
 
-    tvm.ir.assert_structural_equal(tvm_model, Expected)
+    tvm_tirx.ir.assert_structural_equal(tvm_model, Expected)
 
 
 def test_constantofshape_initializer_shape_with_keep_params_in_input():
@@ -6538,7 +8111,7 @@ def test_slice():
         model = helper.make_model(graph, producer_name="slice_test")
         tvm_model = from_onnx(model, keep_params_in_input=True)
         tvm_model["main"] = tvm_model["main"].without_attr("params")
-        tvm.ir.assert_structural_equal(tvm_model, expected)
+        tvm_tirx.ir.assert_structural_equal(tvm_model, expected)
 
     @I.ir_module
     class ExpectedSliceAxesAndSteps:
@@ -6733,7 +8306,7 @@ def test_slice_dynamic_inputs_ir():
                 R.output(gv)
             return gv
 
-    tvm.ir.assert_structural_equal(tvm_model, Expected)
+    tvm_tirx.ir.assert_structural_equal(tvm_model, Expected)
 
 
 def test_slice_dynamic_inputs_length_validation():
@@ -6834,7 +8407,7 @@ def test_slice_dynamic_shape():
         tvm_model = from_onnx(model, keep_params_in_input=True)
         assert len(tvm_model["main"].attrs["params"]) == 3
         tvm_model["main"] = tvm_model["main"].without_attr("params")
-        tvm.ir.assert_structural_equal(tvm_model, expected)
+        tvm_tirx.ir.assert_structural_equal(tvm_model, expected)
 
     @I.ir_module
     class ExpectedShapeSlice0:
@@ -6851,67 +8424,71 @@ def test_slice_dynamic_shape():
                 R.output(gv)
             return gv
 
+    A = T.dynamic("A", "int64")
+
     @I.ir_module
     class ExpectedShapeSlice1:
         @R.function
         def main(
-            x: R.Tensor(("A", 10, 5), dtype="float32"),
+            x: R.Tensor((A, 10, 5), dtype="float32"),
             starts: R.Tensor((1,), dtype="int64"),
             ends: R.Tensor((1,), dtype="int64"),
             axes: R.Tensor((1,), dtype="int64"),
         ) -> R.Shape(ndim=2):
-            A = T.int64()
             R.func_attr({"num_input": 1})
             with R.dataflow():
                 gv: R.Shape([A, 10]) = R.shape([A, 10])
                 R.output(gv)
             return gv
 
+    A = T.dynamic("A", "int64")
+    B = T.dynamic("B", "int64")
+
     @I.ir_module
     class ExpectedShapeSlice2:
         @R.function
         def main(
-            x: R.Tensor(("A", "B", 5), dtype="float32"),
+            x: R.Tensor((A, B, 5), dtype="float32"),
             starts: R.Tensor((1,), dtype="int64"),
             ends: R.Tensor((1,), dtype="int64"),
             axes: R.Tensor((1,), dtype="int64"),
         ) -> R.Shape(ndim=2):
-            A = T.int64()
-            B = T.int64()
             R.func_attr({"num_input": 1})
             with R.dataflow():
                 gv: R.Shape([A, B]) = R.shape([A, B])
                 R.output(gv)
             return gv
 
+    C = T.dynamic("C", "int64")
+
     @I.ir_module
     class ExpectedShapeSlice3:
         @R.function
         def main(
-            x: R.Tensor((20, 10, "C"), dtype="float32"),
+            x: R.Tensor((20, 10, C), dtype="float32"),
             starts: R.Tensor((1,), dtype="int64"),
             ends: R.Tensor((1,), dtype="int64"),
             axes: R.Tensor((1,), dtype="int64"),
         ) -> R.Tensor((2,), dtype="int64"):
-            C = T.int64()
             R.func_attr({"num_input": 1})
             with R.dataflow():
                 gv: R.Tensor((2,), dtype="int64") = R.const([20, 10], "int64")
                 R.output(gv)
             return gv
 
+    A = T.dynamic("A", "int64")
+    B = T.dynamic("B", "int64")
+    C = T.dynamic("C", "int64")
+
     @I.ir_module
     class ExpectedShapeSlice4:
         @R.function
         def main(
-            x: R.Tensor(("A", "B", "C"), dtype="float32"),
+            x: R.Tensor((A, B, C), dtype="float32"),
             starts: R.Tensor((1,), dtype="int64"),
             ends: R.Tensor((1,), dtype="int64"),
             axes: R.Tensor((1,), dtype="int64"),
         ) -> R.Shape(ndim=2):
-            A = T.int64()
-            B = T.int64()
-            C = T.int64()
             R.func_attr({"num_input": 1})
             with R.dataflow():
                 gv: R.Shape([A, B]) = R.shape([A, B])
@@ -6933,67 +8510,71 @@ def test_slice_dynamic_shape():
                 R.output(gv)
             return gv
 
+    A = T.dynamic("A", "int64")
+
     @I.ir_module
     class ExpectedShapeSlice6:
         @R.function
         def main(
-            x: R.Tensor(("A", 10, 5), dtype="float32"),
+            x: R.Tensor((A, 10, 5), dtype="float32"),
             starts: R.Tensor((1,), dtype="int64"),
             ends: R.Tensor((1,), dtype="int64"),
             axes: R.Tensor((1,), dtype="int64"),
         ) -> R.Tensor((1,), dtype="int64"):
-            A = T.int64()
             R.func_attr({"num_input": 1})
             with R.dataflow():
                 gv: R.Tensor((1,), dtype="int64") = R.const([10], "int64")
                 R.output(gv)
             return gv
 
+    A = T.dynamic("A", "int64")
+    B = T.dynamic("B", "int64")
+
     @I.ir_module
     class ExpectedShapeSlice7:
         @R.function
         def main(
-            x: R.Tensor(("A", "B", 5), dtype="float32"),
+            x: R.Tensor((A, B, 5), dtype="float32"),
             starts: R.Tensor((1,), dtype="int64"),
             ends: R.Tensor((1,), dtype="int64"),
             axes: R.Tensor((1,), dtype="int64"),
         ) -> R.Shape(ndim=1):
-            A = T.int64()
-            B = T.int64()
             R.func_attr({"num_input": 1})
             with R.dataflow():
                 gv: R.Shape([B]) = R.shape([B])
                 R.output(gv)
             return gv
 
+    C = T.dynamic("C", "int64")
+
     @I.ir_module
     class ExpectedShapeSlice8:
         @R.function
         def main(
-            x: R.Tensor((20, 10, "C"), dtype="float32"),
+            x: R.Tensor((20, 10, C), dtype="float32"),
             starts: R.Tensor((1,), dtype="int64"),
             ends: R.Tensor((1,), dtype="int64"),
             axes: R.Tensor((1,), dtype="int64"),
         ) -> R.Tensor((1,), dtype="int64"):
-            C = T.int64()
             R.func_attr({"num_input": 1})
             with R.dataflow():
                 gv: R.Tensor((1,), dtype="int64") = R.const([10], "int64")
                 R.output(gv)
             return gv
 
+    A = T.dynamic("A", "int64")
+    B = T.dynamic("B", "int64")
+    C = T.dynamic("C", "int64")
+
     @I.ir_module
     class ExpectedShapeSlice9:
         @R.function
         def main(
-            x: R.Tensor(("A", "B", "C"), dtype="float32"),
+            x: R.Tensor((A, B, C), dtype="float32"),
             starts: R.Tensor((1,), dtype="int64"),
             ends: R.Tensor((1,), dtype="int64"),
             axes: R.Tensor((1,), dtype="int64"),
         ) -> R.Shape(ndim=1):
-            A = T.int64()
-            B = T.int64()
-            C = T.int64()
             R.func_attr({"num_input": 1})
             with R.dataflow():
                 gv: R.Shape([B]) = R.shape([B])
@@ -7015,67 +8596,71 @@ def test_slice_dynamic_shape():
                 R.output(gv)
             return gv
 
+    A = T.dynamic("A", "int64")
+
     @I.ir_module
     class ExpectedShapeSlice11:
         @R.function
         def main(
-            x: R.Tensor(("A", 10, 5), dtype="float32"),
+            x: R.Tensor((A, 10, 5), dtype="float32"),
             starts: R.Tensor((1,), dtype="int64"),
             ends: R.Tensor((1,), dtype="int64"),
             axes: R.Tensor((1,), dtype="int64"),
         ) -> R.Tensor((2,), dtype="int64"):
-            A = T.int64()
             R.func_attr({"num_input": 1})
             with R.dataflow():
                 gv: R.Tensor((2,), dtype="int64") = R.const([10, 5], "int64")
                 R.output(gv)
             return gv
 
+    A = T.dynamic("A", "int64")
+    B = T.dynamic("B", "int64")
+
     @I.ir_module
     class ExpectedShapeSlice12:
         @R.function
         def main(
-            x: R.Tensor(("A", "B", 5), dtype="float32"),
+            x: R.Tensor((A, B, 5), dtype="float32"),
             starts: R.Tensor((1,), dtype="int64"),
             ends: R.Tensor((1,), dtype="int64"),
             axes: R.Tensor((1,), dtype="int64"),
         ) -> R.Shape(ndim=2):
-            A = T.int64()
-            B = T.int64()
             R.func_attr({"num_input": 1})
             with R.dataflow():
                 gv: R.Shape([B, 5]) = R.shape([B, 5])
                 R.output(gv)
             return gv
 
+    C = T.dynamic("C", "int64")
+
     @I.ir_module
     class ExpectedShapeSlice13:
         @R.function
         def main(
-            x: R.Tensor((20, 10, "C"), dtype="float32"),
+            x: R.Tensor((20, 10, C), dtype="float32"),
             starts: R.Tensor((1,), dtype="int64"),
             ends: R.Tensor((1,), dtype="int64"),
             axes: R.Tensor((1,), dtype="int64"),
         ) -> R.Shape(ndim=2):
-            C = T.int64()
             R.func_attr({"num_input": 1})
             with R.dataflow():
                 gv: R.Shape([10, C]) = R.shape([10, C])
                 R.output(gv)
             return gv
 
+    A = T.dynamic("A", "int64")
+    B = T.dynamic("B", "int64")
+    C = T.dynamic("C", "int64")
+
     @I.ir_module
     class ExpectedShapeSlice14:
         @R.function
         def main(
-            x: R.Tensor(("A", "B", "C"), dtype="float32"),
+            x: R.Tensor((A, B, C), dtype="float32"),
             starts: R.Tensor((1,), dtype="int64"),
             ends: R.Tensor((1,), dtype="int64"),
             axes: R.Tensor((1,), dtype="int64"),
         ) -> R.Shape(ndim=2):
-            A = T.int64()
-            B = T.int64()
-            C = T.int64()
             R.func_attr({"num_input": 1})
             with R.dataflow():
                 gv: R.Shape([B, C]) = R.shape([B, C])
@@ -7212,7 +8797,7 @@ def test_attention(dynamic):
                     R.output(gv)
                 return gv
 
-        tvm.ir.assert_structural_equal(tvm_model, ExpectedAttention)
+        tvm_tirx.ir.assert_structural_equal(tvm_model, ExpectedAttention)
         # "present" output should be nullptr when the "past" input isn't included,
         # but ort requires an output shape to be specified?
         # verify_with_ort_with_inputs(
@@ -7285,8 +8870,10 @@ def _make_pad_expected_ir(input_shape, pads, mode="constant", value=0.0, opset=1
 
         @I.ir_module
         class ExpectedPadConstantWithInputs:
-            @T.prim_func(private=True, s_tir=True)
-            def pad(input: T.handle, PadInput: T.handle):
+            @Ts.function(private=True)
+            def pad(
+                input: T.Tensor(input_shape, "float32"), PadInput: T.Tensor(out_shape, "float32")
+            ):
                 T.evaluate(0)
 
             @R.function
@@ -7301,7 +8888,7 @@ def _make_pad_expected_ir(input_shape, pads, mode="constant", value=0.0, opset=1
                     lv = R.call_tir(
                         cls.pad,
                         (input,),
-                        out_ty=R.Tensor(out_shape, dtype="float32"),
+                        ty_args=[R.Tensor(out_shape, dtype="float32")],
                     )
                     gv: R.Tensor(out_shape, dtype="float32") = lv
                     R.output(gv)
@@ -7313,8 +8900,10 @@ def _make_pad_expected_ir(input_shape, pads, mode="constant", value=0.0, opset=1
 
         @I.ir_module
         class ExpectedPadConstantAttrs:
-            @T.prim_func(private=True, s_tir=True)
-            def pad(input: T.handle, PadInput: T.handle):
+            @Ts.function(private=True)
+            def pad(
+                input: T.Tensor(input_shape, "float32"), PadInput: T.Tensor(out_shape, "float32")
+            ):
                 T.evaluate(0)
 
             @R.function
@@ -7327,7 +8916,7 @@ def _make_pad_expected_ir(input_shape, pads, mode="constant", value=0.0, opset=1
                     lv = R.call_tir(
                         cls.pad,
                         (input,),
-                        out_ty=R.Tensor(out_shape, dtype="float32"),
+                        ty_args=[R.Tensor(out_shape, dtype="float32")],
                     )
                     gv: R.Tensor(out_shape, dtype="float32") = lv
                     R.output(gv)
@@ -7339,8 +8928,11 @@ def _make_pad_expected_ir(input_shape, pads, mode="constant", value=0.0, opset=1
 
         @I.ir_module
         class ExpectedPadReflectWithInputs:
-            @T.prim_func(private=True, s_tir=True)
-            def mirror_pad(input: T.handle, MirrorPadInput: T.handle):
+            @Ts.function(private=True)
+            def mirror_pad(
+                input: T.Tensor(input_shape, "float32"),
+                MirrorPadInput: T.Tensor(out_shape, "float32"),
+            ):
                 T.evaluate(0)
 
             @R.function
@@ -7354,7 +8946,7 @@ def _make_pad_expected_ir(input_shape, pads, mode="constant", value=0.0, opset=1
                     lv = R.call_tir(
                         cls.mirror_pad,
                         (input,),
-                        out_ty=R.Tensor(out_shape, dtype="float32"),
+                        ty_args=[R.Tensor(out_shape, dtype="float32")],
                     )
                     gv: R.Tensor(out_shape, dtype="float32") = lv
                     R.output(gv)
@@ -7366,8 +8958,11 @@ def _make_pad_expected_ir(input_shape, pads, mode="constant", value=0.0, opset=1
 
         @I.ir_module
         class ExpectedPadReflectAttrs:
-            @T.prim_func(private=True, s_tir=True)
-            def mirror_pad(input: T.handle, MirrorPadInput: T.handle):
+            @Ts.function(private=True)
+            def mirror_pad(
+                input: T.Tensor(input_shape, "float32"),
+                MirrorPadInput: T.Tensor(out_shape, "float32"),
+            ):
                 T.evaluate(0)
 
             @R.function
@@ -7380,7 +8975,7 @@ def _make_pad_expected_ir(input_shape, pads, mode="constant", value=0.0, opset=1
                     lv = R.call_tir(
                         cls.mirror_pad,
                         (input,),
-                        out_ty=R.Tensor(out_shape, dtype="float32"),
+                        ty_args=[R.Tensor(out_shape, dtype="float32")],
                     )
                     gv: R.Tensor(out_shape, dtype="float32") = lv
                     R.output(gv)
@@ -7392,8 +8987,11 @@ def _make_pad_expected_ir(input_shape, pads, mode="constant", value=0.0, opset=1
 
         @I.ir_module
         class ExpectedPadEdgeWithInputs:
-            @T.prim_func(private=True, s_tir=True)
-            def replicate_pad(input: T.handle, ReplicatePadInput: T.handle):
+            @Ts.function(private=True)
+            def replicate_pad(
+                input: T.Tensor(input_shape, "float32"),
+                ReplicatePadInput: T.Tensor(out_shape, "float32"),
+            ):
                 T.evaluate(0)
 
             @R.function
@@ -7407,7 +9005,7 @@ def _make_pad_expected_ir(input_shape, pads, mode="constant", value=0.0, opset=1
                     lv = R.call_tir(
                         cls.replicate_pad,
                         (input,),
-                        out_ty=R.Tensor(out_shape, dtype="float32"),
+                        ty_args=[R.Tensor(out_shape, dtype="float32")],
                     )
                     gv: R.Tensor(out_shape, dtype="float32") = lv
                     R.output(gv)
@@ -7419,8 +9017,11 @@ def _make_pad_expected_ir(input_shape, pads, mode="constant", value=0.0, opset=1
 
         @I.ir_module
         class ExpectedPadEdgeAttrs:
-            @T.prim_func(private=True, s_tir=True)
-            def replicate_pad(input: T.handle, ReplicatePadInput: T.handle):
+            @Ts.function(private=True)
+            def replicate_pad(
+                input: T.Tensor(input_shape, "float32"),
+                ReplicatePadInput: T.Tensor(out_shape, "float32"),
+            ):
                 T.evaluate(0)
 
             @R.function
@@ -7433,7 +9034,7 @@ def _make_pad_expected_ir(input_shape, pads, mode="constant", value=0.0, opset=1
                     lv = R.call_tir(
                         cls.replicate_pad,
                         (input,),
-                        out_ty=R.Tensor(out_shape, dtype="float32"),
+                        ty_args=[R.Tensor(out_shape, dtype="float32")],
                     )
                     gv: R.Tensor(out_shape, dtype="float32") = lv
                     R.output(gv)
@@ -7446,8 +9047,11 @@ def _make_pad_expected_ir(input_shape, pads, mode="constant", value=0.0, opset=1
 
             @I.ir_module
             class ExpectedPadWrapWithInputs:
-                @T.prim_func(private=True, s_tir=True)
-                def circular_pad(input: T.handle, CircularPadInput: T.handle):
+                @Ts.function(private=True)
+                def circular_pad(
+                    input: T.Tensor(input_shape, "float32"),
+                    CircularPadInput: T.Tensor(out_shape, "float32"),
+                ):
                     T.evaluate(0)
 
                 @R.function
@@ -7461,7 +9065,7 @@ def _make_pad_expected_ir(input_shape, pads, mode="constant", value=0.0, opset=1
                         lv = R.call_tir(
                             cls.circular_pad,
                             (input,),
-                            out_ty=R.Tensor(out_shape, dtype="float32"),
+                            ty_args=[R.Tensor(out_shape, dtype="float32")],
                         )
                         gv: R.Tensor(out_shape, dtype="float32") = lv
                         R.output(gv)
@@ -7471,8 +9075,11 @@ def _make_pad_expected_ir(input_shape, pads, mode="constant", value=0.0, opset=1
 
         @I.ir_module
         class ExpectedPadWrapWithAxes:
-            @T.prim_func(private=True, s_tir=True)
-            def circular_pad(input: T.handle, CircularPadInput: T.handle):
+            @Ts.function(private=True)
+            def circular_pad(
+                input: T.Tensor(input_shape, "float32"),
+                CircularPadInput: T.Tensor(out_shape, "float32"),
+            ):
                 T.evaluate(0)
 
             @R.function
@@ -7487,7 +9094,7 @@ def _make_pad_expected_ir(input_shape, pads, mode="constant", value=0.0, opset=1
                     lv = R.call_tir(
                         cls.circular_pad,
                         (input,),
-                        out_ty=R.Tensor(out_shape, dtype="float32"),
+                        ty_args=[R.Tensor(out_shape, dtype="float32")],
                     )
                     gv: R.Tensor(out_shape, dtype="float32") = lv
                     R.output(gv)
@@ -7573,11 +9180,11 @@ def test_pad(dynamic):
         model.opset_import[0].version = opset
         tvm_model = from_onnx(model, opset=opset, keep_params_in_input=True)
         tvm_model["main"] = tvm_model["main"].without_attr("params")
-        expected = tvm.IRModule(expected.functions)
+        expected = tvm_tirx.IRModule(expected.functions)
         for gv in expected.get_global_vars():
             if gv.name_hint != "main":
                 expected.update_func(gv, tvm_model[gv.name_hint])
-        tvm.ir.assert_structural_equal(tvm_model, expected)
+        tvm_tirx.ir.assert_structural_equal(tvm_model, expected)
 
     for input_shape, pads, mode, value, opset, axes in [
         ((2, 2), [0, 1, 0, 0], "constant", 0.0, 14, None),
@@ -7601,6 +9208,47 @@ def test_pad(dynamic):
             opset,
             axes,
         )
+
+
+def test_pad_opset18_axes():
+    """Pad-18 introduced the optional axes input but not mode="wrap" (Pad-19 only).
+    opset-18 axes must lower correctly for constant/reflect/edge modes (matching
+    onnxruntime), and mode="wrap" must be rejected for opset 18."""
+
+    def make_model(input_shape, pads, axes, mode, opset=18):
+        node_inputs = ["x", "pads"]
+        initializer = [
+            helper.make_tensor("pads", TensorProto.INT64, (len(pads),), pads),
+        ]
+        if axes is not None:
+            node_inputs += ["", "axes"]
+            initializer.append(helper.make_tensor("axes", TensorProto.INT64, (len(axes),), axes))
+        node = helper.make_node("Pad", inputs=node_inputs, outputs=["y"], mode=mode)
+        graph = helper.make_graph(
+            [node],
+            "pad_opset18_axes",
+            inputs=[helper.make_tensor_value_info("x", TensorProto.FLOAT, list(input_shape))],
+            initializer=initializer,
+            outputs=[helper.make_tensor_value_info("y", TensorProto.FLOAT, None)],
+        )
+        return helper.make_model(graph, opset_imports=[helper.make_opsetid("", opset)])
+
+    # opset-18 axes work for constant/reflect/edge modes.
+    for shape, pads, axes, mode in [
+        ((1, 3, 4), [1, 2], [1], "constant"),
+        ((1, 3, 4), [1, 2], [1], "reflect"),
+        ((1, 3, 4), [2, 1], [2], "edge"),
+        ((2, 3, 4), [0, 1, 0, 1], [0, 2], "reflect"),
+        ((1, 3, 4), [1, 2], [-1], "reflect"),
+    ]:
+        model = make_model(shape, pads, axes, mode, opset=18)
+        inputs = {"x": np.arange(np.prod(shape), dtype="float32").reshape(shape) + 1.0}
+        check_correctness(model, inputs=inputs, opset=18)
+
+    # mode="wrap" was only added in Pad-19 and must be rejected for opset 18.
+    model = make_model((1, 3, 4), [2, 2], [2], "wrap", opset=18)
+    with pytest.raises(AttributeError):
+        from_onnx(model, opset=18, keep_params_in_input=True)
 
 
 @pytest.mark.parametrize("dynamic", [True, False])
@@ -7656,11 +9304,11 @@ def test_pad_v2(dynamic):
         model = helper.make_model(graph, producer_name="pad_test")
         model.opset_import[0].version = 10
         tvm_model = from_onnx(model, opset=10, keep_params_in_input=True)
-        expected = tvm.IRModule(expected.functions)
+        expected = tvm_tirx.IRModule(expected.functions)
         for gv in expected.get_global_vars():
             if gv.name_hint != "main":
                 expected.update_func(gv, tvm_model[gv.name_hint])
-        tvm.ir.assert_structural_equal(tvm_model, expected)
+        tvm_tirx.ir.assert_structural_equal(tvm_model, expected)
 
     for input_shape, pads, mode, value in [
         ((2, 2), [0, 1, 0, 0], "constant", 0.0),
@@ -7749,7 +9397,7 @@ def test_split():
         )
         model = helper.make_model(graph, producer_name="split_test")
         tvm_model = from_onnx(model, opset=opset, keep_params_in_input=True)
-        tvm.ir.assert_structural_equal(tvm_model, expected)
+        tvm_tirx.ir.assert_structural_equal(tvm_model, expected)
 
     def make_expected(fp_arith, dynamic, indata_shape, outdata_shapes, split, axis, pass_split):
         def shape_tuple(shape):
@@ -7761,7 +9409,7 @@ def test_split():
             shape = shape_tuple(shape)
             if not dynamic:
                 return shape
-            return tuple(f"split_input_dim_{i}" for i in range(len(shape)))
+            return tuple(tirx.Var(f"split_input_dim_{i}", "int64") for i in range(len(shape)))
 
         dtype = np.dtype(fp_arith).name
         input_shape = expected_input_shape(indata_shape)
@@ -7900,7 +9548,7 @@ def test_split_initializer_with_params_in_input():
                 R.output(gv)
             return gv
 
-    tvm.ir.assert_structural_equal(tvm_model, Expected)
+    tvm_tirx.ir.assert_structural_equal(tvm_model, Expected)
 
 
 def test_tile():
@@ -7931,56 +9579,72 @@ def test_tile():
         tvm_model = from_onnx(model, keep_params_in_input=True)
         assert len(tvm_model["main"].attrs["params"]) == 1
         tvm_model["main"] = tvm_model["main"].without_attr("params")
-        expected = tvm.IRModule(expected.functions)
+        expected = tvm_tirx.IRModule(expected.functions)
         expected.update_func(expected.get_global_var("tile"), tvm_model["tile"])
-        tvm.ir.assert_structural_equal(tvm_model, expected)
+        tvm_tirx.ir.assert_structural_equal(tvm_model, expected)
+
+    tile_input_dim_0 = T.dynamic("tile_input_dim_0", "int64")
+    tile_input_dim_1 = T.dynamic("tile_input_dim_1", "int64")
+    tile_input_dim_2 = T.dynamic("tile_input_dim_2", "int64")
+    tile_input_dim_3 = T.dynamic("tile_input_dim_3", "int64")
 
     @I.ir_module
     class ExpectedTileDynamicInput:
-        @T.prim_func(private=True, s_tir=True)
-        def tile(input: T.handle, T_tile: T.handle):
+        @Ts.function(private=True)
+        def tile(
+            input: T.Tensor(
+                (tile_input_dim_0, tile_input_dim_1, tile_input_dim_2, tile_input_dim_3), "float32"
+            ),
+            T_tile: T.Tensor(
+                (
+                    tile_input_dim_0 * 2,
+                    tile_input_dim_1,
+                    tile_input_dim_2 * 3,
+                    tile_input_dim_3 * 2,
+                ),
+                "float32",
+            ),
+        ):
             T.evaluate(0)
 
         @R.function
         def main(
             input: R.Tensor(
                 (
-                    "tile_input_dim_0",
-                    "tile_input_dim_1",
-                    "tile_input_dim_2",
-                    "tile_input_dim_3",
+                    tile_input_dim_0,
+                    tile_input_dim_1,
+                    tile_input_dim_2,
+                    tile_input_dim_3,
                 ),
                 dtype="float32",
             ),
             repeats: R.Tensor((4,), dtype="int64"),
         ) -> R.Tensor(
             (
-                "tile_input_dim_0 * 2",
-                "tile_input_dim_1",
-                "tile_input_dim_2 * 3",
-                "tile_input_dim_3 * 2",
+                tile_input_dim_0 * 2,
+                tile_input_dim_1,
+                tile_input_dim_2 * 3,
+                tile_input_dim_3 * 2,
             ),
             dtype="float32",
         ):
-            tile_input_dim_0 = T.int64()
-            tile_input_dim_1 = T.int64()
-            tile_input_dim_2 = T.int64()
-            tile_input_dim_3 = T.int64()
             R.func_attr({"num_input": 1})
             cls = ExpectedTileDynamicInput
             with R.dataflow():
                 lv = R.call_tir(
                     cls.tile,
                     (input,),
-                    out_ty=R.Tensor(
-                        (
-                            tile_input_dim_0 * 2,
-                            tile_input_dim_1,
-                            tile_input_dim_2 * 3,
-                            tile_input_dim_3 * 2,
-                        ),
-                        dtype="float32",
-                    ),
+                    ty_args=[
+                        R.Tensor(
+                            (
+                                tile_input_dim_0 * 2,
+                                tile_input_dim_1,
+                                tile_input_dim_2 * 3,
+                                tile_input_dim_3 * 2,
+                            ),
+                            dtype="float32",
+                        )
+                    ],
                 )
                 gv: R.Tensor(
                     (
@@ -7996,8 +9660,10 @@ def test_tile():
 
     @I.ir_module
     class ExpectedTileStaticInput:
-        @T.prim_func(private=True, s_tir=True)
-        def tile(input: T.handle, T_tile: T.handle):
+        @Ts.function(private=True)
+        def tile(
+            input: T.Tensor((2, 3, 4, 5), "float32"), T_tile: T.Tensor((4, 3, 12, 10), "float32")
+        ):
             T.evaluate(0)
 
         @R.function
@@ -8011,7 +9677,7 @@ def test_tile():
                 lv = R.call_tir(
                     cls.tile,
                     (input,),
-                    out_ty=R.Tensor((4, 3, 12, 10), dtype="float32"),
+                    ty_args=[R.Tensor((4, 3, 12, 10), dtype="float32")],
                 )
                 gv: R.Tensor((4, 3, 12, 10), dtype="float32") = lv
                 R.output(gv)
@@ -8048,22 +9714,29 @@ def test_tile_dynamic_repeats():
         )
 
         tvm_model = from_onnx(model, opset=13, keep_params_in_input=True)
-        expected = tvm.IRModule(expected.functions)
+        expected = tvm_tirx.IRModule(expected.functions)
         expected.update_func(expected.get_global_var("dyn_tile"), tvm_model["dyn_tile"])
-        tvm.ir.assert_structural_equal(tvm_model, expected)
+        tvm_tirx.ir.assert_structural_equal(tvm_model, expected)
 
     def make_expected(dynamic_input, in_shape):
         rank = len(in_shape)
         input_shape = (
-            tuple(f"tile_data_dim_{i}" for i in range(rank)) if dynamic_input else tuple(in_shape)
+            tuple(tirx.Var(f"tile_data_dim_{i}", "int64") for i in range(rank))
+            if dynamic_input
+            else tuple(in_shape)
         )
 
         if rank == 2:
+            tile_dim_0 = T.dynamic("tile_dim_0", "int64")
+            tile_dim_1 = T.dynamic("tile_dim_1", "int64")
 
             @I.ir_module
             class ExpectedTileRank2:
-                @T.prim_func(private=True, s_tir=True)
-                def dyn_tile(input: T.handle, var_T_tile: T.handle):
+                @Ts.function(private=True)
+                def dyn_tile(
+                    input: T.Tensor(input_shape, "float32"),
+                    var_T_tile: T.Tensor((tile_dim_0, tile_dim_1), "float32"),
+                ):
                     T.evaluate(0)
 
                 @R.function
@@ -8071,8 +9744,6 @@ def test_tile_dynamic_repeats():
                     input: R.Tensor(input_shape, dtype="float32"),
                     repeats: R.Tensor((2,), dtype="int64"),
                 ) -> R.Tensor(dtype="float32", ndim=2):
-                    tile_dim_0 = T.int64()
-                    tile_dim_1 = T.int64()
                     R.func_attr({"num_input": 2})
                     cls = ExpectedTileRank2
                     with R.dataflow():
@@ -8085,7 +9756,7 @@ def test_tile_dynamic_repeats():
                         lv4 = R.call_tir(
                             cls.dyn_tile,
                             (input,),
-                            out_ty=R.Tensor((tile_dim_0, tile_dim_1), dtype="float32"),
+                            ty_args=[R.Tensor((tile_dim_0, tile_dim_1), dtype="float32")],
                         )
                         gv: R.Tensor((tile_dim_0, tile_dim_1), dtype="float32") = lv4
                         R.output(gv)
@@ -8094,11 +9765,17 @@ def test_tile_dynamic_repeats():
             return ExpectedTileRank2
 
         if rank == 3:
+            tile_dim_0 = T.dynamic("tile_dim_0", "int64")
+            tile_dim_1 = T.dynamic("tile_dim_1", "int64")
+            tile_dim_2 = T.dynamic("tile_dim_2", "int64")
 
             @I.ir_module
             class ExpectedTileRank3:
-                @T.prim_func(private=True, s_tir=True)
-                def dyn_tile(input: T.handle, var_T_tile: T.handle):
+                @Ts.function(private=True)
+                def dyn_tile(
+                    input: T.Tensor(input_shape, "float32"),
+                    var_T_tile: T.Tensor((tile_dim_0, tile_dim_1, tile_dim_2), "float32"),
+                ):
                     T.evaluate(0)
 
                 @R.function
@@ -8106,9 +9783,6 @@ def test_tile_dynamic_repeats():
                     input: R.Tensor(input_shape, dtype="float32"),
                     repeats: R.Tensor((3,), dtype="int64"),
                 ) -> R.Tensor(dtype="float32", ndim=3):
-                    tile_dim_0 = T.int64()
-                    tile_dim_1 = T.int64()
-                    tile_dim_2 = T.int64()
                     R.func_attr({"num_input": 2})
                     cls = ExpectedTileRank3
                     with R.dataflow():
@@ -8122,7 +9796,9 @@ def test_tile_dynamic_repeats():
                         lv4 = R.call_tir(
                             cls.dyn_tile,
                             (input,),
-                            out_ty=R.Tensor((tile_dim_0, tile_dim_1, tile_dim_2), dtype="float32"),
+                            ty_args=[
+                                R.Tensor((tile_dim_0, tile_dim_1, tile_dim_2), dtype="float32")
+                            ],
                         )
                         gv: R.Tensor((tile_dim_0, tile_dim_1, tile_dim_2), dtype="float32") = lv4
                         R.output(gv)
@@ -8131,11 +9807,20 @@ def test_tile_dynamic_repeats():
             return ExpectedTileRank3
 
         if rank == 4:
+            tile_dim_0 = T.dynamic("tile_dim_0", "int64")
+            tile_dim_1 = T.dynamic("tile_dim_1", "int64")
+            tile_dim_2 = T.dynamic("tile_dim_2", "int64")
+            tile_dim_3 = T.dynamic("tile_dim_3", "int64")
 
             @I.ir_module
             class ExpectedTileRank4:
-                @T.prim_func(private=True, s_tir=True)
-                def dyn_tile(input: T.handle, var_T_tile: T.handle):
+                @Ts.function(private=True)
+                def dyn_tile(
+                    input: T.Tensor(input_shape, "float32"),
+                    var_T_tile: T.Tensor(
+                        (tile_dim_0, tile_dim_1, tile_dim_2, tile_dim_3), "float32"
+                    ),
+                ):
                     T.evaluate(0)
 
                 @R.function
@@ -8143,10 +9828,6 @@ def test_tile_dynamic_repeats():
                     input: R.Tensor(input_shape, dtype="float32"),
                     repeats: R.Tensor((4,), dtype="int64"),
                 ) -> R.Tensor(dtype="float32", ndim=4):
-                    tile_dim_0 = T.int64()
-                    tile_dim_1 = T.int64()
-                    tile_dim_2 = T.int64()
-                    tile_dim_3 = T.int64()
                     R.func_attr({"num_input": 2})
                     cls = ExpectedTileRank4
                     with R.dataflow():
@@ -8162,10 +9843,12 @@ def test_tile_dynamic_repeats():
                         lv4 = R.call_tir(
                             cls.dyn_tile,
                             (input,),
-                            out_ty=R.Tensor(
-                                (tile_dim_0, tile_dim_1, tile_dim_2, tile_dim_3),
-                                dtype="float32",
-                            ),
+                            ty_args=[
+                                R.Tensor(
+                                    (tile_dim_0, tile_dim_1, tile_dim_2, tile_dim_3),
+                                    dtype="float32",
+                                )
+                            ],
                         )
                         gv: R.Tensor(
                             (tile_dim_0, tile_dim_1, tile_dim_2, tile_dim_3), dtype="float32"
@@ -8189,6 +9872,124 @@ def test_tile_dynamic_repeats():
         verify_tile_dynamic_repeats(
             dynamic_input, in_shape, repeats, make_expected(dynamic_input, in_shape)
         )
+
+
+def test_reverse_sequence_ir():
+    """Verify lowered Relax IR for the ReverseSequence ONNX operator."""
+
+    def make_reverse_sequence_model(x_shape, seq_lens_shape, time_axis=None, batch_axis=None):
+        attrs = {}
+        if time_axis is not None:
+            attrs["time_axis"] = time_axis
+        if batch_axis is not None:
+            attrs["batch_axis"] = batch_axis
+        node = helper.make_node(
+            "ReverseSequence",
+            inputs=["x", "sequence_lens"],
+            outputs=["y"],
+            **attrs,
+        )
+        graph = helper.make_graph(
+            [node],
+            "reverse_sequence_test",
+            inputs=[
+                helper.make_tensor_value_info("x", TensorProto.FLOAT, x_shape),
+                helper.make_tensor_value_info("sequence_lens", TensorProto.INT64, seq_lens_shape),
+            ],
+            outputs=[helper.make_tensor_value_info("y", TensorProto.FLOAT, x_shape)],
+        )
+        return helper.make_model(graph, producer_name="reverse_sequence_test")
+
+    # Default time_axis=0, batch_axis=1
+    model = make_reverse_sequence_model([4, 3], [3])
+    tvm_model = from_onnx(model, opset=10, keep_params_in_input=True)
+
+    @I.ir_module
+    class ExpectedDefault:
+        @R.function
+        def main(
+            x: R.Tensor((4, 3), dtype="float32"),
+            sequence_lens: R.Tensor((3,), dtype="int64"),
+        ) -> R.Tensor((4, 3), dtype="float32"):
+            R.func_attr({"num_input": 2})
+            with R.dataflow():
+                gv: R.Tensor((4, 3), dtype="float32") = R.reverse_sequence(
+                    x, sequence_lens, seq_axis=0, batch_axis=1
+                )
+                R.output(gv)
+            return gv
+
+    tvm_tirx.ir.assert_structural_equal(tvm_model, ExpectedDefault)
+
+    # Custom time_axis=1, batch_axis=0
+    model = make_reverse_sequence_model([2, 5], [2], time_axis=1, batch_axis=0)
+    tvm_model = from_onnx(model, opset=10, keep_params_in_input=True)
+
+    @I.ir_module
+    class ExpectedCustom:
+        @R.function
+        def main(
+            x: R.Tensor((2, 5), dtype="float32"),
+            sequence_lens: R.Tensor((2,), dtype="int64"),
+        ) -> R.Tensor((2, 5), dtype="float32"):
+            R.func_attr({"num_input": 2})
+            with R.dataflow():
+                gv: R.Tensor((2, 5), dtype="float32") = R.reverse_sequence(
+                    x, sequence_lens, seq_axis=1, batch_axis=0
+                )
+                R.output(gv)
+            return gv
+
+    tvm_tirx.ir.assert_structural_equal(tvm_model, ExpectedCustom)
+
+
+def test_reverse_sequence():
+    """Verify numerical correctness of ReverseSequence against ONNX Runtime."""
+
+    def verify_reverse_sequence(x, sequence_lens, time_axis=None, batch_axis=None, opset=10):
+        attrs = {}
+        if time_axis is not None:
+            attrs["time_axis"] = time_axis
+        if batch_axis is not None:
+            attrs["batch_axis"] = batch_axis
+        node = helper.make_node(
+            "ReverseSequence",
+            inputs=["x", "sequence_lens"],
+            outputs=["y"],
+            **attrs,
+        )
+        seq_lens_proto = TensorProto.INT64 if sequence_lens.dtype == np.int64 else TensorProto.INT32
+        graph = helper.make_graph(
+            [node],
+            "reverse_sequence_test",
+            inputs=[
+                helper.make_tensor_value_info("x", TensorProto.FLOAT, list(x.shape)),
+                helper.make_tensor_value_info(
+                    "sequence_lens", seq_lens_proto, list(sequence_lens.shape)
+                ),
+            ],
+            outputs=[helper.make_tensor_value_info("y", TensorProto.FLOAT, list(x.shape))],
+        )
+        model = helper.make_model(graph, producer_name="reverse_sequence_test")
+        inputs = {"x": x, "sequence_lens": sequence_lens}
+        check_correctness(model, inputs=inputs, opset=opset)
+
+    # Example 1: 2D, time_axis=0, batch_axis=1
+    x = np.arange(16, dtype=np.float32).reshape(4, 4)
+    seq_lens = np.array([4, 3, 2, 1], dtype=np.int64)
+    verify_reverse_sequence(x, seq_lens, time_axis=0, batch_axis=1)
+
+    # Example 2: 2D, time_axis=1, batch_axis=0
+    seq_lens = np.array([1, 2, 3, 4], dtype=np.int64)
+    verify_reverse_sequence(x, seq_lens, time_axis=1, batch_axis=0)
+
+    # Default attributes (time_axis=0, batch_axis=1)
+    verify_reverse_sequence(x, np.array([4, 2, 1, 3], dtype=np.int64))
+
+    # 3D tensor
+    x_3d = np.arange(24, dtype=np.float32).reshape(2, 3, 4)
+    seq_lens_3d = np.array([3, 1], dtype=np.int64)
+    verify_reverse_sequence(x_3d, seq_lens_3d, time_axis=1, batch_axis=0)
 
 
 def _generate_roi_cases():
@@ -8278,7 +10079,7 @@ def test_resize_dynamic_roi_tf_crop_and_resize():
 
     def _visit(expr):
         nonlocal seen_call_tir
-        if isinstance(expr, relax.Call) and isinstance(expr.op, tvm.ir.Op):
+        if isinstance(expr, relax.Call) and isinstance(expr.op, tvm_tirx.ir.Op):
             if expr.op.name == "relax.call_tir":
                 seen_call_tir = True
 
@@ -8319,7 +10120,7 @@ def test_resize_dynamic_roi_3d_tf_crop_and_resize():
 
     def _visit(expr):
         nonlocal seen_call_tir
-        if isinstance(expr, relax.Call) and isinstance(expr.op, tvm.ir.Op):
+        if isinstance(expr, relax.Call) and isinstance(expr.op, tvm_tirx.ir.Op):
             if expr.op.name == "relax.call_tir":
                 seen_call_tir = True
 
@@ -8370,7 +10171,7 @@ def test_resize_nd_sizes():
 
         def _visit(expr):
             nonlocal seen_call_tir
-            if isinstance(expr, relax.Call) and isinstance(expr.op, tvm.ir.Op):
+            if isinstance(expr, relax.Call) and isinstance(expr.op, tvm_tirx.ir.Op):
                 if expr.op.name == "relax.call_tir":
                     seen_call_tir = True
 
@@ -8401,7 +10202,7 @@ def test_resize_5d_emits_relax_resize3d():
 
     def _visit(expr):
         nonlocal seen_resize3d
-        if isinstance(expr, relax.Call) and isinstance(expr.op, tvm.ir.Op):
+        if isinstance(expr, relax.Call) and isinstance(expr.op, tvm_tirx.ir.Op):
             if expr.op.name == "relax.image.resize3d":
                 seen_resize3d = True
 
@@ -8429,8 +10230,8 @@ def test_einsum():
 
     @I.ir_module
     class Expected:
-        @T.prim_func(private=True, s_tir=True)
-        def einsum(x: T.handle, T_einsum: T.handle):
+        @Ts.function(private=True)
+        def einsum(x: T.Tensor((3, 4), "float32"), T_einsum: T.Tensor((3,), "float32")):
             T.evaluate(0)
 
         @R.function
@@ -8438,14 +10239,14 @@ def test_einsum():
             R.func_attr({"num_input": 1})
             cls = Expected
             with R.dataflow():
-                lv = R.call_tir(cls.einsum, (x,), out_ty=R.Tensor((3,), dtype="float32"))
+                lv = R.call_tir(cls.einsum, (x,), ty_args=[R.Tensor((3,), dtype="float32")])
                 gv: R.Tensor((3,), dtype="float32") = lv
                 R.output(gv)
             return gv
 
-    expected = tvm.IRModule(Expected.functions)
+    expected = tvm_tirx.IRModule(Expected.functions)
     expected.update_func(expected.get_global_var("einsum"), tvm_model["einsum"])
-    tvm.ir.assert_structural_equal(tvm_model, expected)
+    tvm_tirx.ir.assert_structural_equal(tvm_model, expected)
 
 
 def test_range():
@@ -8489,7 +10290,168 @@ def test_range():
                 R.output(gv)
             return gv
 
-    tvm.ir.assert_structural_equal(tvm_model, Expected)
+    tvm_tirx.ir.assert_structural_equal(tvm_model, Expected)
+
+
+def test_range_constant_float():
+    range_node = helper.make_node(
+        "Range",
+        ["start", "limit", "delta"],
+        ["output"],
+    )
+
+    graph = helper.make_graph(
+        [range_node],
+        "range_constant_float_test",
+        inputs=[],
+        initializer=[
+            helper.make_tensor("start", TensorProto.FLOAT, [], [-7.8]),
+            helper.make_tensor("limit", TensorProto.FLOAT, [], [-1.4]),
+            helper.make_tensor("delta", TensorProto.FLOAT, [], [0.2]),
+        ],
+        outputs=[
+            helper.make_tensor_value_info("output", TensorProto.FLOAT, ["range_len"]),
+        ],
+    )
+
+    model = helper.make_model(graph, producer_name="range_constant_float_test")
+    check_correctness(model, opset=12, check_dtypes=True)
+
+
+@pytest.mark.parametrize(
+    "start, limit, delta, tensor_dtype, np_dtype",
+    [
+        (0, 6, 2, TensorProto.INT64, np.int64),
+        (8, 0, -2, TensorProto.INT64, np.int64),
+        (5, 1, 1, TensorProto.INT64, np.int64),
+        (0, 7, 2, TensorProto.INT32, np.int32),
+        (0.0, 1.0, 0.25, TensorProto.FLOAT, np.float32),
+        (1.0, -1.0, -0.5, TensorProto.FLOAT, np.float32),
+        (0.0, 0.3, 0.1, TensorProto.FLOAT, np.float32),
+        (-7.8, -1.4, 0.2, TensorProto.FLOAT, np.float32),
+    ],
+)
+def test_range_dynamic_scalar_inputs(start, limit, delta, tensor_dtype, np_dtype):
+    range_node = helper.make_node(
+        "Range",
+        ["start", "limit", "delta"],
+        ["output"],
+    )
+
+    graph = helper.make_graph(
+        [range_node],
+        "range_dynamic_scalar_inputs_test",
+        inputs=[
+            helper.make_tensor_value_info("start", tensor_dtype, []),
+            helper.make_tensor_value_info("limit", tensor_dtype, []),
+            helper.make_tensor_value_info("delta", tensor_dtype, []),
+        ],
+        outputs=[
+            helper.make_tensor_value_info("output", tensor_dtype, ["range_len"]),
+        ],
+    )
+
+    model = helper.make_model(graph, producer_name="range_dynamic_scalar_inputs_test")
+    check_correctness(
+        model,
+        inputs={
+            "start": np.array(start, dtype=np_dtype),
+            "limit": np.array(limit, dtype=np_dtype),
+            "delta": np.array(delta, dtype=np_dtype),
+        },
+        opset=12,
+        check_dtypes=True,
+    )
+
+
+def test_range_mixed_tensor_and_primexpr_limit():
+    shape = helper.make_node("Shape", ["x"], ["x_shape"])
+    axis = make_constant_node("axis", TensorProto.INT64, [], [1])
+    gather = helper.make_node("Gather", ["x_shape", "axis"], ["limit_int"])
+    cast = helper.make_node("Cast", ["limit_int"], ["limit"], to=TensorProto.FLOAT)
+    delta = make_constant_node("delta", TensorProto.FLOAT, [], [1.0])
+    range_node = helper.make_node(
+        "Range",
+        ["start", "limit", "delta"],
+        ["output"],
+    )
+
+    graph = helper.make_graph(
+        [shape, axis, gather, cast, delta, range_node],
+        "range_mixed_tensor_and_primexpr_limit_test",
+        inputs=[
+            helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, "range_len"]),
+            helper.make_tensor_value_info("start", TensorProto.FLOAT, []),
+        ],
+        outputs=[
+            helper.make_tensor_value_info("output", TensorProto.FLOAT, ["range_len"]),
+        ],
+    )
+
+    model = helper.make_model(
+        graph,
+        producer_name="range_mixed_tensor_and_primexpr_limit_test",
+        opset_imports=[helper.make_opsetid("", 17)],
+    )
+    model.ir_version = 8
+    check_correctness(
+        model,
+        inputs={
+            "x": np.ones((1, 4), dtype=np.float32),
+            "start": np.array(0.0, dtype=np.float32),
+        },
+        opset=17,
+        check_dtypes=True,
+    )
+
+
+@pytest.mark.parametrize(
+    "start_from_dim, limit_from_dim, delta",
+    [
+        (True, False, -1),
+        (False, True, -1),
+    ],
+)
+def test_range_primexpr_negative_and_empty(start_from_dim, limit_from_dim, delta):
+    shape = helper.make_node("Shape", ["x"], ["x_shape"])
+    axis = make_constant_node("axis", TensorProto.INT64, [], [1])
+    gather = helper.make_node("Gather", ["x_shape", "axis"], ["dim"])
+    start = make_constant_node("start", TensorProto.INT64, [], [0])
+    limit = make_constant_node("limit", TensorProto.INT64, [], [0])
+    delta_node = make_constant_node("delta", TensorProto.INT64, [], [delta])
+
+    range_inputs = [
+        "dim" if start_from_dim else "start",
+        "dim" if limit_from_dim else "limit",
+        "delta",
+    ]
+    range_node = helper.make_node("Range", range_inputs, ["output"])
+
+    graph = helper.make_graph(
+        [shape, axis, gather, start, limit, delta_node, range_node],
+        "range_primexpr_negative_and_empty_test",
+        inputs=[
+            helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, "range_len"]),
+        ],
+        outputs=[
+            helper.make_tensor_value_info("output", TensorProto.INT64, ["output_len"]),
+        ],
+    )
+
+    model = helper.make_model(
+        graph,
+        producer_name="range_primexpr_negative_and_empty_test",
+        opset_imports=[helper.make_opsetid("", 17)],
+    )
+    model.ir_version = 8
+    check_correctness(
+        model,
+        inputs={
+            "x": np.ones((1, 4), dtype=np.float32),
+        },
+        opset=17,
+        check_dtypes=True,
+    )
 
 
 def test_batch_norm():
@@ -8536,7 +10498,7 @@ def test_batch_norm_defaults_to_inference_mode():
     batch_norm_attrs = []
 
     def visit(expr):
-        if isinstance(expr, relax.Call) and expr.op == tvm.ir.Op.get("relax.nn.batch_norm"):
+        if isinstance(expr, relax.Call) and expr.op == tvm_tirx.ir.Op.get("relax.nn.batch_norm"):
             batch_norm_attrs.append(expr.attrs)
 
     relax.analysis.post_order_visit(tvm_model["main"], visit)
@@ -8579,7 +10541,7 @@ def test_batch_norm_mixed_dtype_params():
     batch_norm_calls = []
 
     def visit(expr):
-        if isinstance(expr, relax.Call) and expr.op == tvm.ir.Op.get("relax.nn.batch_norm"):
+        if isinstance(expr, relax.Call) and expr.op == tvm_tirx.ir.Op.get("relax.nn.batch_norm"):
             batch_norm_calls.append(expr)
 
     relax.analysis.post_order_visit(tvm_model["main"], visit)
@@ -8631,13 +10593,14 @@ def test_batch_norm_training_preserves_output_dtypes():
     batch_norm_calls = []
 
     def visit(expr):
-        if isinstance(expr, relax.Call) and expr.op == tvm.ir.Op.get("relax.nn.batch_norm"):
+        if isinstance(expr, relax.Call) and expr.op == tvm_tirx.ir.Op.get("relax.nn.batch_norm"):
             batch_norm_calls.append(expr)
 
     relax.analysis.post_order_visit(tvm_model["main"], visit)
 
     assert len(batch_norm_calls) == 1
     assert [str(arg.ty.dtype) for arg in batch_norm_calls[0].args] == ["float32"] * 5
+    assert batch_norm_calls[0].attrs.momentum == pytest.approx(0.1)
 
 
 def get_pool_padding(shape, auto_pad, kernel_shape, strides, pads):
@@ -8683,7 +10646,7 @@ def verify_pool_ir(pool_name, shape, auto_pad, kernel_shape, strides, pads, expe
     )
     model = helper.make_model(graph, producer_name="pool_structural_test")
     tvm_model = from_onnx(model, keep_params_in_input=True)
-    tvm.ir.assert_structural_equal(tvm_model, expected)
+    tvm_tirx.ir.assert_structural_equal(tvm_model, expected)
 
 
 def test_pool():
@@ -8876,7 +10839,7 @@ def test_global_average_pool():
             opset_imports=[helper.make_opsetid("", 14)],
         )
         tvm_model = from_onnx(model, keep_params_in_input=True)
-        tvm.ir.assert_structural_equal(tvm_model, expected)
+        tvm_tirx.ir.assert_structural_equal(tvm_model, expected)
 
     @I.ir_module
     class Expected1D:
@@ -8935,7 +10898,7 @@ def test_global_max_pool():
             opset_imports=[helper.make_opsetid("", 14)],
         )
         tvm_model = from_onnx(model, keep_params_in_input=True)
-        tvm.ir.assert_structural_equal(tvm_model, expected)
+        tvm_tirx.ir.assert_structural_equal(tvm_model, expected)
 
     @I.ir_module
     class Expected1D:
@@ -8994,7 +10957,7 @@ def test_global_lp_pool(p: int):
         )
         model = helper.make_model(graph, producer_name="global_lp_pool_structural_test")
         tvm_model = from_onnx(model, keep_params_in_input=True)
-        tvm.ir.assert_structural_equal(tvm_model, expected)
+        tvm_tirx.ir.assert_structural_equal(tvm_model, expected)
 
     @I.ir_module
     class ExpectedGlobalLpPool1D:
@@ -9087,7 +11050,7 @@ def test_maxunpool():
 
         model = helper.make_model(graph, producer_name="maxunpool_test")
         tvm_model = from_onnx(model, keep_params_in_input=True)
-        tvm.ir.assert_structural_equal(tvm_model, expected)
+        tvm_tirx.ir.assert_structural_equal(tvm_model, expected)
 
     @I.ir_module
     class ExpectedMaxUnpool0:
@@ -9291,6 +11254,45 @@ def test_maxunpool():
     verify_maxunpool([3, 3], [1, 1, 1, 1], [2, 2], ExpectedMaxUnpool7)
 
 
+def test_maxunpool_with_output_shape():
+    data = np.array([[[[5.0, 6.0], [7.0, 8.0]]]], dtype="float32")
+    indices = np.array([[[[5, 7], [13, 15]]]], dtype="int64")
+
+    out_shape = [1, 1, 5, 5]
+
+    def make_model(output_shape_as_input):
+        initializers = [
+            helper.make_tensor("I", TensorProto.INT64, indices.shape, indices.flatten())
+        ]
+        node_inputs = ["X", "I"]
+        graph_inputs = [helper.make_tensor_value_info("X", TensorProto.FLOAT, data.shape)]
+        if output_shape_as_input == "initializer":
+            initializers.append(helper.make_tensor("S", TensorProto.INT64, [4], out_shape))
+            node_inputs.append("S")
+        elif output_shape_as_input == "graph_input":
+            graph_inputs.append(helper.make_tensor_value_info("S", TensorProto.INT64, [4]))
+            node_inputs.append("S")
+        node = helper.make_node(
+            "MaxUnpool", node_inputs, ["y"], kernel_shape=[2, 2], strides=[2, 2]
+        )
+        graph = helper.make_graph(
+            [node],
+            "maxunpool_output_shape_test",
+            inputs=graph_inputs,
+            outputs=[helper.make_tensor_value_info("y", TensorProto.FLOAT, out_shape)],
+            initializer=initializers,
+        )
+        return helper.make_model(graph, producer_name="maxunpool_output_shape_test")
+
+    check_correctness(make_model("initializer"), inputs={"X": data}, opset=11)
+
+    tvm_model = from_onnx(make_model("initializer"))
+    assert [int(d) for d in tvm_model["main"].ret_ty.shape] == out_shape
+
+    with pytest.raises(ValueError, match="constant `output_shape`"):
+        from_onnx(make_model("graph_input"))
+
+
 def test_dropout():
     def verify_dropout_ir(opset, attrs, expected):
         node = helper.make_node("Dropout", ["x"], ["y"], **attrs)
@@ -9306,7 +11308,7 @@ def test_dropout():
             opset_imports=[helper.make_opsetid("", opset)],
         )
         tvm_model = from_onnx(model, opset=opset, keep_params_in_input=True)
-        tvm.ir.assert_structural_equal(tvm_model, expected)
+        tvm_tirx.ir.assert_structural_equal(tvm_model, expected)
 
     @I.ir_module
     class ExpectedDropoutRateHalf:
@@ -9360,7 +11362,7 @@ def test_dropout():
                 R.output(gv)
             return gv
 
-    tvm.ir.assert_structural_equal(tvm_model, ExpectedDropoutRatioInput)
+    tvm_tirx.ir.assert_structural_equal(tvm_model, ExpectedDropoutRatioInput)
 
 
 def test_flatten():
@@ -9374,7 +11376,7 @@ def test_flatten():
         )
         model = helper.make_model(graph, producer_name="flatten_structural_test")
         tvm_model = from_onnx(model, keep_params_in_input=True)
-        tvm.ir.assert_structural_equal(tvm_model, expected)
+        tvm_tirx.ir.assert_structural_equal(tvm_model, expected)
 
     @I.ir_module
     class ExpectedAxis0:
@@ -9428,16 +11430,17 @@ def test_flatten_dynamic():
         )
         model = helper.make_model(graph, producer_name="flatten_dynamic_structural_test")
         tvm_model = from_onnx(model, keep_params_in_input=True)
-        tvm.ir.assert_structural_equal(tvm_model, expected)
+        tvm_tirx.ir.assert_structural_equal(tvm_model, expected)
+
+    A = T.dynamic("A", "int64")
+    B = T.dynamic("B", "int64")
 
     @I.ir_module
     class ExpectedDynamicAxis0:
         @R.function
-        def main(x: R.Tensor((1, "A", "B", 32), dtype="float32")) -> R.Tensor(
-            (1, "A * B * 32"), dtype="float32"
+        def main(x: R.Tensor((1, A, B, 32), dtype="float32")) -> R.Tensor(
+            (1, A * B * 32), dtype="float32"
         ):
-            A = T.int64()
-            B = T.int64()
             R.func_attr({"num_input": 1})
             with R.dataflow():
                 gv: R.Tensor((1, A * B * 32), dtype="float32") = R.reshape(
@@ -9446,28 +11449,30 @@ def test_flatten_dynamic():
                 R.output(gv)
             return gv
 
+    A = T.dynamic("A", "int64")
+    B = T.dynamic("B", "int64")
+
     @I.ir_module
     class ExpectedDynamicAxisNegative1:
         @R.function
-        def main(x: R.Tensor((1, "A", "B", 32), dtype="float32")) -> R.Tensor(
-            ("A * B", 32), dtype="float32"
+        def main(x: R.Tensor((1, A, B, 32), dtype="float32")) -> R.Tensor(
+            (A * B, 32), dtype="float32"
         ):
-            A = T.int64()
-            B = T.int64()
             R.func_attr({"num_input": 1})
             with R.dataflow():
                 gv: R.Tensor((A * B, 32), dtype="float32") = R.reshape(x, R.shape([A * B, 32]))
                 R.output(gv)
             return gv
 
+    A = T.dynamic("A", "int64")
+    B = T.dynamic("B", "int64")
+
     @I.ir_module
     class ExpectedDynamicAxis2:
         @R.function
-        def main(x: R.Tensor((1, "A", "B", 32), dtype="float32")) -> R.Tensor(
-            ("A", "B * 32"), dtype="float32"
+        def main(x: R.Tensor((1, A, B, 32), dtype="float32")) -> R.Tensor(
+            (A, B * 32), dtype="float32"
         ):
-            A = T.int64()
-            B = T.int64()
             R.func_attr({"num_input": 1})
             with R.dataflow():
                 gv: R.Tensor((A, B * 32), dtype="float32") = R.reshape(x, R.shape([A, B * 32]))
@@ -9479,11 +11484,34 @@ def test_flatten_dynamic():
     verify_flatten_dynamic_ir(2, ExpectedDynamicAxis2)
 
 
-def test_onehot():
+@pytest.mark.parametrize("depth_dtype", [TensorProto.INT64, TensorProto.FLOAT])
+def test_onehot(depth_dtype):
     one_hot_node = helper.make_node("OneHot", ["indices", "depth", "values"], ["y"], axis=1)
     graph = helper.make_graph(
         [one_hot_node],
         "one_hot_test",
+        inputs=[
+            helper.make_tensor_value_info("indices", TensorProto.INT64, [2, 2]),
+        ],
+        initializer=[
+            helper.make_tensor("depth", depth_dtype, [], [10]),
+            helper.make_tensor("values", TensorProto.FLOAT, [2], [3, 1]),
+        ],
+        outputs=[helper.make_tensor_value_info("y", TensorProto.FLOAT, [2, 10, 2])],
+    )
+
+    model = helper.make_model(graph, producer_name="one_hot_test")
+    values = {
+        "indices": np.array([[1, 9], [2, 4]], dtype="int64"),
+    }
+    check_correctness(model, inputs=values)
+
+
+def test_onehot_negative_indices():
+    one_hot_node = helper.make_node("OneHot", ["indices", "depth", "values"], ["y"], axis=1)
+    graph = helper.make_graph(
+        [one_hot_node],
+        "one_hot_negative_indices_test",
         inputs=[
             helper.make_tensor_value_info("indices", TensorProto.INT64, [2, 2]),
         ],
@@ -9494,9 +11522,9 @@ def test_onehot():
         outputs=[helper.make_tensor_value_info("y", TensorProto.FLOAT, [2, 10, 2])],
     )
 
-    model = helper.make_model(graph, producer_name="one_hot_test")
+    model = helper.make_model(graph, producer_name="one_hot_negative_indices_test")
     values = {
-        "indices": np.array([[1, 9], [2, 4]], dtype="int64"),
+        "indices": np.array([[-1, -10], [-2, 4]], dtype="int64"),
     }
     check_correctness(model, inputs=values)
 
@@ -9549,13 +11577,14 @@ def test_nonzero():
         )
         model = helper.make_model(graph, producer_name="nonzero_structural_test")
         tvm_model = from_onnx(model, keep_params_in_input=True)
-        tvm.ir.assert_structural_equal(tvm_model, expected)
+        tvm_tirx.ir.assert_structural_equal(tvm_model, expected)
+
+    nonzero_numbers = T.dynamic("nonzero_numbers", "int64")
 
     @I.ir_module
     class ExpectedScalar:
         @R.function
         def main(x: R.Tensor((), dtype="bool")):
-            nonzero_numbers = T.int64()
             R.func_attr({"num_input": 1})
             with R.dataflow():
                 lv: R.Tensor((1, nonzero_numbers), dtype="int64") = R.match_cast(
@@ -9564,12 +11593,13 @@ def test_nonzero():
                 gv: R.Tensor((1, nonzero_numbers), dtype="int64") = lv
                 R.output(gv)
             return gv
+
+    nonzero_numbers = T.dynamic("nonzero_numbers", "int64")
 
     @I.ir_module
     class ExpectedRank1:
         @R.function
         def main(x: R.Tensor((1,), dtype="bool")):
-            nonzero_numbers = T.int64()
             R.func_attr({"num_input": 1})
             with R.dataflow():
                 lv: R.Tensor((1, nonzero_numbers), dtype="int64") = R.match_cast(
@@ -9579,11 +11609,12 @@ def test_nonzero():
                 R.output(gv)
             return gv
 
+    nonzero_numbers = T.dynamic("nonzero_numbers", "int64")
+
     @I.ir_module
     class ExpectedRank2:
         @R.function
         def main(x: R.Tensor((2, 3), dtype="bool")):
-            nonzero_numbers = T.int64()
             R.func_attr({"num_input": 1})
             with R.dataflow():
                 lv: R.Tensor((2, nonzero_numbers), dtype="int64") = R.match_cast(
@@ -9593,11 +11624,12 @@ def test_nonzero():
                 R.output(gv)
             return gv
 
+    nonzero_numbers = T.dynamic("nonzero_numbers", "int64")
+
     @I.ir_module
     class ExpectedRank3:
         @R.function
         def main(x: R.Tensor((4, 5, 6), dtype="bool")):
-            nonzero_numbers = T.int64()
             R.func_attr({"num_input": 1})
             with R.dataflow():
                 lv: R.Tensor((3, nonzero_numbers), dtype="int64") = R.match_cast(
@@ -9607,11 +11639,12 @@ def test_nonzero():
                 R.output(gv)
             return gv
 
+    nonzero_numbers = T.dynamic("nonzero_numbers", "int64")
+
     @I.ir_module
     class ExpectedRank4:
         @R.function
         def main(x: R.Tensor((7, 8, 9, 10), dtype="bool")):
-            nonzero_numbers = T.int64()
             R.func_attr({"num_input": 1})
             with R.dataflow():
                 lv: R.Tensor((4, nonzero_numbers), dtype="int64") = R.match_cast(
@@ -9644,7 +11677,7 @@ def test_depth_to_space():
         )
         model = helper.make_model(graph, producer_name="depth_to_space_test")
         tvm_model = from_onnx(model, keep_params_in_input=True)
-        tvm.ir.assert_structural_equal(tvm_model, expected)
+        tvm_tirx.ir.assert_structural_equal(tvm_model, expected)
 
     @I.ir_module
     class ExpectedDCR:
@@ -9718,7 +11751,7 @@ def test_space_to_depth():
                 R.output(gv)
             return gv
 
-    tvm.ir.assert_structural_equal(tvm_model, Expected)
+    tvm_tirx.ir.assert_structural_equal(tvm_model, Expected)
 
 
 def construct_sequence(input_shape: list[int], num_tensors: int, name: str = "sequence"):
@@ -9782,7 +11815,7 @@ def test_sequence_construct():
                 R.output(gv)
             return gv
 
-    tvm.ir.assert_structural_equal(tvm_model, Expected)
+    tvm_tirx.ir.assert_structural_equal(tvm_model, Expected)
 
 
 def test_sequence_empty():
@@ -9802,11 +11835,11 @@ def test_sequence_empty():
         def main() -> R.Tuple:
             R.func_attr({"num_input": 0})
             with R.dataflow():
-                gv: R.Tuple = R.tuple()
+                gv: R.Tuple = ()
                 R.output(gv)
-            return R.tuple()
+            return ()
 
-    tvm.ir.assert_structural_equal(tvm_model, Expected)
+    tvm_tirx.ir.assert_structural_equal(tvm_model, Expected)
 
 
 def test_sequence_erase():
@@ -9823,7 +11856,7 @@ def test_sequence_erase():
         )
         model = helper.make_model(graph, producer_name="test_sequence_erase")
         tvm_model = from_onnx(model, keep_params_in_input=True)
-        tvm.ir.assert_structural_equal(tvm_model, expected)
+        tvm_tirx.ir.assert_structural_equal(tvm_model, expected)
 
     @I.ir_module
     class ExpectedEraseExplicit:
@@ -9892,7 +11925,7 @@ def test_sequence_insert():
         )
         model = helper.make_model(graph, producer_name="test_sequence_insert")
         tvm_model = from_onnx(model, keep_params_in_input=True)
-        tvm.ir.assert_structural_equal(tvm_model, expected)
+        tvm_tirx.ir.assert_structural_equal(tvm_model, expected)
 
     @I.ir_module
     class ExpectedInsertExplicit:
@@ -9968,7 +12001,7 @@ def test_concat_from_sequence():
         )
         model = helper.make_model(graph, producer_name="test_concat_from_sequence")
         tvm_model = from_onnx(model, keep_params_in_input=True)
-        tvm.ir.assert_structural_equal(tvm_model, expected)
+        tvm_tirx.ir.assert_structural_equal(tvm_model, expected)
 
     @I.ir_module
     class ExpectedConcatAxis0:
@@ -10080,7 +12113,7 @@ def test_concat_from_sequence_new_axis_three_tensors():
                 R.output(gv)
             return gv
 
-    tvm.ir.assert_structural_equal(tvm_model, Expected)
+    tvm_tirx.ir.assert_structural_equal(tvm_model, Expected)
 
 
 def test_concat_from_sequence_invalid_new_axis():
@@ -10123,7 +12156,7 @@ def test_split_to_sequence():
         )
         model = helper.make_model(graph, producer_name="test_split_to_sequence")
         tvm_model = from_onnx(model, keep_params_in_input=True)
-        tvm.ir.assert_structural_equal(tvm_model, expected)
+        tvm_tirx.ir.assert_structural_equal(tvm_model, expected)
 
     @I.ir_module
     class ExpectedScalarSplit:
@@ -10196,7 +12229,7 @@ def test_sequence_at():
                 R.output(gv)
             return gv
 
-    tvm.ir.assert_structural_equal(tvm_model, Expected)
+    tvm_tirx.ir.assert_structural_equal(tvm_model, Expected)
 
 
 def test_optional_get_element_tensor():
@@ -10225,7 +12258,7 @@ def test_optional_get_element_tensor():
                 R.output(gv)
             return gv
 
-    tvm.ir.assert_structural_equal(tvm_model, Expected)
+    tvm_tirx.ir.assert_structural_equal(tvm_model, Expected)
 
 
 def test_optional_has_element_tensor():
@@ -10254,7 +12287,7 @@ def test_optional_has_element_tensor():
                 R.output(gv)
             return gv
 
-    tvm.ir.assert_structural_equal(tvm_model, Expected)
+    tvm_tirx.ir.assert_structural_equal(tvm_model, Expected)
 
 
 def test_optional_has_element_empty():
@@ -10285,7 +12318,7 @@ def test_optional_has_element_empty():
                 R.output(gv)
             return gv
 
-    tvm.ir.assert_structural_equal(tvm_model, Expected)
+    tvm_tirx.ir.assert_structural_equal(tvm_model, Expected)
 
 
 def test_optional_get_element_sequence():
@@ -10321,7 +12354,7 @@ def test_optional_get_element_sequence():
                 R.output(gv)
             return gv
 
-    tvm.ir.assert_structural_equal(tvm_model, Expected)
+    tvm_tirx.ir.assert_structural_equal(tvm_model, Expected)
 
 
 def test_optional_without_input_requires_type_attr():
@@ -10440,18 +12473,21 @@ def test_symbolic_shape_deduction():
         )
         model = helper.make_model(graph, producer_name="test_shape_deduction")
         tvm_model = from_onnx(model, keep_params_in_input=True)
-        tvm.ir.assert_structural_equal(tvm_model["main"].without_attr("params"), expected["main"])
+        tvm_tirx.ir.assert_structural_equal(
+            tvm_model["main"].without_attr("params"), expected["main"]
+        )
+
+    batch = T.dynamic("batch", "int64")
+    seq = T.dynamic("seq", "int64")
 
     @I.ir_module
     class ExpectedWithReshapeFlatten:
         @R.function
         def main(
-            data: R.Tensor(("batch", "seq"), dtype="float32"),
+            data: R.Tensor((batch, seq), dtype="float32"),
             axes: R.Tensor((1,), dtype="int64"),
             target_shape: R.Tensor((1,), dtype="int64"),
-        ) -> R.Tensor(("batch",), dtype="float32"):
-            batch = T.int64()
-            seq = T.int64()
+        ) -> R.Tensor((batch,), dtype="float32"):
             R.func_attr({"num_input": 1})
             with R.dataflow():
                 gv: R.Tensor((batch,), dtype="float32") = R.broadcast_to(
@@ -10460,15 +12496,16 @@ def test_symbolic_shape_deduction():
                 R.output(gv)
             return gv
 
+    batch = T.dynamic("batch", "int64")
+    seq = T.dynamic("seq", "int64")
+
     @I.ir_module
     class ExpectedWithoutReshapeFlatten:
         @R.function
         def main(
-            data: R.Tensor(("batch", "seq"), dtype="float32"),
+            data: R.Tensor((batch, seq), dtype="float32"),
             axes: R.Tensor((1,), dtype="int64"),
-        ) -> R.Tensor(("batch",), dtype="float32"):
-            batch = T.int64()
-            seq = T.int64()
+        ) -> R.Tensor((batch,), dtype="float32"):
             R.func_attr({"num_input": 1})
             with R.dataflow():
                 gv: R.Tensor((batch,), dtype="float32") = R.broadcast_to(
@@ -10496,21 +12533,22 @@ def test_multi_inputs_with_same_symbolic_shape():
     model = helper.make_model(graph, producer_name="test_multi_symbolic_shape_input")
     tvm_model = from_onnx(model, keep_params_in_input=True)
 
+    batch = T.dynamic("batch", "int64")
+
     @I.ir_module
     class Expected:
         @R.function
         def main(
-            data1: R.Tensor(("batch", 1), dtype="float32"),
-            data2: R.Tensor(("batch", 1), dtype="float32"),
-        ) -> R.Tensor(("batch", 2), dtype="float32"):
-            batch = T.int64()
+            data1: R.Tensor((batch, 1), dtype="float32"),
+            data2: R.Tensor((batch, 1), dtype="float32"),
+        ) -> R.Tensor((batch, 2), dtype="float32"):
             R.func_attr({"num_input": 2})
             with R.dataflow():
                 gv: R.Tensor((batch, 2), dtype="float32") = R.concat((data1, data2), axis=1)
                 R.output(gv)
             return gv
 
-    tvm.ir.assert_structural_equal(tvm_model, Expected)
+    tvm_tirx.ir.assert_structural_equal(tvm_model, Expected)
 
 
 def test_multi_ops_with_same_params():
@@ -10550,7 +12588,7 @@ def test_multi_ops_with_same_params():
                 R.output(gv)
             return gv
 
-    tvm.ir.assert_structural_equal(tvm_model, Expected)
+    tvm_tirx.ir.assert_structural_equal(tvm_model, Expected)
 
 
 def test_params_names_start_with_onnx():
@@ -10588,7 +12626,37 @@ def test_params_names_start_with_onnx():
                 R.output(gv)
             return gv
 
-    tvm.ir.assert_structural_equal(tvm_model, Expected)
+    tvm_tirx.ir.assert_structural_equal(tvm_model, Expected)
+
+
+@pytest.mark.parametrize(
+    ("initializer_name", "expected_name"),
+    [
+        ("onnx::weight", "weight"),
+        (
+            "neck.lateral_convs.2.conv2.weight_quantized",
+            "neck.lateral_convs.2.conv2.weight_quantized",
+        ),
+    ],
+)
+def test_initializer_name_only_removes_onnx_prefix(initializer_name, expected_name):
+    graph = helper.make_graph(
+        [helper.make_node("Add", ["input", initializer_name], ["output"])],
+        "test_initializer_name_only_removes_onnx_prefix",
+        inputs=[helper.make_tensor_value_info("input", TensorProto.FLOAT, [1])],
+        initializer=[numpy_helper.from_array(np.ones([1], dtype="float32"), initializer_name)],
+        outputs=[helper.make_tensor_value_info("output", TensorProto.FLOAT, [1])],
+    )
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 14)])
+    model.ir_version = 8
+
+    tvm_model = from_onnx(
+        model,
+        keep_params_in_input=True,
+        sanitize_input_names=False,
+    )
+
+    assert tvm_model["main"].params[-1].name == expected_name
 
 
 def test_shape_dim_string_expression_graph_add():
@@ -10609,12 +12677,13 @@ def test_shape_dim_string_expression_graph_add():
     tvm_model = from_onnx(model, opset=14, keep_params_in_input=True)
 
     # fmt: off
+    A = T.dynamic("A", "int64")
+    B = T.dynamic("B", "int64")
+
     @I.ir_module
     class Expected:
         @R.function
-        def main(x: R.Tensor(("A", "B", "A + B"), dtype="float32")) -> R.Tensor(("A", "B", "A + B"), dtype="float32"):
-            A = T.int64()
-            B = T.int64()
+        def main(x: R.Tensor((A, B, A + B), dtype="float32")) -> R.Tensor((A, B, A + B), dtype="float32"):
             R.func_attr({"num_input": 1})
             with R.dataflow():
                 gv: R.Tensor((A, B, A + B), dtype="float32") = x
@@ -10622,7 +12691,7 @@ def test_shape_dim_string_expression_graph_add():
             return gv
     # fmt: on
 
-    tvm.ir.assert_structural_equal(tvm_model, Expected)
+    tvm_tirx.ir.assert_structural_equal(tvm_model, Expected)
 
 
 def test_shape_dim_string_expression_graph_subtract():
@@ -10643,12 +12712,13 @@ def test_shape_dim_string_expression_graph_subtract():
     tvm_model = from_onnx(model, opset=14, keep_params_in_input=True)
 
     # fmt: off
+    A = T.dynamic("A", "int64")
+    B = T.dynamic("B", "int64")
+
     @I.ir_module
     class Expected:
         @R.function
-        def main(x: R.Tensor(("A", "B", "A - B"), dtype="float32")) -> R.Tensor(("A", "B", "A - B"), dtype="float32"):
-            A = T.int64()
-            B = T.int64()
+        def main(x: R.Tensor((A, B, A - B), dtype="float32")) -> R.Tensor((A, B, A - B), dtype="float32"):
             R.func_attr({"num_input": 1})
             with R.dataflow():
                 gv: R.Tensor((A, B, A - B), dtype="float32") = x
@@ -10656,7 +12726,7 @@ def test_shape_dim_string_expression_graph_subtract():
             return gv
     # fmt: on
 
-    tvm.ir.assert_structural_equal(tvm_model, Expected)
+    tvm_tirx.ir.assert_structural_equal(tvm_model, Expected)
 
 
 def test_shape_dim_string_expression_graph_mul():
@@ -10677,12 +12747,13 @@ def test_shape_dim_string_expression_graph_mul():
     tvm_model = from_onnx(model, opset=14, keep_params_in_input=True)
 
     # fmt: off
+    A = T.dynamic("A", "int64")
+    B = T.dynamic("B", "int64")
+
     @I.ir_module
     class Expected:
         @R.function
-        def main(x: R.Tensor(("A", "B", "A * B"), dtype="float32")) -> R.Tensor(("A", "B", "A * B"), dtype="float32"):
-            A = T.int64()
-            B = T.int64()
+        def main(x: R.Tensor((A, B, A * B), dtype="float32")) -> R.Tensor((A, B, A * B), dtype="float32"):
             R.func_attr({"num_input": 1})
             with R.dataflow():
                 gv: R.Tensor((A, B, A * B), dtype="float32") = x
@@ -10690,7 +12761,7 @@ def test_shape_dim_string_expression_graph_mul():
             return gv
     # fmt: on
 
-    tvm.ir.assert_structural_equal(tvm_model, Expected)
+    tvm_tirx.ir.assert_structural_equal(tvm_model, Expected)
 
 
 def test_shape_dim_string_expression_graph_div_1():
@@ -10712,12 +12783,13 @@ def test_shape_dim_string_expression_graph_div_1():
     tvm_model = from_onnx(model, opset=14, keep_params_in_input=True)
 
     # fmt: off
+    A = T.dynamic("A", "int64")
+    B = T.dynamic("B", "int64")
+
     @I.ir_module
     class Expected:
         @R.function
-        def main(x: R.Tensor(("A", "B", "A // B"), dtype="float32")) -> R.Tensor(("A", "B", "A // B"), dtype="float32"):
-            A = T.int64()
-            B = T.int64()
+        def main(x: R.Tensor((A, B, A // B), dtype="float32")) -> R.Tensor((A, B, A // B), dtype="float32"):
             R.func_attr({"num_input": 1})
             with R.dataflow():
                 gv: R.Tensor((A, B, A // B), dtype="float32") = x
@@ -10726,7 +12798,7 @@ def test_shape_dim_string_expression_graph_div_1():
 
     # fmt: on
 
-    tvm.ir.assert_structural_equal(tvm_model, Expected)
+    tvm_tirx.ir.assert_structural_equal(tvm_model, Expected)
 
 
 def test_shape_dim_string_expression_graph_div_2():
@@ -10747,12 +12819,13 @@ def test_shape_dim_string_expression_graph_div_2():
     tvm_model = from_onnx(model, opset=14, keep_params_in_input=True)
 
     # fmt: off
+    A = T.dynamic("A", "int64")
+    B = T.dynamic("B", "int64")
+
     @I.ir_module
     class Expected:
         @R.function
-        def main(x: R.Tensor(("A", "B", "A // B"), dtype="float32")) -> R.Tensor(("A", "B", "A // B"), dtype="float32"):
-            A = T.int64()
-            B = T.int64()
+        def main(x: R.Tensor((A, B, A // B), dtype="float32")) -> R.Tensor((A, B, A // B), dtype="float32"):
             R.func_attr({"num_input": 1})
             with R.dataflow():
                 gv: R.Tensor((A, B, A // B), dtype="float32") = x
@@ -10760,7 +12833,7 @@ def test_shape_dim_string_expression_graph_div_2():
             return gv
     # fmt: on
 
-    tvm.ir.assert_structural_equal(tvm_model, Expected)
+    tvm_tirx.ir.assert_structural_equal(tvm_model, Expected)
 
 
 @I.ir_module
@@ -10802,7 +12875,7 @@ class ExpectedNMSFourBoxesDefaultParams:
                 boxes,
                 scores,
                 R.const(0, "int64"),
-                R.const(0.5, "float32"),
+                R.const(0.0, "float32"),
                 R.const(0.0, "float32"),
                 "onnx",
             )
@@ -10826,7 +12899,7 @@ class ExpectedNMSFourBoxesWithMaxParam:
                 boxes,
                 scores,
                 R.const(0, "int64"),
-                R.const(0.5, "float32"),
+                R.const(0.0, "float32"),
                 R.const(0.0, "float32"),
                 "onnx",
             )
@@ -10842,7 +12915,7 @@ def _assert_nms_import(model, expected, num_params=0):
         assert len(tvm_model["main"].attrs["params"]) == num_params
         tvm_model["main"] = tvm_model["main"].without_attr("params")
 
-    tvm.ir.assert_structural_equal(tvm_model, expected)
+    tvm_tirx.ir.assert_structural_equal(tvm_model, expected)
 
 
 def test_nms():
@@ -10905,7 +12978,7 @@ def test_nms_scalar_shape1_constants():
         outputs=[helper.make_tensor_value_info("selected_indices", TensorProto.INT64, [0, 3])],
     )
     model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 18)])
-    # Default import folds initializers to relax.Constant, exercising the scalar-cast path.
+    # Default import folds initializers to tvm.ir.GenericConst, exercising the scalar-cast path.
     from_onnx(model)
 
 
@@ -10955,6 +13028,57 @@ def test_nms_max_output_boxes_per_class_zero():
     verify(True, ExpectedNMSFourBoxesWithMaxParam)
 
 
+@pytest.mark.parametrize("second_box", [[1, 1, 3, 3], [3, 3, 5, 5]])
+def test_nms_default_iou_threshold(second_box):
+    node = helper.make_node("NonMaxSuppression", ["boxes", "scores", "max_output"], ["selected"])
+    graph = helper.make_graph(
+        [node],
+        "nms_default_iou_threshold",
+        inputs=[
+            helper.make_tensor_value_info("boxes", TensorProto.FLOAT, [1, 2, 4]),
+            helper.make_tensor_value_info("scores", TensorProto.FLOAT, [1, 1, 2]),
+        ],
+        outputs=[helper.make_tensor_value_info("selected", TensorProto.INT64, [None, 3])],
+        initializer=[helper.make_tensor("max_output", TensorProto.INT64, [1], [10])],
+    )
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 11)])
+    check_correctness(
+        model,
+        inputs={
+            "boxes": np.array([[[0, 0, 2, 2], second_box]], dtype="float32"),
+            "scores": np.array([[[0.9, 0.8]]], dtype="float32"),
+        },
+        opset=11,
+        check_dtypes=True,
+    )
+
+
+@pytest.mark.parametrize("shape", [[], [1]])
+def test_nms_runtime_iou_threshold(shape):
+    node = helper.make_node(
+        "NonMaxSuppression", ["boxes", "scores", "max_output", "iou"], ["selected"]
+    )
+    graph = helper.make_graph(
+        [node],
+        "nms_runtime_iou_threshold",
+        inputs=[
+            helper.make_tensor_value_info("boxes", TensorProto.FLOAT, [1, 2, 4]),
+            helper.make_tensor_value_info("scores", TensorProto.FLOAT, [1, 1, 2]),
+            helper.make_tensor_value_info("iou", TensorProto.FLOAT, shape),
+        ],
+        outputs=[helper.make_tensor_value_info("selected", TensorProto.INT64, [None, 3])],
+        initializer=[helper.make_tensor("max_output", TensorProto.INT64, [1], [10])],
+    )
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 11)])
+    executable = relax.build(from_onnx(model), target="llvm")
+    vm = relax.VirtualMachine(executable, tvm_tirx.cpu())
+    boxes = tvm_tirx.runtime.tensor(np.array([[[0, 0, 2, 2], [1, 1, 3, 3]]], dtype="float32"))
+    scores = tvm_tirx.runtime.tensor(np.array([[[0.9, 0.8]]], dtype="float32"))
+    for threshold, expected in [(0.0, [[0, 0, 0]]), (0.5, [[0, 0, 0], [0, 0, 1]])]:
+        iou = tvm_tirx.runtime.tensor(np.array(threshold, dtype="float32").reshape(shape))
+        np.testing.assert_array_equal(vm["main"](boxes, scores, iou).numpy(), expected)
+
+
 # align_corners=None omits the attribute, exercising the ONNX default of 0.
 def test_affine_grid():
     def verify_affine_grid(align_corners, expected):
@@ -10981,7 +13105,7 @@ def test_affine_grid():
         tvm_model = from_onnx(model, opset=20, keep_params_in_input=True)
         assert len(tvm_model["main"].attrs["params"]) == 1
         tvm_model["main"] = tvm_model["main"].without_attr("params")
-        tvm.ir.assert_structural_equal(tvm_model, expected)
+        tvm_tirx.ir.assert_structural_equal(tvm_model, expected)
 
     @I.ir_module
     class ExpectedAlignCorners:
@@ -11073,7 +13197,7 @@ def test_affine_grid_3d():
                 R.output(gv)
             return gv
 
-    tvm.ir.assert_structural_equal(tvm_model, Expected)
+    tvm_tirx.ir.assert_structural_equal(tvm_model, Expected)
 
 
 @pytest.mark.parametrize("mode", ["bilinear", "nearest", "bicubic"])
@@ -11133,7 +13257,7 @@ def test_grid_sample(mode, padding_mode, align_corners):
                 R.output(gv)
             return gv
 
-    tvm.ir.assert_structural_equal(tvm_model, ExpectedGridSample4D)
+    tvm_tirx.ir.assert_structural_equal(tvm_model, ExpectedGridSample4D)
 
 
 @pytest.mark.parametrize("mode", ["bilinear", "nearest"])
@@ -11193,7 +13317,7 @@ def test_grid_sample_5d(mode, padding_mode, align_corners):
                 R.output(gv)
             return gv
 
-    tvm.ir.assert_structural_equal(tvm_model, ExpectedGridSample5D)
+    tvm_tirx.ir.assert_structural_equal(tvm_model, ExpectedGridSample5D)
 
 
 def test_grid_sample_5d_cubic_unsupported():
@@ -11278,7 +13402,7 @@ def test_grid_sample_4d_non_square_output_shape():
                 R.output(gv)
             return gv
 
-    tvm.ir.assert_structural_equal(tvm_model, Expected)
+    tvm_tirx.ir.assert_structural_equal(tvm_model, Expected)
 
 
 def test_grid_sample_unsupported_rank():
@@ -11367,7 +13491,7 @@ def test_grid_sample_linear_mode_translation():
                 R.output(gv)
             return gv
 
-    tvm.ir.assert_structural_equal(tvm_model, Expected)
+    tvm_tirx.ir.assert_structural_equal(tvm_model, Expected)
 
 
 def test_grid_sample_cubic_mode_translation():
@@ -11427,7 +13551,7 @@ def test_grid_sample_cubic_mode_translation():
                 R.output(gv)
             return gv
 
-    tvm.ir.assert_structural_equal(tvm_model, Expected)
+    tvm_tirx.ir.assert_structural_equal(tvm_model, Expected)
 
 
 def test_roi_align():
@@ -11464,7 +13588,7 @@ def test_roi_align():
 
         model = helper.make_model(graph, producer_name="roi_align_test")
         tvm_model = from_onnx(model, opset=16, keep_params_in_input=True)
-        tvm.ir.assert_structural_equal(tvm_model, expected)
+        tvm_tirx.ir.assert_structural_equal(tvm_model, expected)
 
     @I.ir_module
     class ExpectedRoiAlignHalfPixel:
@@ -11564,7 +13688,7 @@ def test_if():
         main_graph = helper.make_graph([if_node], "if_test", [cond_info, x_info], [result_info])
         model = helper.make_model(main_graph, opset_imports=[helper.make_opsetid("", 13)])
         tvm_model = from_onnx(model, keep_params_in_input=True)
-        tvm.ir.assert_structural_equal(tvm_model, expected)
+        tvm_tirx.ir.assert_structural_equal(tvm_model, expected)
 
     @I.ir_module
     class ExpectedScalarCondition:
@@ -11660,7 +13784,7 @@ def test_if_computed_condition():
                 gv4: R.Tensor((3,), dtype="float32") = gv3
             return gv4
 
-    tvm.ir.assert_structural_equal(tvm_model, Expected)
+    tvm_tirx.ir.assert_structural_equal(tvm_model, Expected)
 
 
 def test_if_multiple_outputs():
@@ -11731,7 +13855,7 @@ def test_if_multiple_outputs():
             gv6: R.Tensor((3,), dtype="float32") = gv4[1]
             return (gv5, gv6)
 
-    tvm.ir.assert_structural_equal(tvm_model, Expected)
+    tvm_tirx.ir.assert_structural_equal(tvm_model, Expected)
 
 
 def test_if_nested():
@@ -11811,7 +13935,7 @@ def test_if_nested():
                 gv4: R.Tensor((3,), dtype="float32") = gv3
             return gv4
 
-    tvm.ir.assert_structural_equal(tvm_model, Expected)
+    tvm_tirx.ir.assert_structural_equal(tvm_model, Expected)
 
 
 def test_if_subgraph():
@@ -11926,7 +14050,7 @@ def test_if_subgraph():
                 gv4: R.Tensor((1, 1, 3, 3), dtype="float32") = gv3
             return gv4
 
-    tvm.ir.assert_structural_equal(tvm_model, Expected)
+    tvm_tirx.ir.assert_structural_equal(tvm_model, Expected)
 
 
 # Helper that builds the ONNX graph for MatMulInteger so the tests don't repeat boilerplate code every time
@@ -11979,7 +14103,7 @@ def verify_matmulinteger_ir(A_shape, B_shape, A_dtype, B_dtype, expected, a_zp=N
     if a_zp is not None or b_zp is not None:
         assert len(tvm_model["main"].attrs["params"]) == 2
         tvm_model["main"] = tvm_model["main"].without_attr("params")
-    tvm.ir.assert_structural_equal(tvm_model, expected)
+    tvm_tirx.ir.assert_structural_equal(tvm_model, expected)
 
 
 def test_matmulinteger():
@@ -12287,7 +14411,7 @@ def test_arg_min_max_select_last_index():
         )
         model = helper.make_model(graph, producer_name="arg_select_last_index_test")
         tvm_model = from_onnx(model, opset=12, keep_params_in_input=True)
-        tvm.ir.assert_structural_equal(tvm_model, expected)
+        tvm_tirx.ir.assert_structural_equal(tvm_model, expected)
 
     def make_expected(op_name, axis, keepdims):
         axis_extent = [3, 4, 5][axis] - 1
@@ -12338,7 +14462,7 @@ def test_arg_min_max_select_last_index_no_tie():
         )
         model = helper.make_model(graph, producer_name="arg_no_tie_test")
         tvm_model = from_onnx(model, opset=12, keep_params_in_input=True)
-        tvm.ir.assert_structural_equal(tvm_model, expected)
+        tvm_tirx.ir.assert_structural_equal(tvm_model, expected)
 
     @I.ir_module
     class ExpectedArgMax:
@@ -12392,7 +14516,7 @@ def test_split_to_sequence_keepdims_0():
         )
         model = helper.make_model(graph, producer_name="test_split_to_sequence_keepdims_0")
         tvm_model = from_onnx(model, keep_params_in_input=True)
-        tvm.ir.assert_structural_equal(tvm_model, expected)
+        tvm_tirx.ir.assert_structural_equal(tvm_model, expected)
 
     @I.ir_module
     class ExpectedKeepdims0Axis0:
@@ -12554,7 +14678,7 @@ def test_split_to_sequence_keepdims_ignored_when_split_provided():
                 R.output(gv)
             return gv
 
-    tvm.ir.assert_structural_equal(tvm_model, Expected)
+    tvm_tirx.ir.assert_structural_equal(tvm_model, Expected)
 
 
 def test_split_to_sequence_uneven_last_chunk():
@@ -12573,7 +14697,7 @@ def test_split_to_sequence_uneven_last_chunk():
         )
         model = helper.make_model(graph, producer_name="test_split_to_sequence_uneven")
         tvm_model = from_onnx(model, keep_params_in_input=True)
-        tvm.ir.assert_structural_equal(tvm_model, expected)
+        tvm_tirx.ir.assert_structural_equal(tvm_model, expected)
 
     @I.ir_module
     class ExpectedUnevenAxis0:
@@ -12748,7 +14872,7 @@ def test_dynamicquantizelinear_opset11():
                 R.output(gv)
             return gv
 
-    tvm.ir.assert_structural_equal(tvm_model, Expected)
+    tvm_tirx.ir.assert_structural_equal(tvm_model, Expected)
 
 
 def test_quantizelinear_default_axis_opset10():
@@ -12820,7 +14944,7 @@ def test_quantizelinear_output_dtype(opset):
                 R.output(gv)
             return gv
 
-    tvm.ir.assert_structural_equal(tvm_model, Expected)
+    tvm_tirx.ir.assert_structural_equal(tvm_model, Expected)
 
 
 @pytest.mark.parametrize("opset", [19, 21, 23, 24, 25])
@@ -12856,7 +14980,7 @@ def test_dequantizelinear_scale_dtype(opset):
                 R.output(gv)
             return gv
 
-    tvm.ir.assert_structural_equal(tvm_model, Expected)
+    tvm_tirx.ir.assert_structural_equal(tvm_model, Expected)
 
 
 @pytest.mark.parametrize("opset", [23, 24, 25])
@@ -12897,7 +15021,7 @@ def test_dequantizelinear_output_dtype(opset):
                 R.output(gv)
             return gv
 
-    tvm.ir.assert_structural_equal(tvm_model, Expected)
+    tvm_tirx.ir.assert_structural_equal(tvm_model, Expected)
 
 
 @pytest.mark.parametrize("opset", [19, 21, 23, 24, 25])
@@ -12931,7 +15055,7 @@ def test_quantizelinear_integer_saturate(opset):
                 R.output(gv)
             return gv
 
-    tvm.ir.assert_structural_equal(tvm_model, Expected)
+    tvm_tirx.ir.assert_structural_equal(tvm_model, Expected)
 
 
 @pytest.mark.parametrize("opset", [19, 21, 23, 24, 25])
@@ -13038,5 +15162,967 @@ def test_quantizelinear_output_dtype_mismatch(opset):
         from_onnx(model, opset=opset, keep_params_in_input=True)
 
 
+def test_qlinearmatmul():
+    """Verify numerical correctness of QLinearMatMul against ONNX Runtime and reference."""
+
+    np_dtype_map = {
+        "uint8": (np.uint8, TensorProto.UINT8),
+        "int8": (np.int8, TensorProto.INT8),
+    }
+
+    def verify_qlinearmatmul(
+        a_shape,
+        b_shape,
+        a_dtype="uint8",
+        b_dtype="uint8",
+        y_dtype="uint8",
+        a_scale_shape=(),
+        b_scale_shape=(),
+        y_scale_shape=(),
+        opset=10,
+        seed=42,
+    ):
+        rng = np.random.RandomState(seed)
+        a_np_dtype, a_proto = np_dtype_map[a_dtype]
+        b_np_dtype, b_proto = np_dtype_map[b_dtype]
+        y_np_dtype, y_proto = np_dtype_map[y_dtype]
+
+        if a_dtype == "uint8":
+            a = rng.randint(120, 136, size=a_shape).astype(a_np_dtype)
+            a_zp = np.full(a_scale_shape, 128, dtype=a_np_dtype)
+        else:
+            a = rng.randint(-8, 8, size=a_shape).astype(a_np_dtype)
+            a_zp = np.full(a_scale_shape, 0, dtype=a_np_dtype)
+
+        if b_dtype == "uint8":
+            b = rng.randint(120, 136, size=b_shape).astype(b_np_dtype)
+            b_zp = np.full(b_scale_shape, 128, dtype=b_np_dtype)
+        else:
+            b = rng.randint(-8, 8, size=b_shape).astype(b_np_dtype)
+            b_zp = np.full(b_scale_shape, 0, dtype=b_np_dtype)
+
+        if y_dtype == "uint8":
+            y_zp = np.full(y_scale_shape, 128, dtype=y_np_dtype)
+        else:
+            y_zp = np.full(y_scale_shape, 0, dtype=y_np_dtype)
+
+        a_scale = np.full(a_scale_shape, 0.5, dtype=np.float32)
+        b_scale = np.full(b_scale_shape, 0.25, dtype=np.float32)
+        y_scale = np.full(y_scale_shape, 2.0, dtype=np.float32)
+
+        node = helper.make_node(
+            "QLinearMatMul",
+            inputs=["a", "a_scale", "a_zp", "b", "b_scale", "b_zp", "y_scale", "y_zp"],
+            outputs=["y"],
+        )
+
+        y_shape = list(np.matmul(np.zeros(a_shape), np.zeros(b_shape)).shape)
+
+        graph = helper.make_graph(
+            [node],
+            "qlinearmatmul_test",
+            inputs=[
+                helper.make_tensor_value_info("a", a_proto, a_shape),
+                helper.make_tensor_value_info("a_scale", TensorProto.FLOAT, list(a_scale_shape)),
+                helper.make_tensor_value_info("a_zp", a_proto, list(a_scale_shape)),
+                helper.make_tensor_value_info("b", b_proto, b_shape),
+                helper.make_tensor_value_info("b_scale", TensorProto.FLOAT, list(b_scale_shape)),
+                helper.make_tensor_value_info("b_zp", b_proto, list(b_scale_shape)),
+                helper.make_tensor_value_info("y_scale", TensorProto.FLOAT, list(y_scale_shape)),
+                helper.make_tensor_value_info("y_zp", y_proto, list(y_scale_shape)),
+            ],
+            outputs=[helper.make_tensor_value_info("y", y_proto, y_shape)],
+        )
+        model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", opset)])
+        inputs = {
+            "a": a,
+            "a_scale": a_scale,
+            "a_zp": a_zp,
+            "b": b,
+            "b_scale": b_scale,
+            "b_zp": b_zp,
+            "y_scale": y_scale,
+            "y_zp": y_zp,
+        }
+        check_correctness(model, inputs=inputs, opset=opset)
+
+    def verify_qlinearmatmul_ref(
+        a_shape,
+        b_shape,
+        a_dtype="uint8",
+        b_dtype="uint8",
+        y_dtype="uint8",
+        a_scale_shape=(),
+        b_scale_shape=(),
+        y_scale_shape=(),
+        opset=10,
+        seed=42,
+    ):
+        rng = np.random.RandomState(seed)
+        a_np_dtype, a_proto = np_dtype_map[a_dtype]
+        b_np_dtype, b_proto = np_dtype_map[b_dtype]
+        y_np_dtype, y_proto = np_dtype_map[y_dtype]
+
+        if a_dtype == "uint8":
+            a = rng.randint(120, 136, size=a_shape).astype(a_np_dtype)
+            a_zp = np.full(a_scale_shape, 128, dtype=a_np_dtype)
+        else:
+            a = rng.randint(-8, 8, size=a_shape).astype(a_np_dtype)
+            a_zp = np.full(a_scale_shape, 0, dtype=a_np_dtype)
+
+        if b_dtype == "uint8":
+            b = rng.randint(120, 136, size=b_shape).astype(b_np_dtype)
+            b_zp = np.full(b_scale_shape, 128, dtype=b_np_dtype)
+        else:
+            b = rng.randint(-8, 8, size=b_shape).astype(b_np_dtype)
+            b_zp = np.full(b_scale_shape, 0, dtype=b_np_dtype)
+
+        if y_dtype == "uint8":
+            y_zp = np.full(y_scale_shape, 128, dtype=y_np_dtype)
+        else:
+            y_zp = np.full(y_scale_shape, 0, dtype=y_np_dtype)
+
+        a_scale = np.full(a_scale_shape, 0.5, dtype=np.float32)
+        b_scale = np.full(b_scale_shape, 0.25, dtype=np.float32)
+        y_scale = np.full(y_scale_shape, 2.0, dtype=np.float32)
+
+        # Reference calculation
+        a_int32 = a.astype(np.int32)
+        b_int32 = b.astype(np.int32)
+        a_zp_i = a_zp.astype(np.int32)
+        b_zp_i = b_zp.astype(np.int32)
+        if a.ndim >= 2 and a_zp_i.ndim == 1:
+            a_zp_i = np.expand_dims(a_zp_i, axis=-1)
+        if b.ndim >= 2 and b_zp_i.ndim == 1:
+            b_zp_i = np.expand_dims(b_zp_i, axis=0)
+
+        matmul_int32 = np.matmul(a_int32 - a_zp_i, b_int32 - b_zp_i)
+        as_f = a_scale.copy()
+        bs_f = b_scale.copy()
+        ys_f = y_scale.copy()
+        yz_f = y_zp.astype(np.float32)
+
+        if b.ndim >= 2 and as_f.ndim == 1:
+            as_f = np.expand_dims(as_f, axis=-1)
+        elif b.ndim == 1 and as_f.ndim >= 2 and as_f.shape[-1] == 1:
+            as_f = np.squeeze(as_f, axis=-1)
+
+        if a.ndim >= 2 and bs_f.ndim == 1:
+            bs_f = np.expand_dims(bs_f, axis=0)
+        elif a.ndim == 1 and bs_f.ndim >= 2 and bs_f.shape[-2] == 1:
+            bs_f = np.squeeze(bs_f, axis=-2)
+
+        if b.ndim >= 2 and a.ndim >= 2 and ys_f.ndim == 1:
+            if a.shape[-2] == ys_f.shape[0]:
+                ys_f = np.expand_dims(ys_f, axis=-1)
+                yz_f = np.expand_dims(yz_f, axis=-1)
+            elif b.shape[-1] == ys_f.shape[0]:
+                ys_f = np.expand_dims(ys_f, axis=0)
+                yz_f = np.expand_dims(yz_f, axis=0)
+
+        scaled = matmul_int32.astype(np.float32) * (as_f * bs_f) / ys_f
+        rounded = np.round(scaled) + yz_f
+        min_v, max_v = (0, 255) if y_dtype == "uint8" else (-128, 127)
+        ref_out = np.clip(rounded, min_v, max_v).astype(y_np_dtype)
+
+        node = helper.make_node(
+            "QLinearMatMul",
+            inputs=["a", "a_scale", "a_zp", "b", "b_scale", "b_zp", "y_scale", "y_zp"],
+            outputs=["y"],
+        )
+        y_shape = list(ref_out.shape)
+
+        graph = helper.make_graph(
+            [node],
+            "qlinearmatmul_ref_test",
+            inputs=[
+                helper.make_tensor_value_info("a", a_proto, a_shape),
+                helper.make_tensor_value_info("a_scale", TensorProto.FLOAT, list(a_scale_shape)),
+                helper.make_tensor_value_info("a_zp", a_proto, list(a_scale_shape)),
+                helper.make_tensor_value_info("b", b_proto, b_shape),
+                helper.make_tensor_value_info("b_scale", TensorProto.FLOAT, list(b_scale_shape)),
+                helper.make_tensor_value_info("b_zp", b_proto, list(b_scale_shape)),
+                helper.make_tensor_value_info("y_scale", TensorProto.FLOAT, list(y_scale_shape)),
+                helper.make_tensor_value_info("y_zp", y_proto, list(y_scale_shape)),
+            ],
+            outputs=[helper.make_tensor_value_info("y", y_proto, y_shape)],
+        )
+        model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", opset)])
+        inputs = {
+            "a": a,
+            "a_scale": a_scale,
+            "a_zp": a_zp,
+            "b": b,
+            "b_scale": b_scale,
+            "b_zp": b_zp,
+            "y_scale": y_scale,
+            "y_zp": y_zp,
+        }
+        tvm_out = run_in_tvm(model, inputs=inputs, opset=opset)
+        tvm_val = tvm_out[0].numpy() if isinstance(tvm_out, list | tuple) else tvm_out.numpy()
+        assert tvm_val.shape == ref_out.shape
+        np.testing.assert_allclose(tvm_val, ref_out, atol=1e-5)
+
+    # 2D uint8 with in-range output
+    verify_qlinearmatmul(
+        [2, 3], [3, 4], a_dtype="uint8", b_dtype="uint8", y_dtype="uint8", opset=10
+    )
+    # 2D int8
+    verify_qlinearmatmul([3, 4], [4, 2], a_dtype="int8", b_dtype="int8", y_dtype="int8", opset=10)
+    # 3D batched int8
+    verify_qlinearmatmul(
+        [2, 3, 4], [2, 4, 5], a_dtype="int8", b_dtype="int8", y_dtype="int8", opset=10
+    )
+    # 3D batched uint8
+    verify_qlinearmatmul(
+        [2, 3, 4], [2, 4, 5], a_dtype="uint8", b_dtype="uint8", y_dtype="uint8", opset=10
+    )
+    # Opset 21 uint8
+    verify_qlinearmatmul(
+        [2, 3], [3, 4], a_dtype="uint8", b_dtype="uint8", y_dtype="uint8", opset=21
+    )
+    # Opset 21 int8
+    verify_qlinearmatmul([2, 3], [3, 4], a_dtype="int8", b_dtype="int8", y_dtype="int8", opset=21)
+    # Mixed signedness uint8/int8
+    verify_qlinearmatmul([2, 3], [3, 4], a_dtype="uint8", b_dtype="int8", y_dtype="uint8", opset=10)
+    # Matrix-vector (2D x 1D -> 1D)
+    verify_qlinearmatmul([2, 3], [3], a_dtype="uint8", b_dtype="uint8", y_dtype="uint8", opset=10)
+    # Vector-matrix (1D x 2D -> 1D)
+    verify_qlinearmatmul([3], [3, 4], a_dtype="uint8", b_dtype="uint8", y_dtype="uint8", opset=10)
+    # Batched matrix-vector (3D x 1D -> 2D)
+    verify_qlinearmatmul(
+        [2, 3, 4], [4], a_dtype="uint8", b_dtype="uint8", y_dtype="uint8", opset=10
+    )
+    # Per-column parameter on B
+    verify_qlinearmatmul(
+        [2, 3], [3, 4], a_dtype="uint8", b_dtype="uint8", y_dtype="uint8", b_scale_shape=(4,)
+    )
+    # Batched per-column parameter on B
+    verify_qlinearmatmul(
+        [2, 3, 4],
+        [2, 4, 5],
+        a_dtype="uint8",
+        b_dtype="uint8",
+        y_dtype="uint8",
+        b_scale_shape=(2, 1, 5),
+    )
+
+    # Reference tests for cases unsupported by ORT (per-row A and int8/uint8)
+    verify_qlinearmatmul_ref(
+        [2, 3], [3, 4], a_dtype="uint8", b_dtype="uint8", y_dtype="uint8", a_scale_shape=(2,)
+    )
+    verify_qlinearmatmul_ref(
+        [2, 3, 4],
+        [2, 4, 5],
+        a_dtype="uint8",
+        b_dtype="uint8",
+        y_dtype="uint8",
+        a_scale_shape=(2, 3, 1),
+    )
+    verify_qlinearmatmul_ref([2, 3], [3, 4], a_dtype="int8", b_dtype="uint8", y_dtype="int8")
+
+
+def test_qlinearmatmul_float8_unsupported():
+    """Verify that float8 inputs and outputs in QLinearMatMul are rejected with NotImplementedError."""
+    node = helper.make_node(
+        "QLinearMatMul",
+        inputs=["a", "a_scale", "a_zp", "b", "b_scale", "b_zp", "y_scale", "y_zp"],
+        outputs=["y"],
+    )
+    # TensorProto.FLOAT8E4M3FN is type 17
+    graph = helper.make_graph(
+        [node],
+        "test_float8",
+        inputs=[
+            helper.make_tensor_value_info("a", 17, [2, 3]),
+            helper.make_tensor_value_info("a_scale", TensorProto.FLOAT, []),
+            helper.make_tensor_value_info("a_zp", 17, []),
+            helper.make_tensor_value_info("b", 17, [3, 4]),
+            helper.make_tensor_value_info("b_scale", TensorProto.FLOAT, []),
+            helper.make_tensor_value_info("b_zp", 17, []),
+            helper.make_tensor_value_info("y_scale", TensorProto.FLOAT, []),
+            helper.make_tensor_value_info("y_zp", 17, []),
+        ],
+        outputs=[helper.make_tensor_value_info("y", 17, [2, 4])],
+    )
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 21)])
+    with pytest.raises(NotImplementedError, match="Float8 operands and outputs"):
+        from_onnx(model, opset=21, keep_params_in_input=True)
+
+
+def test_qlinearmatmul_singleton_scales_output_shape():
+    """Singleton [1]-shape scales and zero points must not alter the MatMul output rank.
+
+    A valid a_scale:[1] on [3] @ [3,4] must still produce output [4], not [1,4].
+    """
+    a = np.array([2, 3, 4], dtype=np.uint8)
+    b = np.array([[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0]], dtype=np.uint8)
+    # All quantization parameters as [1]-shape (singleton) arrays
+    a_scale = np.array([0.5], dtype=np.float32)
+    a_zp = np.array([0], dtype=np.uint8)
+    b_scale = np.array([0.5], dtype=np.float32)
+    b_zp = np.array([0], dtype=np.uint8)
+    y_scale = np.array([1.0], dtype=np.float32)
+    y_zp = np.array([0], dtype=np.uint8)
+
+    node = helper.make_node(
+        "QLinearMatMul",
+        inputs=["a", "a_scale", "a_zp", "b", "b_scale", "b_zp", "y_scale", "y_zp"],
+        outputs=["y"],
+    )
+    graph = helper.make_graph(
+        [node],
+        "singleton_test",
+        inputs=[
+            helper.make_tensor_value_info("a", TensorProto.UINT8, [3]),
+            helper.make_tensor_value_info("a_scale", TensorProto.FLOAT, [1]),
+            helper.make_tensor_value_info("a_zp", TensorProto.UINT8, [1]),
+            helper.make_tensor_value_info("b", TensorProto.UINT8, [3, 4]),
+            helper.make_tensor_value_info("b_scale", TensorProto.FLOAT, [1]),
+            helper.make_tensor_value_info("b_zp", TensorProto.UINT8, [1]),
+            helper.make_tensor_value_info("y_scale", TensorProto.FLOAT, [1]),
+            helper.make_tensor_value_info("y_zp", TensorProto.UINT8, [1]),
+        ],
+        outputs=[helper.make_tensor_value_info("y", TensorProto.UINT8, [4])],
+    )
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 10)])
+    inputs = {
+        "a": a,
+        "a_scale": a_scale,
+        "a_zp": a_zp,
+        "b": b,
+        "b_scale": b_scale,
+        "b_zp": b_zp,
+        "y_scale": y_scale,
+        "y_zp": y_zp,
+    }
+    tvm_out = run_in_tvm(model, inputs=inputs, opset=10)
+    tvm_val = tvm_out[0].numpy() if isinstance(tvm_out, list | tuple) else tvm_out.numpy()
+    # Output must be rank-1, shape [4], not rank-2 [1,4]
+    assert tvm_val.shape == (4,), f"Expected shape (4,) but got {tvm_val.shape}"
+    # Reference: (a - a_zp) @ (b - b_zp) * (a_scale * b_scale / y_scale) + y_zp
+    ref = np.clip(
+        np.round(
+            np.matmul(a.astype(np.int32), b.astype(np.int32)).astype(np.float32) * (0.5 * 0.5 / 1.0)
+        ),
+        0,
+        255,
+    ).astype(np.uint8)
+    np.testing.assert_array_equal(tvm_val, ref)
+
+    # Matrix-vector case: [4, 3] @ [3] -> [4]
+    a_mv = np.array([[1, 2, 3], [4, 5, 6], [7, 8, 9], [1, 0, 1]], dtype=np.uint8)
+    b_mv = np.array([2, 1, 0], dtype=np.uint8)
+    node_mv = helper.make_node(
+        "QLinearMatMul",
+        inputs=["a", "a_scale", "a_zp", "b", "b_scale", "b_zp", "y_scale", "y_zp"],
+        outputs=["y"],
+    )
+    graph_mv = helper.make_graph(
+        [node_mv],
+        "singleton_mv_test",
+        inputs=[
+            helper.make_tensor_value_info("a", TensorProto.UINT8, [4, 3]),
+            helper.make_tensor_value_info("a_scale", TensorProto.FLOAT, [1]),
+            helper.make_tensor_value_info("a_zp", TensorProto.UINT8, [1]),
+            helper.make_tensor_value_info("b", TensorProto.UINT8, [3]),
+            helper.make_tensor_value_info("b_scale", TensorProto.FLOAT, [1]),
+            helper.make_tensor_value_info("b_zp", TensorProto.UINT8, [1]),
+            helper.make_tensor_value_info("y_scale", TensorProto.FLOAT, [1]),
+            helper.make_tensor_value_info("y_zp", TensorProto.UINT8, [1]),
+        ],
+        outputs=[helper.make_tensor_value_info("y", TensorProto.UINT8, [4])],
+    )
+    model_mv = helper.make_model(graph_mv, opset_imports=[helper.make_opsetid("", 10)])
+    inputs_mv = {
+        "a": a_mv,
+        "a_scale": a_scale,
+        "a_zp": a_zp,
+        "b": b_mv,
+        "b_scale": b_scale,
+        "b_zp": b_zp,
+        "y_scale": y_scale,
+        "y_zp": y_zp,
+    }
+    tvm_out_mv = run_in_tvm(model_mv, inputs=inputs_mv, opset=10)
+    tvm_val_mv = (
+        tvm_out_mv[0].numpy() if isinstance(tvm_out_mv, list | tuple) else tvm_out_mv.numpy()
+    )
+    assert tvm_val_mv.shape == (4,), f"Expected shape (4,) but got {tvm_val_mv.shape}"
+    ref_mv = np.clip(
+        np.round(
+            np.matmul(a_mv.astype(np.int32), b_mv.astype(np.int32)).astype(np.float32)
+            * (0.5 * 0.5 / 1.0)
+        ),
+        0,
+        255,
+    ).astype(np.uint8)
+    np.testing.assert_array_equal(tvm_val_mv, ref_mv)
+
+    # Vector-vector dot product case: [3] @ [3] -> ()
+    a_vv = np.array([2, 3, 4], dtype=np.uint8)
+    b_vv = np.array([1, 2, 1], dtype=np.uint8)
+    node_vv = helper.make_node(
+        "QLinearMatMul",
+        inputs=["a", "a_scale", "a_zp", "b", "b_scale", "b_zp", "y_scale", "y_zp"],
+        outputs=["y"],
+    )
+    graph_vv = helper.make_graph(
+        [node_vv],
+        "singleton_vv_test",
+        inputs=[
+            helper.make_tensor_value_info("a", TensorProto.UINT8, [3]),
+            helper.make_tensor_value_info("a_scale", TensorProto.FLOAT, [1]),
+            helper.make_tensor_value_info("a_zp", TensorProto.UINT8, [1]),
+            helper.make_tensor_value_info("b", TensorProto.UINT8, [3]),
+            helper.make_tensor_value_info("b_scale", TensorProto.FLOAT, [1]),
+            helper.make_tensor_value_info("b_zp", TensorProto.UINT8, [1]),
+            helper.make_tensor_value_info("y_scale", TensorProto.FLOAT, [1]),
+            helper.make_tensor_value_info("y_zp", TensorProto.UINT8, [1]),
+        ],
+        outputs=[helper.make_tensor_value_info("y", TensorProto.UINT8, [])],
+    )
+    model_vv = helper.make_model(graph_vv, opset_imports=[helper.make_opsetid("", 10)])
+    inputs_vv = {
+        "a": a_vv,
+        "a_scale": a_scale,
+        "a_zp": a_zp,
+        "b": b_vv,
+        "b_scale": b_scale,
+        "b_zp": b_zp,
+        "y_scale": y_scale,
+        "y_zp": y_zp,
+    }
+    tvm_out_vv = run_in_tvm(model_vv, inputs=inputs_vv, opset=10)
+    tvm_val_vv = (
+        tvm_out_vv[0].numpy() if isinstance(tvm_out_vv, list | tuple) else tvm_out_vv.numpy()
+    )
+    assert tvm_val_vv.shape == (), f"Expected scalar shape () but got {tvm_val_vv.shape}"
+    ref_vv = np.clip(
+        np.round(
+            np.matmul(a_vv.astype(np.int32), b_vv.astype(np.int32)).astype(np.float32)
+            * (0.5 * 0.5 / 1.0)
+        ),
+        0,
+        255,
+    ).astype(np.uint8)
+    np.testing.assert_array_equal(tvm_val_vv, ref_vv)
+
+
+def test_dft():
+    """Verify numerical correctness of DFT against ONNX Runtime."""
+
+    def verify_dft(
+        x,
+        dft_length=None,
+        axis=1,
+        inverse=0,
+        onesided=0,
+        opset=17,
+    ):
+        inputs_list = ["x"]
+        graph_inputs = [helper.make_tensor_value_info("x", TensorProto.FLOAT, list(x.shape))]
+        feed_inputs = {"x": x}
+
+        attrs = {"inverse": inverse, "onesided": onesided}
+        initializers = []
+        if opset < 20:
+            attrs["axis"] = axis
+            if dft_length is not None:
+                inputs_list.append("dft_length")
+                initializers.append(
+                    helper.make_tensor("dft_length", TensorProto.INT64, [], [dft_length])
+                )
+        else:
+            # opset 20: axis is 3rd input
+            if dft_length is not None:
+                inputs_list.append("dft_length")
+                initializers.append(
+                    helper.make_tensor("dft_length", TensorProto.INT64, [], [dft_length])
+                )
+            else:
+                inputs_list.append("")
+            inputs_list.append("axis")
+            initializers.append(helper.make_tensor("axis", TensorProto.INT64, [], [axis]))
+
+        node = helper.make_node("DFT", inputs=inputs_list, outputs=["y"], **attrs)
+
+        # Calculate expected output shape
+        y_shape = list(x.shape)
+        actual_axis = axis if axis >= 0 else len(x.shape) + axis
+        N = x.shape[actual_axis] if dft_length is None else dft_length
+        y_shape[actual_axis] = (N // 2 + 1) if onesided else N
+        y_shape[-1] = 2
+
+        graph = helper.make_graph(
+            [node],
+            "dft_test",
+            inputs=graph_inputs,
+            initializer=initializers,
+            outputs=[helper.make_tensor_value_info("y", TensorProto.FLOAT, y_shape)],
+        )
+        model = helper.make_model(
+            graph, opset_imports=[helper.make_opsetid("", opset)], ir_version=10
+        )
+        check_correctness(model, inputs=feed_inputs, opset=opset, atol=1e-4)
+
+    # 1. Real input, forward, full
+    x_real = np.random.randn(2, 6, 1).astype(np.float32)
+    verify_dft(x_real, axis=1, inverse=0, onesided=0, opset=17)
+
+    # 2. Real input, forward, onesided
+    verify_dft(x_real, axis=1, inverse=0, onesided=1, opset=17)
+
+    # 3. Complex input, inverse
+    x_comp = np.random.randn(2, 6, 2).astype(np.float32)
+    verify_dft(x_comp, axis=1, inverse=1, onesided=0, opset=17)
+
+    # 4. dft_length padding
+    verify_dft(x_real, dft_length=8, axis=1, inverse=0, onesided=0, opset=17)
+
+    # 5. dft_length truncating
+    verify_dft(x_real, dft_length=4, axis=1, inverse=0, onesided=1, opset=17)
+
+    # 6. Axis = 0
+    x_axis0 = np.random.randn(4, 3, 1).astype(np.float32)
+    verify_dft(x_axis0, axis=0, inverse=0, onesided=0, opset=17)
+
+    # 7. Opset 20
+    verify_dft(x_real, axis=1, inverse=0, onesided=1, opset=20)
+
+
+def test_dft_validation_and_errors():
+    """Verify DFT parameter validation and unsupported dynamic inputs."""
+    # 1. Non-constant axis in opset 20
+    node = helper.make_node("DFT", inputs=["x", "", "axis"], outputs=["y"])
+    graph = helper.make_graph(
+        [node],
+        "test_dyn_axis",
+        inputs=[
+            helper.make_tensor_value_info("x", TensorProto.FLOAT, [4, 3, 1]),
+            helper.make_tensor_value_info("axis", TensorProto.INT64, []),
+        ],
+        outputs=[helper.make_tensor_value_info("y", TensorProto.FLOAT, [4, 3, 2])],
+    )
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 20)])
+    with pytest.raises(NotImplementedError, match="Dynamic or non-constant axis"):
+        from_onnx(model, opset=20, keep_params_in_input=True)
+
+    # 2. Non-constant dft_length
+    node = helper.make_node("DFT", inputs=["x", "dft_length"], outputs=["y"], axis=1)
+    graph = helper.make_graph(
+        [node],
+        "test_dyn_len",
+        inputs=[
+            helper.make_tensor_value_info("x", TensorProto.FLOAT, [2, 6, 1]),
+            helper.make_tensor_value_info("dft_length", TensorProto.INT64, []),
+        ],
+        outputs=[helper.make_tensor_value_info("y", TensorProto.FLOAT, [2, 6, 2])],
+    )
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)])
+    with pytest.raises(NotImplementedError, match="Dynamic or non-constant dft_length"):
+        from_onnx(model, opset=17, keep_params_in_input=True)
+
+    # 3. Non-positive dft_length
+    node = helper.make_node("DFT", inputs=["x", "dft_length"], outputs=["y"], axis=1)
+    graph = helper.make_graph(
+        [node],
+        "test_neg_len",
+        inputs=[helper.make_tensor_value_info("x", TensorProto.FLOAT, [2, 6, 1])],
+        initializer=[helper.make_tensor("dft_length", TensorProto.INT64, [], [0])],
+        outputs=[helper.make_tensor_value_info("y", TensorProto.FLOAT, [2, 6, 2])],
+    )
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)])
+    with pytest.raises(ValueError, match="dft_length must be positive"):
+        from_onnx(model, opset=17, keep_params_in_input=True)
+
+    # 4. dft_length exceeding MAX_DFT_LENGTH (4096)
+    node = helper.make_node("DFT", inputs=["x", "dft_length"], outputs=["y"], axis=1)
+    graph = helper.make_graph(
+        [node],
+        "test_large_len",
+        inputs=[helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 5000, 1])],
+        initializer=[helper.make_tensor("dft_length", TensorProto.INT64, [], [5000])],
+        outputs=[helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 5000, 2])],
+    )
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)])
+    with pytest.raises(ValueError, match="exceeds maximum supported length"):
+        from_onnx(model, opset=17, keep_params_in_input=True)
+
+
+def test_dft_float16_precision():
+    """Verify that 512-point float16 DFT phases do not overflow or produce NaNs."""
+    N = 512
+    node = helper.make_node("DFT", inputs=["x"], outputs=["y"], axis=1)
+    graph = helper.make_graph(
+        [node],
+        "test_fp16_dft",
+        inputs=[helper.make_tensor_value_info("x", TensorProto.FLOAT16, [1, N, 1])],
+        outputs=[helper.make_tensor_value_info("y", TensorProto.FLOAT16, [1, N, 2])],
+    )
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)])
+    x_val = np.ones((1, N, 1), dtype=np.float16) * 0.01
+    tvm_out = run_in_tvm(model, inputs={"x": x_val}, opset=17)
+    res = tvm_out[0].numpy() if isinstance(tvm_out, list | tuple) else tvm_out.numpy()
+    assert not np.isnan(res).any()
+    assert not np.isinf(res).any()
+    assert res.dtype == np.float16
+
+
+def test_dft_float16_inverse_overflow():
+    """Verify float16 inverse DFT does not overflow before normalization.
+
+    Two real float16 samples of 40000 have an unnormalized sum of 80000, which is
+    infinity in float16 (max representable ~65504).  The inverse normalization
+    divides by N=2 to recover 40000, but only if the intermediate arithmetic is kept
+    in float32.  Without the fix this test produces inf in the output.
+    """
+    # Build a minimal inverse DFT: N=2, complex input representing two 40000 samples
+    N = 2
+    # Complex representation: [[40000+0j, 40000+0j]] shaped [1, N, 2]
+    x_cplx = np.zeros((1, N, 2), dtype=np.float16)
+    x_cplx[0, 0, 0] = 40000.0  # real
+    x_cplx[0, 1, 0] = 40000.0  # real
+
+    node = helper.make_node("DFT", inputs=["x"], outputs=["y"], inverse=1, axis=1)
+    graph = helper.make_graph(
+        [node],
+        "test_fp16_idft_overflow",
+        inputs=[helper.make_tensor_value_info("x", TensorProto.FLOAT16, [1, N, 2])],
+        outputs=[helper.make_tensor_value_info("y", TensorProto.FLOAT16, [1, N, 2])],
+    )
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)])
+    tvm_out = run_in_tvm(model, inputs={"x": x_cplx}, opset=17)
+    res = tvm_out[0].numpy() if isinstance(tvm_out, list | tuple) else tvm_out.numpy()
+    # The output should be finite and representable in float16
+    assert not np.isnan(res).any(), f"Got NaN in inverse float16 DFT output: {res}"
+    assert not np.isinf(res).any(), f"Got Inf in inverse float16 DFT output: {res}"
+    assert res.dtype == np.float16
+
+
+def test_qlinearconv():
+    """Verify numerical correctness of QLinearConv against ONNX Runtime."""
+
+    def verify_qlinearconv(
+        x_shape,
+        w_shape,
+        strides=None,
+        pads=None,
+        dilations=None,
+        auto_pad=None,
+        group=1,
+        with_bias=True,
+        dtype="uint8",
+        w_scale_shape=(),
+        w_zp_shape=(),
+        opset=10,
+        seed=42,
+    ):
+        rng = np.random.RandomState(seed)
+        is_int8 = dtype == "int8"
+        proto = TensorProto.INT8 if is_int8 else TensorProto.UINT8
+        np_dtype = np.int8 if is_int8 else np.uint8
+
+        if is_int8:
+            x = rng.randint(-8, 8, size=x_shape).astype(np_dtype)
+            x_zp = np.array(0, dtype=np_dtype)
+            w = rng.randint(-8, 8, size=w_shape).astype(np_dtype)
+            w_zp = np.full(w_zp_shape, 0, dtype=np_dtype)
+            y_zp = np.array(0, dtype=np_dtype)
+        else:
+            x = rng.randint(120, 136, size=x_shape).astype(np_dtype)
+            x_zp = np.array(128, dtype=np_dtype)
+            w = rng.randint(116, 128, size=w_shape).astype(np_dtype)
+            w_zp = np.full(w_zp_shape, 120, dtype=np_dtype)
+            y_zp = np.array(128, dtype=np_dtype)
+
+        x_scale = np.array(0.5, dtype=np.float32)
+        if len(w_scale_shape) > 0:
+            w_scale = np.linspace(
+                0.1, 0.5, num=int(np.prod(w_scale_shape)), dtype=np.float32
+            ).reshape(w_scale_shape)
+        else:
+            w_scale = np.array(0.25, dtype=np.float32)
+        y_scale = np.array(2.0, dtype=np.float32)
+
+        inputs_list = ["x", "x_scale", "x_zp", "w", "w_scale", "w_zp", "y_scale", "y_zp"]
+        graph_inputs = [
+            helper.make_tensor_value_info("x", proto, x_shape),
+            helper.make_tensor_value_info("x_scale", TensorProto.FLOAT, []),
+            helper.make_tensor_value_info("x_zp", proto, []),
+            helper.make_tensor_value_info("w", proto, w_shape),
+            helper.make_tensor_value_info("w_scale", TensorProto.FLOAT, list(w_scale_shape)),
+            helper.make_tensor_value_info("w_zp", proto, list(w_zp_shape)),
+            helper.make_tensor_value_info("y_scale", TensorProto.FLOAT, []),
+            helper.make_tensor_value_info("y_zp", proto, []),
+        ]
+
+        feed_inputs = {
+            "x": x,
+            "x_scale": x_scale,
+            "x_zp": x_zp,
+            "w": w,
+            "w_scale": w_scale,
+            "w_zp": w_zp,
+            "y_scale": y_scale,
+            "y_zp": y_zp,
+        }
+
+        if with_bias:
+            B = rng.randint(-5, 5, size=[w_shape[0]]).astype(np.int32)
+            inputs_list.append("B")
+            graph_inputs.append(helper.make_tensor_value_info("B", TensorProto.INT32, [w_shape[0]]))
+            feed_inputs["B"] = B
+
+        kwargs = {"group": group, "kernel_shape": w_shape[2:]}
+        if strides is not None:
+            kwargs["strides"] = strides
+        if dilations is not None:
+            kwargs["dilations"] = dilations
+        if pads is not None:
+            kwargs["pads"] = pads
+        if auto_pad is not None:
+            kwargs["auto_pad"] = auto_pad
+
+        node = helper.make_node(
+            "QLinearConv",
+            inputs=inputs_list,
+            outputs=["y"],
+            **kwargs,
+        )
+
+        graph = helper.make_graph(
+            [node],
+            "qlinearconv_test",
+            inputs=graph_inputs,
+            outputs=[helper.make_tensor_value_info("y", proto, None)],
+        )
+        model = helper.make_model(
+            graph, opset_imports=[helper.make_opsetid("", opset)], ir_version=8
+        )
+        check_correctness(model, inputs=feed_inputs, opset=opset, check_dtypes=True)
+
+    # 1. 2D Conv with bias (in-range uint8)
+    verify_qlinearconv([1, 1, 4, 4], [1, 1, 2, 2], pads=[0, 0, 0, 0], with_bias=True)
+    # 2. 2D Conv without bias
+    verify_qlinearconv([1, 1, 4, 4], [1, 1, 2, 2], pads=[0, 0, 0, 0], with_bias=False)
+    # 3. Multi-channel 2D Conv
+    verify_qlinearconv([2, 3, 5, 5], [4, 3, 3, 3], pads=[1, 1, 1, 1], with_bias=True)
+    # 4. 1D Conv
+    verify_qlinearconv([1, 1, 8], [1, 1, 3], strides=[1], dilations=[1], pads=[0, 0])
+    # 5. 3D Conv
+    verify_qlinearconv(
+        [1, 1, 4, 4, 4],
+        [1, 1, 2, 2, 2],
+        strides=[1, 1, 1],
+        dilations=[1, 1, 1],
+        pads=[0, 0, 0, 0, 0, 0],
+    )
+    # 6. SAME_UPPER automatic padding (even kernel on odd spatial dimension to create asymmetric padding)
+    verify_qlinearconv([1, 1, 5, 5], [1, 1, 2, 2], auto_pad="SAME_UPPER")
+    # 7. SAME_LOWER automatic padding (even kernel on odd spatial dimension to distinguish from SAME_UPPER)
+    verify_qlinearconv([1, 1, 5, 5], [1, 1, 2, 2], auto_pad="SAME_LOWER")
+    # 8. VALID automatic padding
+    verify_qlinearconv([1, 1, 4, 4], [1, 1, 3, 3], auto_pad="VALID")
+    # 9. Non-unit strides and dilations
+    verify_qlinearconv(
+        [1, 1, 8, 8], [1, 1, 3, 3], strides=[2, 2], dilations=[2, 2], pads=[0, 0, 0, 0]
+    )
+    # 10. Grouped Conv
+    verify_qlinearconv([1, 4, 4, 4], [4, 2, 2, 2], group=2, pads=[0, 0, 0, 0])
+    # 11. Signed int8 quantization
+    verify_qlinearconv([1, 1, 4, 4], [1, 1, 2, 2], dtype="int8", pads=[0, 0, 0, 0], with_bias=True)
+    # 12. Distinct per-output-channel weight scales and zero-points
+    verify_qlinearconv(
+        [1, 2, 4, 4],
+        [4, 2, 2, 2],
+        w_scale_shape=(4,),
+        w_zp_shape=(4,),
+        pads=[0, 0, 0, 0],
+        with_bias=True,
+    )
+    # 13. Unequal input/output channels with bias
+    verify_qlinearconv([1, 3, 5, 5], [5, 3, 2, 2], pads=[0, 0, 0, 0], with_bias=True)
+
+
+def test_qlinearconv_precision_cancellation():
+    """Verify that 1x1 conv over 261 uint8 channels with large bias keeps precision in int32."""
+    channels = 261
+    x = np.full([1, channels, 1, 1], 254, dtype=np.uint8)
+    w = np.full([1, channels, 1, 1], 254, dtype=np.uint8)
+    x_scale = np.array(1.0, dtype=np.float32)
+    x_zp = np.array(0, dtype=np.uint8)
+    w_scale = np.array(1.0, dtype=np.float32)
+    w_zp = np.array(0, dtype=np.uint8)
+    y_scale = np.array(1.0, dtype=np.float32)
+    y_zp = np.array(0, dtype=np.uint8)
+    bias = np.array([-16838675], dtype=np.int32)
+
+    inputs_list = ["x", "x_scale", "x_zp", "w", "w_scale", "w_zp", "y_scale", "y_zp", "B"]
+    graph_inputs = [
+        helper.make_tensor_value_info("x", TensorProto.UINT8, [1, channels, 1, 1]),
+        helper.make_tensor_value_info("x_scale", TensorProto.FLOAT, []),
+        helper.make_tensor_value_info("x_zp", TensorProto.UINT8, []),
+        helper.make_tensor_value_info("w", TensorProto.UINT8, [1, channels, 1, 1]),
+        helper.make_tensor_value_info("w_scale", TensorProto.FLOAT, []),
+        helper.make_tensor_value_info("w_zp", TensorProto.UINT8, []),
+        helper.make_tensor_value_info("y_scale", TensorProto.FLOAT, []),
+        helper.make_tensor_value_info("y_zp", TensorProto.UINT8, []),
+        helper.make_tensor_value_info("B", TensorProto.INT32, [1]),
+    ]
+    node = helper.make_node(
+        "QLinearConv",
+        inputs=inputs_list,
+        outputs=["y"],
+        kernel_shape=[1, 1],
+    )
+    graph = helper.make_graph(
+        [node],
+        "qlinearconv_cancel_test",
+        inputs=graph_inputs,
+        outputs=[helper.make_tensor_value_info("y", TensorProto.UINT8, [1, 1, 1, 1])],
+    )
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 10)], ir_version=8)
+    feed_inputs = {
+        "x": x,
+        "x_scale": x_scale,
+        "x_zp": x_zp,
+        "w": w,
+        "w_scale": w_scale,
+        "w_zp": w_zp,
+        "y_scale": y_scale,
+        "y_zp": y_zp,
+        "B": bias,
+    }
+    tvm_out = run_in_tvm(model, inputs=feed_inputs, opset=10)
+    tvm_val = tvm_out[0].numpy() if isinstance(tvm_out, list | tuple) else tvm_out.numpy()
+    assert tvm_val[0, 0, 0, 0] == 1
+    check_correctness(model, inputs=feed_inputs, opset=10, check_dtypes=True)
+
+
+def test_qlinearconv_no_kernel_shape_attr():
+    """QLinearConv must work when kernel_shape attribute is omitted (inferred from weight shape).
+
+    Uses a 2D conv without supplying kernel_shape in the ONNX node attributes to
+    exercise the weight_norm.ty.shape.values[2:] inference path.
+    """
+    x = np.array(
+        [[[[1, 2, 3, 4], [5, 6, 7, 8], [9, 10, 11, 12], [13, 14, 15, 16]]]], dtype=np.uint8
+    )
+    w = np.ones((1, 1, 2, 2), dtype=np.uint8)
+    x_scale = np.array(1.0, dtype=np.float32)
+    x_zp = np.array(0, dtype=np.uint8)
+    w_scale = np.array(1.0, dtype=np.float32)
+    w_zp = np.array(0, dtype=np.uint8)
+    y_scale = np.array(4.0, dtype=np.float32)
+    y_zp = np.array(0, dtype=np.uint8)
+
+    # NOTE: no kernel_shape attribute — it must be inferred from w.shape[2:]
+    node = helper.make_node(
+        "QLinearConv",
+        inputs=["x", "x_scale", "x_zp", "w", "w_scale", "w_zp", "y_scale", "y_zp"],
+        outputs=["y"],
+        # no kernel_shape here
+    )
+    graph = helper.make_graph(
+        [node],
+        "qlinearconv_no_kshape",
+        inputs=[
+            helper.make_tensor_value_info("x", TensorProto.UINT8, [1, 1, 4, 4]),
+            helper.make_tensor_value_info("x_scale", TensorProto.FLOAT, []),
+            helper.make_tensor_value_info("x_zp", TensorProto.UINT8, []),
+            helper.make_tensor_value_info("w", TensorProto.UINT8, [1, 1, 2, 2]),
+            helper.make_tensor_value_info("w_scale", TensorProto.FLOAT, []),
+            helper.make_tensor_value_info("w_zp", TensorProto.UINT8, []),
+            helper.make_tensor_value_info("y_scale", TensorProto.FLOAT, []),
+            helper.make_tensor_value_info("y_zp", TensorProto.UINT8, []),
+        ],
+        outputs=[helper.make_tensor_value_info("y", TensorProto.UINT8, None)],
+    )
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 10)], ir_version=8)
+    feed_inputs = {
+        "x": x,
+        "x_scale": x_scale,
+        "x_zp": x_zp,
+        "w": w,
+        "w_scale": w_scale,
+        "w_zp": w_zp,
+        "y_scale": y_scale,
+        "y_zp": y_zp,
+    }
+    check_correctness(model, inputs=feed_inputs, opset=10, check_dtypes=True)
+
+
+def test_qlinearconv_scale_overflow():
+    """Combined scale x_scale * w_scale must not overflow float32.
+
+    With x_scale = w_scale = 2**65 and y_scale = 2**124, the correct uint8 output is 64,
+    but computing the product in float32 gives infinity and clips to 255.
+    The combined scale is computed in float64 to prevent this.
+    """
+    channels = 1
+    x = np.full([1, channels, 1, 1], 1, dtype=np.uint8)
+    w = np.full([1, channels, 1, 1], 1, dtype=np.uint8)
+    x_scale = np.array(2.0**65, dtype=np.float32)
+    x_zp = np.array(0, dtype=np.uint8)
+    w_scale = np.array(2.0**65, dtype=np.float32)
+    w_zp = np.array(0, dtype=np.uint8)
+    y_scale = np.array(2.0**124, dtype=np.float32)
+    y_zp = np.array(0, dtype=np.uint8)
+
+    node = helper.make_node(
+        "QLinearConv",
+        inputs=["x", "x_scale", "x_zp", "w", "w_scale", "w_zp", "y_scale", "y_zp"],
+        outputs=["y"],
+        kernel_shape=[1, 1],
+    )
+    graph = helper.make_graph(
+        [node],
+        "qlinearconv_scale_overflow_test",
+        inputs=[
+            helper.make_tensor_value_info("x", TensorProto.UINT8, [1, channels, 1, 1]),
+            helper.make_tensor_value_info("x_scale", TensorProto.FLOAT, []),
+            helper.make_tensor_value_info("x_zp", TensorProto.UINT8, []),
+            helper.make_tensor_value_info("w", TensorProto.UINT8, [1, channels, 1, 1]),
+            helper.make_tensor_value_info("w_scale", TensorProto.FLOAT, []),
+            helper.make_tensor_value_info("w_zp", TensorProto.UINT8, []),
+            helper.make_tensor_value_info("y_scale", TensorProto.FLOAT, []),
+            helper.make_tensor_value_info("y_zp", TensorProto.UINT8, []),
+        ],
+        outputs=[helper.make_tensor_value_info("y", TensorProto.UINT8, [1, 1, 1, 1])],
+    )
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 10)], ir_version=8)
+    feed_inputs = {
+        "x": x,
+        "x_scale": x_scale,
+        "x_zp": x_zp,
+        "w": w,
+        "w_scale": w_scale,
+        "w_zp": w_zp,
+        "y_scale": y_scale,
+        "y_zp": y_zp,
+    }
+    tvm_out = run_in_tvm(model, inputs=feed_inputs, opset=10)
+    tvm_val = tvm_out[0].numpy() if isinstance(tvm_out, list | tuple) else tvm_out.numpy()
+    # x=1, w=1 (no zero-point), matmul=1, scale=2^65*2^65/2^124 = 2^130/2^124 = 2^6 = 64
+    # Expected output: clip(round(1 * 64), 0, 255) = 64
+    assert tvm_val[0, 0, 0, 0] == 64, (
+        f"Expected 64 (scale product computed in float64) but got {tvm_val[0, 0, 0, 0]}. "
+        "Scale product likely overflowed float32."
+    )
+
+    # Also verify zero accumulator does not turn into NaN when multiplier overflows float32
+    feed_inputs_zero = dict(feed_inputs)
+    feed_inputs_zero["x"] = np.zeros([1, channels, 1, 1], dtype=np.uint8)
+    feed_inputs_zero["y_zp"] = np.array(128, dtype=np.uint8)
+    tvm_out_zero = run_in_tvm(model, inputs=feed_inputs_zero, opset=10)
+    tvm_val_zero = (
+        tvm_out_zero[0].numpy() if isinstance(tvm_out_zero, list | tuple) else tvm_out_zero.numpy()
+    )
+    assert tvm_val_zero[0, 0, 0, 0] == 128, (
+        f"Expected 128 for zero accumulator with scale overflow, but got {tvm_val_zero[0, 0, 0, 0]}"
+    )
+
+
 if __name__ == "__main__":
-    tvm.testing.main()
+    tvm_tirx.testing.main()

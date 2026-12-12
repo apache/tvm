@@ -17,7 +17,7 @@
 # pylint: disable=invalid-name
 """Multibox location transform (SSD / TFLite DetectionPostProcess decode)."""
 
-import tvm
+import tvm_tirx
 from tvm import te, topi
 
 
@@ -29,8 +29,9 @@ def multibox_transform_loc(
     clip=False,
     threshold=0.0,
     keep_background=True,
+    apply_softmax=True,
 ):
-    """TFLite ``DecodeCenterSizeBoxes``-style decode + softmax score post-process.
+    """TFLite ``DecodeCenterSizeBoxes``-style decode + score post-process.
 
     Inputs must match Relax op contracts: ``cls_pred [B,C,N]``, ``loc_pred [B,4*N]``,
     ``anchor [1,N,4]`` ltrb; per-anchor loc order ``(x,y,w,h)`` after yxhw→xywh reorder.
@@ -38,7 +39,7 @@ def multibox_transform_loc(
     Parameters
     ----------
     cls_pred : te.Tensor
-        ``[B, C, N]`` logits.
+        ``[B, C, N]`` logits or scores.
     loc_pred : te.Tensor
         ``[B, 4*N]`` encodings ``(x,y,w,h)`` per anchor.
     anchor : te.Tensor
@@ -48,30 +49,32 @@ def multibox_transform_loc(
     clip : bool
         Clip ``ymin,xmin,ymax,xmax`` to ``[0,1]``.
     threshold : float
-        After softmax: ``scores *= (scores >= threshold)``.
+        ``scores *= (scores >= threshold)`` after optional softmax.
     keep_background : bool
         If False: ``scores[:,0,:] = 0``.
+    apply_softmax : bool
+        Apply softmax across classes before thresholding.
 
     Returns
     -------
     boxes : te.Tensor
         ``[B, N, 4]`` as ``(ymin,xmin,ymax,xmax)``.
     scores : te.Tensor
-        ``[B, C, N]`` softmax, then threshold mask and optional background zero.
+        ``[B, C, N]`` scores after optional softmax, threshold, and background masking.
     """
     dtype = cls_pred.dtype
     B = cls_pred.shape[0]
     num_anchors = cls_pred.shape[2]
     loc_reshaped = topi.reshape(loc_pred, [B, num_anchors, 4])
 
-    vx = tvm.tirx.const(float(variances[0]), dtype)
-    vy = tvm.tirx.const(float(variances[1]), dtype)
-    vw = tvm.tirx.const(float(variances[2]), dtype)
-    vh = tvm.tirx.const(float(variances[3]), dtype)
-    half = tvm.tirx.const(0.5, dtype)
-    zero = tvm.tirx.const(0.0, dtype)
-    one = tvm.tirx.const(1.0, dtype)
-    th = tvm.tirx.const(float(threshold), dtype)
+    vx = tvm_tirx.tirx.const(float(variances[0]), dtype)
+    vy = tvm_tirx.tirx.const(float(variances[1]), dtype)
+    vw = tvm_tirx.tirx.const(float(variances[2]), dtype)
+    vh = tvm_tirx.tirx.const(float(variances[3]), dtype)
+    half = tvm_tirx.tirx.const(0.5, dtype)
+    zero = tvm_tirx.tirx.const(0.0, dtype)
+    one = tvm_tirx.tirx.const(1.0, dtype)
+    th = tvm_tirx.tirx.const(float(threshold), dtype)
 
     def decode_bbox(b, a, k):
         left = anchor[0, a, 0]
@@ -99,15 +102,15 @@ def multibox_transform_loc(
             xmin = te.max(zero, te.min(one, xmin))
             ymax = te.max(zero, te.min(one, ymax))
             xmax = te.max(zero, te.min(one, xmax))
-        return tvm.tirx.Select(
+        return tvm_tirx.tirx.Select(
             k == 0,
             ymin,
-            tvm.tirx.Select(k == 1, xmin, tvm.tirx.Select(k == 2, ymax, xmax)),
+            tvm_tirx.tirx.Select(k == 1, xmin, tvm_tirx.tirx.Select(k == 2, ymax, xmax)),
         )
 
     boxes = te.compute((B, num_anchors, 4), decode_bbox, name="multibox_boxes")
 
-    scores = topi.nn.softmax(cls_pred, axis=1)
+    scores = topi.nn.softmax(cls_pred, axis=1) if apply_softmax else cls_pred
     mask = topi.cast(topi.greater_equal(scores, th), dtype)
     scores = scores * mask
     if not keep_background:

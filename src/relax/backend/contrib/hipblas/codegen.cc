@@ -24,6 +24,7 @@
 #include <tvm/ffi/cast.h>
 #include <tvm/ffi/reflection/registry.h>
 #include <tvm/ir/module.h>
+#include <tvm/relax/expr.h>
 
 #include <string>
 
@@ -41,19 +42,19 @@ using backend::contrib::NodeEntries;
 
 class HipblasJSONSerializer : public JSONSerializer {
  public:
-  HipblasJSONSerializer(ffi::Map<Constant, ffi::String> constant_names,
+  HipblasJSONSerializer(ffi::Map<GenericConst, ffi::String> constant_names,
                         ffi::Map<Var, Expr> bindings)
       : JSONSerializer(constant_names), bindings_(bindings) {}
 
   using JSONSerializer::VisitExpr_;
 
-  NodeEntries VisitExpr_(const CallNode* call_node) final {
-    const auto* fn_var = call_node->op.as<VarNode>();
+  NodeEntries VisitExpr_(const CallObj* call_node) final {
+    const auto* fn_var = call_node->op.as<VarObj>();
     TVM_FFI_ICHECK(fn_var);
     const auto fn = bindings_[ffi::GetRef<Var>(fn_var)].as_or_throw<Function>();
     TVM_FFI_ICHECK(fn.defined()) << "Expects the callee to be a function.";
 
-    auto composite_opt = fn->GetAttr<ffi::String>(attr::kComposite);
+    auto composite_opt = fn->GetAttr(tvm::relax::attr::kComposite);
     TVM_FFI_ICHECK(composite_opt.has_value()) << "Only composite functions are supported.";
 
     std::string composite_name = composite_opt.value();
@@ -68,19 +69,19 @@ class HipblasJSONSerializer : public JSONSerializer {
     NodeEntries inputs(inputs_tmp.size());
 
     auto arg_idx = backend::ExtractArgIdx(composite_name, fn);
-    inputs[0] = inputs_tmp[arg_idx["lhs"]->value];
-    inputs[1] = inputs_tmp[arg_idx["rhs"]->value];
+    inputs[0] = inputs_tmp[static_cast<int64_t>(arg_idx["lhs"]->value)];
+    inputs[1] = inputs_tmp[static_cast<int64_t>(arg_idx["rhs"]->value)];
     if (inputs_tmp.size() == 3) {
-      inputs[2] = inputs_tmp[arg_idx["bias"]->value];
+      inputs[2] = inputs_tmp[static_cast<int64_t>(arg_idx["bias"]->value)];
     }
 
     auto node = std::make_shared<JSONGraphNode>(composite_name, /* name_ */
                                                 "kernel",       /* op_type_ */
                                                 inputs, 1 /* num_outputs_ */);
 
-    const CallNode* root_call = backend::GetOpInFunction(fn, "relax.matmul");
+    const CallObj* root_call = backend::GetOpInFunction(fn, "relax.matmul");
     SetCallNodeAttribute(node, root_call);
-    return AddNode(node, ffi::GetRef<Expr>(call_node));
+    return AddObj(node, ffi::GetRef<Expr>(call_node));
   }
 
  private:
@@ -90,7 +91,7 @@ class HipblasJSONSerializer : public JSONSerializer {
 
 ffi::Array<ffi::Module> HipblasCompiler(ffi::Array<Function> functions,
                                         ffi::Map<ffi::String, ffi::Any> /*unused*/,
-                                        ffi::Map<Constant, ffi::String> constant_names) {
+                                        ffi::Map<GenericConst, ffi::String> constant_names) {
   ffi::Array<ffi::Module> compiled_functions;
 
   for (const auto& func : functions) {

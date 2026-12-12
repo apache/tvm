@@ -23,14 +23,14 @@
  * \brief Utilities for shape analysis.
  */
 
-#include <tvm/arith/analyzer.h>
 #include <tvm/relax/analysis.h>
+#include <tvm/sym/analyzer.h>
 
 namespace tvm {
 namespace relax {
 
 bool CanProveShapeEqual(const ffi::Array<PrimExpr>& lhs, const ffi::Array<PrimExpr>& rhs,
-                        const arith::Analyzer& ana) {
+                        const sym::Analyzer& ana) {
   if (lhs.same_as(rhs)) return true;
   if (lhs.size() != rhs.size()) return false;
   for (size_t i = 0; i < lhs.size(); ++i) {
@@ -39,10 +39,10 @@ bool CanProveShapeEqual(const ffi::Array<PrimExpr>& lhs, const ffi::Array<PrimEx
   return true;
 }
 
-bool CanProveShapeEqual(const Expr& lhs, const Expr& rhs, const arith::Analyzer& ana) {
+bool CanProveShapeEqual(const Expr& lhs, const Expr& rhs, const sym::Analyzer& ana) {
   if (lhs.same_as(rhs)) return true;
-  auto* lhs_shape = lhs.as<ShapeExprNode>();
-  auto* rhs_shape = rhs.as<ShapeExprNode>();
+  auto* lhs_shape = lhs.as<ShapeExprObj>();
+  auto* rhs_shape = rhs.as<ShapeExprObj>();
 
   if (lhs_shape && rhs_shape) {
     return CanProveShapeEqual(lhs_shape->values, rhs_shape->values, ana);

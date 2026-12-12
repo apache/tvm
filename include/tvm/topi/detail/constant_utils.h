@@ -24,11 +24,10 @@
 #ifndef TVM_TOPI_DETAIL_CONSTANT_UTILS_H_
 #define TVM_TOPI_DETAIL_CONSTANT_UTILS_H_
 
-#include <tvm/arith/analyzer.h>
+#include <tvm/ir/prim/expr.h>
 #include <tvm/runtime/logging.h>
+#include <tvm/sym/analyzer.h>
 #include <tvm/te/operation.h>
-#include <tvm/tirx/analysis.h>
-#include <tvm/tirx/expr.h>
 
 #include <string>
 #include <vector>
@@ -46,7 +45,7 @@ using namespace tvm::te;
  *
  * \return true if the given expr is a constant int or uint, false otherwise.
  */
-inline bool IsConstInt(PrimExpr expr) { return expr->IsInstance<tvm::tirx::IntImmNode>(); }
+inline bool IsConstInt(PrimExpr expr) { return expr->IsInstance<tvm::IntImmObj>(); }
 
 /*!
  * \brief Test whether the given Array has every element as constant integer.
@@ -57,11 +56,11 @@ inline bool IsConstInt(PrimExpr expr) { return expr->IsInstance<tvm::tirx::IntIm
  * \return true if every element in array is constant int or uint, false otherwise.
  */
 inline bool IsConstIntArray(ffi::Array<PrimExpr> array) {
-  bool is_const_int = true;
+  bool IsConstInt = true;
   for (auto const& elem : array) {
-    is_const_int &= !elem.defined() || elem->IsInstance<tvm::tirx::IntImmNode>();
+    IsConstInt &= !elem.defined() || elem->IsInstance<tvm::IntImmObj>();
   }
-  return is_const_int;
+  return IsConstInt;
 }
 
 /*!
@@ -73,8 +72,8 @@ inline bool IsConstIntArray(ffi::Array<PrimExpr> array) {
  * \return The integer value.
  */
 inline int64_t GetConstInt(PrimExpr expr) {
-  if (expr->IsInstance<tvm::IntImmNode>()) {
-    return expr.as<tvm::IntImmNode>()->value;
+  if (expr->IsInstance<tvm::IntImmObj>()) {
+    return static_cast<int64_t>(expr.as<tvm::IntImmObj>()->value);
   }
   LOG(ERROR) << "expr must be a constant integer";
   return -1;
@@ -130,11 +129,11 @@ inline std::vector<int64_t> GetConstInt64Values(ffi::Array<PrimExpr> exprs,
  * \return result True if both expressions are equal, else false
  */
 inline bool EqualCheck(PrimExpr lhs, PrimExpr rhs) {
-  tvm::tirx::ExprDeepEqual expr_equal;
+  tvm::prim::ExprDeepEqual expr_equal;
   bool result = expr_equal(lhs, rhs);
   if (!result) {
-    PrimExpr t = tvm::arith::Analyzer()->Simplify(lhs - rhs);
-    if (const IntImmNode* i = t.as<IntImmNode>()) {
+    PrimExpr t = tvm::sym::Analyzer()->Simplify(lhs - rhs);
+    if (const IntImmObj* i = t.as<IntImmObj>()) {
       result = i->value == 0;
     }
   }

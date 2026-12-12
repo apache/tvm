@@ -15,7 +15,8 @@
     specific language governing permissions and limitations
     under the License.
 
-tvm.tirx.analysis
-=================
-.. automodule:: tvm.tirx.analysis.analysis
+Analysis
+========
+
+.. automodule:: tvm_tirx.tirx.analysis.analysis
    :members:

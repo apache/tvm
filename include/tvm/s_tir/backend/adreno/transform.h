@@ -24,10 +24,11 @@
 #ifndef TVM_S_TIR_BACKEND_ADRENO_TRANSFORM_H_
 #define TVM_S_TIR_BACKEND_ADRENO_TRANSFORM_H_
 
+#include <tvm/base.h>
+#include <tvm/ir/prim/expr.h>
 #include <tvm/ir/transform.h>
 #include <tvm/s_tir/transform.h>
 #include <tvm/target/target.h>
-#include <tvm/tirx/expr.h>
 #include <tvm/tirx/function.h>
 
 #include <string>
@@ -39,7 +40,7 @@ namespace backend {
 namespace adreno {
 namespace transform {
 
-using tirx::transform::CreatePrimFuncPass;
+using tirx::transform::CreateFunctionPass;
 using tvm::transform::Pass;
 using tvm::transform::PassContext;
 

@@ -236,6 +236,14 @@ function validate_mount() {
 break_joined_flag='if (( ${#1} == 2 )); then shift; else set -- -"${1#-i}" "${@:2}"; fi'
 
 DOCKER_ENV=( )
+# Forward build settings selected by the caller without overriding explicit values.
+BUILD_ENV_VARS=(SCCACHE_BUCKET SCCACHE_REGION CMAKE_BUILD_PARALLEL_LEVEL
+                CMAKE_C_COMPILER_LAUNCHER CMAKE_CXX_COMPILER_LAUNCHER)
+for build_var in "${BUILD_ENV_VARS[@]}"; do
+    if [ "${!build_var+x}" = "x" ]; then
+        DOCKER_ENV+=( --env "$build_var=${!build_var}" )
+    fi
+done
 DOCKER_FLAGS=( )
 
 while (( $# )); do
@@ -431,7 +439,7 @@ if [ -n "${EXPANDED_SHORTCUT}" ]; then
     if [ "${CI+x}" == "x" ]; then
         DOCKER_IMAGE_NAME="${EXPANDED_SHORTCUT}"
     else
-        python3 ci/scripts/jenkins/determine_docker_images.py "$DOCKER_IMAGE_NAME" 2> /dev/null
+        python3 ci/jenkins/scripts/determine_docker_images.py "$DOCKER_IMAGE_NAME" 2> /dev/null
         DOCKER_IMAGE_NAME=$(cat ".docker-image-names/$DOCKER_IMAGE_NAME")
         if [[ "$DOCKER_IMAGE_NAME" == *"tlcpackstaging"* ]]; then
             echo "WARNING: resolved docker image to fallback tag in tlcpackstaging" >&2
@@ -444,10 +452,18 @@ fi
 ### Section 5: Mount construction          ###
 ##############################################
 
+# In Jenkins, keep host-side CI helpers and git metadata immutable inside the
+# container. The host later runs these helpers and git commands, so container
+# writes (helper edits, hooks, git config) would otherwise execute on the host.
+CI_READ_ONLY=
+if [[ -n "${JENKINS_HOME:-}" ]]; then
+    CI_READ_ONLY=":ro"
+fi
+
 # Working directories
 DOCKER_FLAGS+=( --workdir "${REPO_MOUNT_POINT}" )
 DOCKER_MOUNT+=( --volume "${REPO_DIR}":"${REPO_MOUNT_POINT}"
-                --volume "${SCRIPT_DIR}":/docker
+                --volume "${SCRIPT_DIR}":/docker${CI_READ_ONLY}
               )
 
 # Expose external directories from --mount flags
@@ -478,7 +494,17 @@ fi
 if [ -f "${REPO_DIR}/.git" ]; then
     git_dir=$(cd ${REPO_DIR} && git rev-parse --git-common-dir)
     if [ "${git_dir}" != "${REPO_DIR}/.git" ]; then
-        DOCKER_MOUNT+=( --volume "${git_dir}:${git_dir}" )
+        DOCKER_MOUNT+=( --volume "${git_dir}:${git_dir}${CI_READ_ONLY}" )
+    fi
+fi
+
+# Nested read-only views over the writable repository mount.
+if [[ -n "${CI_READ_ONLY}" ]]; then
+    DOCKER_MOUNT+=( --volume "${REPO_DIR}/ci":"${REPO_MOUNT_POINT}/ci":ro
+                    --volume "${SCRIPT_DIR}":"${REPO_MOUNT_POINT}/docker":ro
+                  )
+    if [ -d "${REPO_DIR}/.git" ]; then
+        DOCKER_MOUNT+=( --volume "${REPO_DIR}/.git":"${REPO_MOUNT_POINT}/.git":ro )
     fi
 fi
 
@@ -503,8 +529,12 @@ DOCKER_FLAGS+=(--rm)
 # Share the PID namespace (--pid=host).  The process inside does not
 # have pid 1 and SIGKILL is propagated to the process inside, allowing
 # jenkins to kill it if needed.  This is only necessary for docker
-# daemons running as root.
-if ! detect_rootless; then
+# daemons running as root.  Jenkins containers keep their own PID
+# namespace: they run as the host user and could otherwise reach host
+# processes through /proc.  --init forwards signals to the build instead.
+if [[ -n "${CI_READ_ONLY}" ]]; then
+    DOCKER_FLAGS+=(--init)
+elif ! detect_rootless; then
     DOCKER_FLAGS+=(--pid=host)
 fi
 
@@ -541,7 +571,8 @@ fi
 
 # Set TVM import path inside the docker image
 if [[ "${DOCKER_IMAGE_NAME}" == *"ci"* ]]; then
-    DOCKER_ENV+=( --env PYTHONPATH="${REPO_MOUNT_POINT}"/python )
+    DOCKER_ENV+=( --env PYTHONPATH="${REPO_MOUNT_POINT}/3rdparty/tvm-tirx/python:${REPO_MOUNT_POINT}/python" )
+    DOCKER_ENV+=( --env TVM_TIRX_LIBRARY_PATH="${REPO_MOUNT_POINT}/build/lib" )
 fi
 
 

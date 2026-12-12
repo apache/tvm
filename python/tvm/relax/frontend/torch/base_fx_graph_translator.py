@@ -24,14 +24,39 @@ import abc
 import math
 import operator
 from collections.abc import Callable
+from ctypes import c_float
 from functools import reduce
 
 import tvm_ffi
 
-import tvm
-from tvm import relax, tirx
-from tvm.ir import PrimType
-from tvm.runtime import DataTypeCode
+import tvm_tirx
+from tvm import relax
+from tvm_tirx import tirx
+from tvm_tirx.ir import PrimType
+from tvm_tirx.runtime import DataTypeCode
+
+
+def _diagonal_einsum_subscripts(ndim: int, dim1: int, dim2: int) -> str:
+    """Return explicit einsum subscripts that extract the ``dim1``/``dim2`` diagonal.
+
+    This is the fast-path lowering for :meth:`BaseFXGraphImporter._diagonal`
+    when ``offset == 0`` and both diagonal axes have the same extent. The
+    non-diagonal axes keep their natural order in the output while the diagonal
+    axis is appended last, matching ``aten.diagonal``. Non-diagonal axes are
+    labelled ``a``, ``b``, ... and the repeated (diagonal) label is ``z``, e.g.
+    an ``N x N`` input with ``dim1 == 0``, ``dim2 == 1`` gives ``"zz->z"``.
+    """
+    labels = [None] * ndim
+    # Non-diagonal axes are labelled from ``a`` to ``y``; ``z`` is reserved for
+    # the repeated (diagonal) label so the two never collide.
+    letters = iter(ch for ch in "abcdefghijklmnopqrstuvwxyz" if ch != "z")
+    for i in range(ndim):
+        if i != dim1 and i != dim2:
+            labels[i] = next(letters)
+    labels[dim1] = "z"
+    labels[dim2] = "z"
+    leading = "".join(labels[i] for i in range(ndim) if i != dim1 and i != dim2)
+    return f"{''.join(labels)}->{leading}z"
 
 
 class BaseFXGraphImporter(metaclass=abc.ABCMeta):
@@ -128,6 +153,100 @@ class BaseFXGraphImporter(metaclass=abc.ABCMeta):
         elif isinstance(tensor, torch.Tensor):
             return tensor.shape
         raise ValueError(f"Unsupported type: {type(tensor)}")
+
+    @staticmethod
+    def _static_dim(value):
+        """Return ``value`` as a Python int when it is a compile-time constant, else ``None``."""
+        if isinstance(value, bool):
+            return None
+        if isinstance(value, int):
+            return value
+        const = getattr(value, "value", None)
+        if isinstance(const, int) and not isinstance(const, bool):
+            return const
+        return None
+
+    def _torch_reshape_chain(self, x, dims):
+        """Return the relax reshape targets that reproduce PyTorch's ``dims``.
+
+        PyTorch reads a literal ``0`` in a target shape as a real zero-sized dimension.
+        ``relax.op.reshape`` reads it as "copy the corresponding input dimension", which is
+        ONNX ``Reshape`` with ``allowzero=0``. A literal ``0`` therefore only survives at a
+        position whose input dimension is itself ``0``; anywhere else it silently becomes
+        that input dimension.
+
+        A position that does not survive can be written as ``-1``, whose inference yields
+        ``0`` for an empty input. Only one ``-1`` is allowed per reshape, so when several
+        positions need it the rewrite is split: each step turns one of them into a real
+        ``0``, which lets the next step spell that position as a literal. Targets with at
+        most one such position - every case seen in practice - stay a single reshape.
+
+        Only a literal is read as a copy, so a symbolic dimension in the target is carried
+        through untouched and does not stop the literal zeros beside it from being
+        rewritten. ``x.flatten(1, 2)`` on ``(batch, 2, 0, 4)`` asks for ``(batch, 0, 4)``,
+        where the zero still has to survive.
+
+        Shapes that do not need the rewrite are returned unchanged. In particular, for a
+        non-empty input PyTorch rejects a zero in the target outright, and rewriting it
+        would produce a shape rather than surface that error.
+        """
+        dims = list(dims)
+        target = [self._static_dim(d) for d in dims]
+        if 0 not in target or -1 in target:
+            return [dims]
+        shape = self.shape_of(x)
+        if shape is None:
+            return [dims]
+        shape = list(shape)
+        current = [self._static_dim(d) for d in shape]
+        if 0 not in current:
+            # Without a statically known zero the input is not known to be empty, and
+            # PyTorch rejects a zero in the target for a non-empty input. A symbolic
+            # dimension elsewhere does not change that: one known zero already fixes the
+            # element count at zero whatever the symbols turn out to be.
+            return [dims]
+
+        steps = []
+        while True:
+            unusable = [
+                i
+                for i, t in enumerate(target)
+                if t == 0 and not (i < len(current) and current[i] == 0)
+            ]
+            if not unusable:
+                if not steps:
+                    # Nothing needed rewriting; emit the target as given.
+                    steps.append(dims)
+                # Otherwise the last step already produced the target shape, since every
+                # remaining zero now sits over an input dimension that is zero as well.
+                return steps
+            rewritten = unusable[0]
+            step, resulting = [], []
+            for i, t in enumerate(target):
+                if i == rewritten:
+                    step.append(-1)
+                    resulting.append(0)
+                elif t != 0:
+                    step.append(dims[i])
+                    resulting.append(t)
+                elif i < len(current) and current[i] == 0:
+                    step.append(0)
+                    resulting.append(0)
+                else:
+                    # Hold this position as it stands -- a symbolic dimension included, since
+                    # it is not a literal and so is not read as a copy -- and rewrite it in a
+                    # later step, once it has become a real zero.
+                    step.append(shape[i] if i < len(shape) else 1)
+                    resulting.append(current[i] if i < len(current) else 1)
+            steps.append(step)
+            shape = [0 if i == rewritten else step[i] for i in range(len(step))]
+            current = resulting
+
+    def _emit_torch_reshape(self, x, dims):
+        """Emit the reshape(s) giving ``dims`` PyTorch's meaning. See _torch_reshape_chain."""
+        for step in self._torch_reshape_chain(x, dims):
+            x = self.block_builder.emit(relax.op.reshape(x, step))
+        return x
 
     @staticmethod
     def _promote_common_dtype(lhs_dtype: str | None, rhs_dtype: str | None) -> str | None:
@@ -454,12 +573,57 @@ class BaseFXGraphImporter(metaclass=abc.ABCMeta):
         if decimals == 0:
             return self.block_builder.emit(relax.op.round(arg))
 
-        # For decimals != 0, use: round(x * 10^decimals) / 10^decimals
-        dtype = arg.ty.dtype
-        scale = relax.const(10**decimals, dtype)
-        scaled = relax.op.multiply(arg, scale)
-        rounded = relax.op.round(scaled)
-        result = relax.op.divide(rounded, scale)
+        # For decimals != 0, round on the exact power-of-10 scale and scale back:
+        # round(x * 10^decimals) / 10^decimals. The scaling must always use an
+        # integer power of 10: multiply for positive decimals, divide for negative
+        # ones. Dividing for negative decimals (instead of multiplying by
+        # 10**decimals, i.e. 0.1 / 0.01 / ...) avoids float precision errors such as
+        # 25 * 0.1 == 2.5000000000000004 in float64, which would round up to 30
+        # instead of 20 for torch.round(25, -1).
+        #
+        # For float16/bfloat16 inputs the scaling is done in float32 and cast
+        # back, because 10**|decimals| can overflow the input range: 10**4 == 10000
+        # with 25 * 10000 == 250000 overflows float16 (max 65504) to inf, and 10**5
+        # already overflows float16 to inf, turning decimals=5 and -5 into NaN.
+        input_dtype = arg.ty.dtype
+        dtype = input_dtype
+        if dtype in ("float16", "bfloat16"):
+            dtype = "float32"
+            arg = self.block_builder.emit(relax.op.astype(arg, dtype))
+
+        # Build the scale 10**|decimals| directly in `dtype` instead of as a host
+        # Python int. relax.const(10**n, dtype) first materializes 10**n as an
+        # unbounded int, which is both wasteful for large n and, once n >= 309, dies
+        # in the int-to-float conversion with "OverflowError: int too large to
+        # convert to float". PyTorch accepts such decimals (e.g.
+        # torch.round(x, decimals=309)) and exports a valid aten.round.decimals
+        # node, so importing these programs must not crash. Computing the power as a
+        # float and saturating it to inf once it leaves the finite range of `dtype`
+        # is exactly what happens when PyTorch evaluates the same power in the input
+        # dtype.
+        scale_exp = abs(decimals)
+        # Largest exponent for which 10**n is still finite in `dtype`.
+        # (float16/bfloat16 are upcast to float32 above, so dtype is float32 or
+        # float64 here.) Note that `dtype` may be a tvm_ffi.dtype-like object whose
+        # repr is "T.float32" instead of a plain str, so select via == rather than
+        # indexing a str-keyed dict.
+        max_scale_exp = 308 if dtype == "float64" else 38
+        if scale_exp > max_scale_exp:
+            scale = relax.const(float("inf"), dtype)
+        else:
+            scale = relax.const(10.0**scale_exp, dtype)
+
+        if decimals > 0:
+            scaled = relax.op.multiply(arg, scale)
+            rounded = relax.op.round(scaled)
+            result = relax.op.divide(rounded, scale)
+        else:
+            scaled = relax.op.divide(arg, scale)
+            rounded = relax.op.round(scaled)
+            result = relax.op.multiply(rounded, scale)
+
+        if input_dtype in ("float16", "bfloat16"):
+            result = relax.op.astype(result, input_dtype)
         return self.block_builder.emit(result)
 
     def _softmax(self, node: fx.Node) -> relax.Var:
@@ -558,13 +722,17 @@ class BaseFXGraphImporter(metaclass=abc.ABCMeta):
 
             lhs, rhs = self.retrieve_args(node)
 
-            if (isinstance(lhs, tvm.ir.Var) and isinstance(lhs.ty, relax.TensorType)) or (
-                isinstance(rhs, tvm.ir.Var) and isinstance(rhs.ty, relax.TensorType)
+            if (isinstance(lhs, tvm_tirx.ir.Var) and isinstance(lhs.ty, relax.TensorType)) or (
+                isinstance(rhs, tvm_tirx.ir.Var) and isinstance(rhs.ty, relax.TensorType)
             ):
                 return call_binary_op(relax_op, lhs, rhs)
-            elif isinstance(lhs, relax.expr.Constant) and not isinstance(rhs, relax.expr.Constant):
+            elif isinstance(lhs, tvm_tirx.ir.GenericConst) and not isinstance(
+                rhs, tvm_tirx.ir.GenericConst
+            ):
                 return call_binary_op(relax_op, lhs, relax.const(rhs, dtype=lhs.ty.dtype))
-            elif isinstance(rhs, relax.expr.Constant) and not isinstance(lhs, relax.expr.Constant):
+            elif isinstance(rhs, tvm_tirx.ir.GenericConst) and not isinstance(
+                lhs, tvm_tirx.ir.GenericConst
+            ):
                 return call_binary_op(relax_op, relax.const(lhs, dtype=rhs.ty.dtype), rhs)
             return intrinsic_op(lhs, rhs)
 
@@ -647,6 +815,9 @@ class BaseFXGraphImporter(metaclass=abc.ABCMeta):
                 zero = relax.const(0, lhs_dtype)
                 magnitude_input = self.block_builder.emit(relax.op.abs(lhs))
                 power_dtype = "float32" if str(lhs_dtype) in ("float16", "bfloat16") else lhs_dtype
+                if str(lhs_dtype) == "float32" and c_float(rhs).value != rhs:
+                    # PyTorch widens scalar exponents that cannot round-trip through float32.
+                    power_dtype = "float64"
                 if power_dtype != lhs_dtype:
                     magnitude_input = self.block_builder.emit(
                         relax.op.astype(magnitude_input, power_dtype)
@@ -1356,6 +1527,84 @@ class BaseFXGraphImporter(metaclass=abc.ABCMeta):
         operands = args[1] if isinstance(args[1], torch.Size | tuple | list) else args[1:]
         return self.block_builder.emit(relax.op.einsum(operands, args[0]))
 
+    def _diagonal(self, node: fx.Node) -> relax.Var:
+        """Convert ``aten.diagonal`` / ``torch.diagonal`` to Relax.
+
+        ``diagonal(input, offset=0, dim1=0, dim2=1)`` extracts the elements
+        ``input[..., i, i + offset]`` along the ``dim1`` / ``dim2`` axes. It
+        shows up in the exported graph through ``run_decompositions`` of
+        ``torch.einsum`` with repeated subscripts (e.g. ``"ii->i"``,
+        ``"ii->"``, ``"...ii->...i"``), which lower to an ``aten.diagonal``
+        followed by a ``sum`` reduction.
+
+        We lower it as: when ``offset == 0`` and both diagonal axes have equal
+        extent (the common ``torch.einsum("ii->i")`` case), a single einsum
+        whose subscript repeats one label over the two axes extracts the
+        diagonal directly, so no full-size permute / slice intermediate is
+        materialized. Otherwise we permute ``dim1`` / ``dim2`` to the trailing
+        two axes, slice each trailing axis to the diagonal length (min of the
+        two extents, adjusted by ``offset``), and take the diagonal with an
+        einsum contraction ``...zz->...z`` (the repeated ``z`` label runs over
+        both trailing axes simultaneously).
+        """
+
+        args = self.retrieve_args(node)
+        x = args[0]
+        offset = args[1] if len(args) > 1 else node.kwargs.get("offset", 0)
+        dim1 = args[2] if len(args) > 2 else node.kwargs.get("dim1", 0)
+        dim2 = args[3] if len(args) > 3 else node.kwargs.get("dim2", 1)
+
+        shape = self.shape_of(x)
+        ndim = len(shape.values)
+        dim1 = dim1 if dim1 >= 0 else ndim + dim1
+        dim2 = dim2 if dim2 >= 0 else ndim + dim2
+        if dim1 == dim2:
+            raise ValueError(f"diagonal requires dim1 != dim2, got {dim1} == {dim2}")
+
+        offset = int(offset)
+
+        n = shape.values[dim1]
+        m = shape.values[dim2]
+        # Fast path for the common ``offset == 0`` case with equal extents on the
+        # diagonal axes (e.g. torch.einsum("ii->i") on an N x N input). The
+        # diagonal can be read with a single einsum that repeats one subscript
+        # label over the two axes (``relax.op.einsum`` lowers it to one O(N)
+        # loop), avoiding the identity permute / strided-slice that would each
+        # materialize a full-size O(N^2) copy. Non-diagonal axes must still fit
+        # in the single-letter einsum label alphabet.
+        if offset == 0 and ndim - 2 <= 25 and tvm_ffi.structural_equal(n, m):
+            subscripts = _diagonal_einsum_subscripts(ndim, dim1, dim2)
+            return self.block_builder.emit(relax.op.einsum([x], subscripts))
+
+        # Move dim1, dim2 to the trailing two axes.
+        perm = [i for i in range(ndim) if i != dim1 and i != dim2] + [dim1, dim2]
+        permuted = self.block_builder.emit(relax.op.permute_dims(x, perm))
+
+        if offset >= 0:
+            diag_len = tirx.max(0, tirx.min(n, m - offset))
+            begin1, end1 = 0, diag_len
+            begin2, end2 = offset, offset + diag_len
+        else:
+            diag_len = tirx.max(0, tirx.min(n + offset, m))
+            begin1, end1 = -offset, -offset + diag_len
+            begin2, end2 = 0, diag_len
+
+        # Crop both diagonal axes to the diagonal length so the einsum ``z``
+        # label sees equal extents on both trailing axes.
+        cropped = self.block_builder.emit(
+            relax.op.strided_slice(
+                permuted, axes=[ndim - 2], begin=[begin1], end=[end1], strides=[1]
+            )
+        )
+        cropped = self.block_builder.emit(
+            relax.op.strided_slice(
+                cropped, axes=[ndim - 1], begin=[begin2], end=[end2], strides=[1]
+            )
+        )
+
+        # ``...zz -> ...z``: keep every leading axis, contract the diagonal pair.
+        return self.block_builder.emit(relax.op.einsum([cropped], "...zz->...z"))
+
     def _embedding_impl(
         self,
         x,
@@ -1740,6 +1989,11 @@ class BaseFXGraphImporter(metaclass=abc.ABCMeta):
         x = args[0]
         dim = args[1] if len(node.args) > 1 else node.kwargs.get("dim", None)
         keepdim = args[2] if len(node.args) > 2 else node.kwargs.get("keepdim", False)
+        dtype = node.kwargs.get("dtype", None)
+        if dtype is not None:
+            x = self.block_builder.emit(
+                relax.op.astype(x, self._convert_data_type(dtype, self.env))
+            )
         return self.block_builder.emit(relax.op.mean(x, dim, keepdims=keepdim))
 
     def _median(self, node: fx.Node) -> relax.Var:
@@ -1886,7 +2140,7 @@ class BaseFXGraphImporter(metaclass=abc.ABCMeta):
         for ax in axes:
             ax = ax + rank if ax < 0 else ax
             s = shape[ax]
-            if not isinstance(s, tirx.IntImm):
+            if not isinstance(s, tvm_tirx.ir.IntImm):
                 return None
             n *= int(s.value)
         return n
@@ -1919,6 +2173,57 @@ class BaseFXGraphImporter(metaclass=abc.ABCMeta):
 
         return convert
 
+    def _masked_scatter(self, node: fx.Node) -> relax.Var:
+        x, mask, source = self.retrieve_args(node)[:3]
+        # torch broadcasts x and mask to a common shape before it consumes source, so the
+        # prefix sum below has to run on the broadcast mask: each broadcast row then takes
+        # its own source elements instead of reusing the first row's.
+        if not tvm_ffi.structural_equal(self.shape_of(x), self.shape_of(mask)):
+            output_shape = self.block_builder.normalize(relax.op.where(mask, x, x)).ty.shape
+            if output_shape is None:
+                # Relax cannot prove the broadcast shape (e.g. symbolic (n,) against (4,)).
+                # torch.export rejects such graphs, but fail loudly rather than skip the
+                # broadcast and return a wrongly shaped result.
+                raise NotImplementedError(
+                    "masked_scatter requires an inferable broadcast shape for x and mask."
+                )
+            if not tvm_ffi.structural_equal(self.shape_of(x), output_shape):
+                x = self.block_builder.emit(relax.op.broadcast_to(x, output_shape))
+            if not tvm_ffi.structural_equal(self.shape_of(mask), output_shape):
+                mask = self.block_builder.emit(relax.op.broadcast_to(mask, output_shape))
+        # With an empty mask or an empty source nothing can be scattered, so the result is x.
+        # Returning early also keeps the scan and gather away from zero-length axes.
+        if any(self._static_dim(d) == 0 for d in mask.ty.shape) or any(
+            self._static_dim(d) == 0 for d in source.ty.shape
+        ):
+            return x
+        ndim = len(mask.ty.shape)
+        one = relax.const(1, "int32")
+        # mode="clip" keeps every read in bounds. Lanes before the first True get index -1,
+        # and a mask that selects more elements than source holds would index past its end.
+        # torch raises in the second case; the importer cannot, so those lanes read the last
+        # source element instead of out of bounds. Either way `where` discards unselected lanes.
+        if ndim == 1:
+            index = self.block_builder.emit(relax.op.cumsum(mask, 0, dtype="int32"))
+            index = self.block_builder.emit(relax.op.subtract(index, one))
+            # torch consumes source in flattened order, whatever its rank
+            if len(source.ty.shape) != 1:
+                source = self.block_builder.emit(relax.op.reshape(source, [-1]))
+            gathered_source = self.block_builder.emit(
+                relax.op.take(source, index, axis=0, mode="clip")
+            )
+        else:
+            f_mask = self.block_builder.emit(relax.op.reshape(mask, [-1]))
+            index = self.block_builder.emit(relax.op.cumsum(f_mask, 0, dtype="int32"))
+            index = self.block_builder.emit(relax.op.subtract(index, one))
+            # torch consumes source in flattened order, whatever its rank
+            f_source = self.block_builder.emit(relax.op.reshape(source, [-1]))
+            gathered_source = self.block_builder.emit(
+                relax.op.take(f_source, index, axis=0, mode="clip")
+            )
+            gathered_source = self.block_builder.emit(relax.op.reshape(gathered_source, x.ty.shape))
+        return self.block_builder.emit(relax.op.where(mask, gathered_source, x))
+
     def _where(self, node: fx.Node) -> relax.Var:
         condition = self.env[node.args[0]]
         x = self.env[node.args[1]]
@@ -1943,7 +2248,7 @@ class BaseFXGraphImporter(metaclass=abc.ABCMeta):
         x = self.env[node.args[0]]
         dim = node.args[1] if len(node.args) > 1 else node.kwargs.get("dim", -1)
         descending = node.args[2] if len(node.args) > 2 else node.kwargs.get("descending", False)
-        return self.block_builder.emit(relax.op.argsort(x, dim, descending))
+        return self.block_builder.emit(relax.op.argsort(x, dim, descending, dtype="int64"))
 
     def _broadcast_to(self, node: fx.Node) -> relax.Var:
         args = self.retrieve_args(node)
@@ -1954,7 +2259,39 @@ class BaseFXGraphImporter(metaclass=abc.ABCMeta):
     def _cat(self, node: fx.Node) -> relax.Var:
         args = self.retrieve_args(node)
         axis = args[1] if len(node.args) > 1 else node.kwargs.get("dim", 0)
-        return self.block_builder.emit(relax.op.concat(args[0], axis=axis))
+        tensors = args[0]
+
+        if not isinstance(tensors, list | tuple):
+            # Keep tuple-valued expressions on the original lowering path
+            return self.block_builder.emit(relax.op.concat(tensors, axis=axis))
+
+        # Rejects mixed dtype from filtering
+        if tensors and any(t.ty.dtype != tensors[0].ty.dtype for t in tensors[1:]):
+            return self.block_builder.emit(relax.op.concat(tensors, axis=axis))
+
+        filtered = []
+        for t in tensors:
+            shape = self.shape_of(t)
+            if (
+                isinstance(shape, relax.ShapeExpr)
+                and len(shape) == 1
+                and self._static_dim(shape[0]) == 0
+            ):
+                continue
+            filtered.append(t)
+
+        # Handles all-empty concatenation
+        if not filtered:
+            filtered = tensors
+            axis = 0
+
+        if len(filtered) == 1:
+            tensor = filtered[0]
+            ndim = tensor.ty.ndim
+            if isinstance(axis, int) and ndim >= 0 and not -ndim <= axis < ndim:
+                raise ValueError(f"cat dim {axis} is out of range for a tensor of rank {ndim}")
+
+        return self.block_builder.emit(relax.op.concat(filtered, axis=axis))
 
     def _chunk(self, node: fx.Node) -> relax.Var:
         x = self.env[node.args[0]]
@@ -2030,15 +2367,43 @@ class BaseFXGraphImporter(metaclass=abc.ABCMeta):
 
     def _flatten_impl(self, x, start_dim, end_dim) -> relax.Var:
         shape = self.shape_of(x)
-        start_dim = start_dim if start_dim >= 0 else len(shape) + start_dim
-        end_dim = end_dim if end_dim >= 0 else len(shape) + end_dim
+        rank = len(shape)
+
+        # torch.flatten() normalizes its dims against a rank of at least one, so a 0-d
+        # input still accepts a start_dim/end_dim of 0 or -1.
+        dim_post_expr = max(rank, 1)
+        norm_start_dim = start_dim + dim_post_expr if start_dim < 0 else start_dim
+        norm_end_dim = end_dim + dim_post_expr if end_dim < 0 else end_dim
+
+        # torch rejects invalid flatten dims only when the model is executed. fx.symbolic_trace
+        # does not execute it, so an invalid flatten reaches this converter as a traceable node
+        # and has to be rejected here instead of failing later on an empty reduce().
+        if not 0 <= norm_start_dim < dim_post_expr:
+            raise ValueError(
+                f"flatten start_dim {start_dim} is out of range "
+                f"[-{dim_post_expr}, {dim_post_expr - 1}] for an input of rank {rank}"
+            )
+        if not 0 <= norm_end_dim < dim_post_expr:
+            raise ValueError(
+                f"flatten end_dim {end_dim} is out of range "
+                f"[-{dim_post_expr}, {dim_post_expr - 1}] for an input of rank {rank}"
+            )
+        if norm_start_dim > norm_end_dim:
+            raise ValueError("flatten() has invalid args: start_dim cannot come after end_dim")
+
+        start_dim, end_dim = norm_start_dim, norm_end_dim
+
+        # torch.flatten() on a 0-d input returns a 1-d tensor holding the single element.
+        if rank == 0:
+            return self.block_builder.emit(relax.op.reshape(x, [1]))
+
         flattened = reduce(lambda x, y: x * y, [shape[i] for i in range(start_dim, end_dim + 1)])
         new_shape = (
             [shape[i] for i in range(0, start_dim)]
             + [flattened]
-            + [shape[i] for i in range(end_dim + 1, len(shape))]
+            + [shape[i] for i in range(end_dim + 1, rank)]
         )
-        return self.block_builder.emit(relax.op.reshape(x, new_shape))
+        return self._emit_torch_reshape(x, new_shape)
 
     def _flatten(self, node: fx.Node) -> relax.Var:
         x = self.env[node.args[0]]
@@ -2164,7 +2529,7 @@ class BaseFXGraphImporter(metaclass=abc.ABCMeta):
                 for d in shape:
                     if isinstance(d, int) and d == 1:
                         return True
-                    # Check for tirx.IntImm
+                    # Check for ir.IntImm
                     if hasattr(d, "value") and d.value == 1:
                         return True
             return False
@@ -2241,30 +2606,30 @@ class BaseFXGraphImporter(metaclass=abc.ABCMeta):
             max_index_val = 9223372036854775807
 
             def _adjust(val):
-                if isinstance(val, int | tirx.IntImm):
+                if isinstance(val, int | tvm_tirx.ir.IntImm):
                     int_val = int(val)
                     if int_val >= max_index_val:
                         return input_shape[axis]
                     if int_val < 0:
                         return input_shape[axis] + int_val
-                    if isinstance(input_shape[axis], int | tirx.IntImm) and int_val > int(
+                    if isinstance(input_shape[axis], int | tvm_tirx.ir.IntImm) and int_val > int(
                         input_shape[axis]
                     ):
                         return input_shape[axis]
                 return val
 
-            if tvm.ir.is_prim_expr(bound):
+            if tvm_tirx.ir.is_prim_expr(bound):
                 value = _adjust(bound)
                 return relax.prim_value(value)
 
             bound = _adjust(bound)
-            if not tvm.ir.is_prim_expr(bound):
+            if not tvm_tirx.ir.is_prim_expr(bound):
                 bound = relax.prim_value(bound)
             return bound
 
         start = _normalize_bound(start)
         end = _normalize_bound(end)
-        if not tvm.ir.is_prim_expr(step):
+        if not tvm_tirx.ir.is_prim_expr(step):
             step = relax.prim_value(step)
 
         return self.block_builder.emit(
@@ -2297,7 +2662,7 @@ class BaseFXGraphImporter(metaclass=abc.ABCMeta):
         original_shape = self.shape_of(input_tensor)
 
         def to_int(val):
-            if isinstance(val, tirx.IntImm):
+            if isinstance(val, tvm_tirx.ir.IntImm):
                 return int(val.value)
             elif isinstance(val, int):
                 return val
@@ -2378,14 +2743,14 @@ class BaseFXGraphImporter(metaclass=abc.ABCMeta):
         if current_shape is not None and list(current_shape) == list(dims):
             return x
 
-        return self.block_builder.emit(relax.op.reshape(x, dims))
+        return self._emit_torch_reshape(x, dims)
 
     def _reshape_as(self, node: fx.Node) -> relax.Var:
         args = self.retrieve_args(node)
         x = args[0]
         other = args[1]
         dims = self.shape_of(other)
-        return self.block_builder.emit(relax.op.reshape(x, dims))
+        return self._emit_torch_reshape(x, dims)
 
     def _scatter(self, node: fx.Node) -> relax.Var:
         x = self.env[node.args[0]]
@@ -2408,7 +2773,7 @@ class BaseFXGraphImporter(metaclass=abc.ABCMeta):
         dim = node.args[1] if len(node.args) > 1 else node.kwargs.get("dim", -1)
         descending = node.args[2] if len(node.args) > 2 else node.kwargs.get("descending", False)
 
-        indices = self.block_builder.emit(relax.op.argsort(x, dim, descending))
+        indices = self.block_builder.emit(relax.op.argsort(x, dim, descending, dtype="int64"))
         values = self.block_builder.emit(relax.op.gather_elements(x, indices, axis=dim))
         return self.block_builder.emit(relax.Tuple([values, indices]))
 
@@ -2422,7 +2787,15 @@ class BaseFXGraphImporter(metaclass=abc.ABCMeta):
                 cum_sum = 0 if not n_section else n_section[-1]
                 n_section.append(s + cum_sum)
         else:
-            n_section = (self.shape_of(x)[dim].value + split_size - 1) // split_size
+            # torch.split(x, s, dim) splits dim into chunks of size s, with the
+            # last chunk smaller if D % s != 0. relax.op.split's integer argument
+            # is the number of *equal* sections, so passing ceil(D / s) yields
+            # wrong shapes whenever ceil(D / ceil(D / s)) != s (e.g. s > D/2).
+            # Convert the per-chunk size to the cumulative cut positions instead,
+            # mirroring the list/tuple branch above.
+            dim_size = self.shape_of(x)[dim].value
+            num_chunks = (dim_size + split_size - 1) // split_size
+            n_section = [split_size * i for i in range(1, num_chunks)]
         return self.block_builder.emit(relax.op.split(x, n_section, dim))
 
     def _squeeze(self, node: fx.Node) -> relax.Var:
@@ -2432,18 +2805,16 @@ class BaseFXGraphImporter(metaclass=abc.ABCMeta):
         if dim is None:
             dim = node.kwargs.get("dims", None)
 
-        # If dims is a list, filter out axes where dimension is not 1
-        # This is needed because PyTorch decomposition may pass all axes
-        if isinstance(dim, list | tuple) and len(dim) > 0:
-            shape = self.shape_of(x)
-            # Filter to only include axes where the dimension is 1
-            valid_dims = []
-            for d in dim:
-                axis = d if d >= 0 else len(shape) + d
-                if axis < len(shape):
-                    valid_dims.append(d)
-            # If no valid dims, use None to squeeze all size-1 dimensions
-            dim = valid_dims if valid_dims else None
+        # fx.symbolic_trace never executes the model, so torch's IndexError for an
+        # out-of-range dim does not fire; reject the axis here instead of dropping it.
+        if dim is not None:
+            rank = len(self.shape_of(x))
+            for d in dim if isinstance(dim, list | tuple) else [dim]:
+                if isinstance(d, int) and not -rank <= d < rank:
+                    raise ValueError(
+                        f"squeeze dim {d} is out of range "
+                        f"[-{rank}, {rank - 1}] for an input of rank {rank}"
+                    )
 
         return self.block_builder.emit(relax.op.squeeze(x, dim))
 
@@ -2482,6 +2853,16 @@ class BaseFXGraphImporter(metaclass=abc.ABCMeta):
         return self.block_builder.emit(
             relax.op.topk(x, k=k, axis=dim, largest=largest, ret_type="both", dtype="int64")
         )
+
+    def _t(self, node: fx.Node) -> relax.Var:
+        args = self.retrieve_args(node)
+        x = args[0]
+        rank = len(self.shape_of(x))
+        if rank > 2:
+            raise ValueError(f"t() expects a tensor with <= 2 dimensions, but got {rank}D")
+        if rank < 2:
+            return x
+        return self.block_builder.emit(relax.op.permute_dims(x, [1, 0]))
 
     def _transpose(self, node: fx.Node) -> relax.Var:
         args = self.retrieve_args(node)
@@ -2593,15 +2974,35 @@ class BaseFXGraphImporter(metaclass=abc.ABCMeta):
     def _fill(self, node: fx.Node) -> relax.Var:
         args = self.retrieve_args(node)
         x = args[0]
-        dtype = x.ty.dtype
-        value = args[1] if isinstance(args[1], relax.Expr) else relax.const(args[1], dtype)
+        dtype = str(x.ty.dtype)
+        value = self._convert_scalar_fill_value(args[1], dtype)
         return self.block_builder.emit(relax.op.full(x.ty.shape, value, dtype))
+
+    def _prim_value_to_scalar_tensor(self, value: relax.Expr, dtype: str) -> relax.Var:
+        """Materialize an integer or boolean primitive value as a rank-zero tensor."""
+        if not value.ty.matches_code(DataTypeCode.INT, DataTypeCode.UINT, DataTypeCode.BOOL):
+            raise TypeError(f"Cannot materialize primitive value of dtype {value.ty} as a tensor")
+        shape_value = value if str(value.ty) == "int64" else value.astype("int64")
+        value_tensor = self.block_builder.emit(
+            relax.op.shape_to_tensor(relax.ShapeExpr([shape_value]))
+        )
+        if dtype != "int64":
+            value_tensor = self.block_builder.emit(relax.op.astype(value_tensor, dtype))
+        return self.block_builder.emit(relax.op.squeeze(value_tensor, axis=[0]))
+
+    def _convert_scalar_fill_value(self, value, dtype: str) -> relax.Expr:
+        """Convert a PyTorch scalar fill value to a rank-zero Relax tensor."""
+        if isinstance(getattr(value, "ty", None), PrimType):
+            return self._prim_value_to_scalar_tensor(value, dtype)
+        if isinstance(value, relax.Expr):
+            return value
+        return relax.const(value, dtype)
 
     def _inplace_fill(self, node: fx.Node) -> relax.Var:
         args = self.retrieve_args(node)
         x = args[0]
-        dtype = x.ty.dtype.dtype
-        value = args[1] if isinstance(args[1], relax.Expr) else relax.const(args[1], dtype)
+        dtype = str(x.ty.dtype)
+        value = self._convert_scalar_fill_value(args[1], dtype)
         filled = self.block_builder.emit(relax.op.full(x.ty.shape, value, dtype))
         self.env[node.args[0]] = filled
         return filled
@@ -2611,10 +3012,23 @@ class BaseFXGraphImporter(metaclass=abc.ABCMeta):
 
         args = self.retrieve_args(node)
         size = relax.ShapeExpr(args[0] if isinstance(args[0], list | tuple) else (args[0],))
-        dtype = self._convert_data_type(
-            node.kwargs.get("dtype", torch.get_default_dtype()), self.env
-        )
-        value = args[1] if isinstance(args[1], relax.expr.Constant) else relax.const(args[1], dtype)
+        torch_dtype = node.kwargs.get("dtype")
+        if torch_dtype is None:
+            output_meta = node.meta.get("val")
+            if output_meta is None:
+                output_meta = node.meta.get("tensor_meta")
+            torch_dtype = getattr(output_meta, "dtype", None)
+        if torch_dtype is None:
+            if isinstance(args[1], bool):
+                torch_dtype = "bool"
+            elif isinstance(args[1], int):
+                torch_dtype = "int64"
+            elif isinstance(getattr(args[1], "ty", None), PrimType):
+                torch_dtype = args[1].ty.dtype
+            else:
+                torch_dtype = torch.get_default_dtype()
+        dtype = self._convert_data_type(torch_dtype, self.env)
+        value = self._convert_scalar_fill_value(args[1], dtype)
         return self.block_builder.emit(
             relax.op.full(
                 size,
@@ -2624,15 +3038,28 @@ class BaseFXGraphImporter(metaclass=abc.ABCMeta):
         )
 
     def _full_like(self, node: fx.Node) -> relax.Var:
-        x = self.env[node.args[0]]
-        value = node.args[1]
-        fill_value = relax.const(value)
-
-        x_dtype = x.ty.dtype.dtype
-        fill_dtype = None
-        if isinstance(value, int | float) and (math.isinf(value) or math.isnan(value)):
+        args = self.retrieve_args(node)
+        x = args[0]
+        value = args[1]
+        x_dtype = str(x.ty.dtype)
+        torch_dtype = node.kwargs.get("dtype")
+        dtype = self._convert_data_type(x_dtype if torch_dtype is None else torch_dtype, self.env)
+        fill_dtype = dtype if dtype != x_dtype else None
+        if (
+            fill_dtype is None
+            and isinstance(value, int | float)
+            and (math.isinf(value) or math.isnan(value))
+        ):
             if not ("float" in x_dtype or "bfloat16" in x_dtype):
                 fill_dtype = "float32"
+                dtype = fill_dtype
+
+        if isinstance(getattr(value, "ty", None), PrimType):
+            fill_value = self._prim_value_to_scalar_tensor(value, dtype)
+        elif isinstance(value, relax.Expr):
+            fill_value = value
+        else:
+            fill_value = relax.const(value, dtype)
 
         return self.block_builder.emit(relax.op.full_like(x, fill_value, dtype=fill_dtype))
 
@@ -2643,16 +3070,14 @@ class BaseFXGraphImporter(metaclass=abc.ABCMeta):
         return self.block_builder.emit(relax.op.take(x, index, dim))
 
     def _inplace_masked_fill(self, node: fx.Node) -> relax.Var:
-        x = self.env[node.args[0]]
-        mask = self.env[node.args[1]]
-        value = node.args[2]
-        rx_value = relax.const(value)
-
-        x_dtype = x.ty.dtype.dtype
+        args = self.retrieve_args(node)
+        x, mask, value = args[:3]
+        x_dtype = str(x.ty.dtype)
         fill_dtype = None
         if isinstance(value, int | float) and (math.isinf(value) or math.isnan(value)):
             if not ("float" in x_dtype or "bfloat16" in x_dtype):
                 fill_dtype = "float32"
+        rx_value = self._convert_scalar_fill_value(value, fill_dtype or x_dtype)
 
         values = self.block_builder.emit(relax.op.full_like(x, rx_value, dtype=fill_dtype))
 
@@ -2688,16 +3113,14 @@ class BaseFXGraphImporter(metaclass=abc.ABCMeta):
         )
 
     def _masked_fill(self, node: fx.Node) -> relax.Var:
-        x = self.env[node.args[0]]
-        mask = self.env[node.args[1]]
-        value = node.args[2]
-        rx_value = relax.const(value)
-
-        x_dtype = x.ty.dtype.dtype
+        args = self.retrieve_args(node)
+        x, mask, value = args[:3]
+        x_dtype = str(x.ty.dtype)
         fill_dtype = None
         if isinstance(value, int | float) and (math.isinf(value) or math.isnan(value)):
             if not ("float" in x_dtype or "bfloat16" in x_dtype):
                 fill_dtype = "float32"
+        rx_value = self._convert_scalar_fill_value(value, fill_dtype or x_dtype)
 
         values = self.block_builder.emit(relax.op.full_like(x, rx_value, dtype=fill_dtype))
 
@@ -2725,9 +3148,9 @@ class BaseFXGraphImporter(metaclass=abc.ABCMeta):
         if tensor_meta is not None and len(tensor_meta.shape) == 1:
             num_selected = tensor_meta.shape[0]
             if not isinstance(num_selected, int):
-                num_selected = tvm.ir.Var(str(num_selected), "int64")
+                num_selected = tvm_tirx.ir.Var(str(num_selected), "int64")
         else:
-            num_selected = tvm.ir.Var(f"{node.name}_num_selected", "int64")
+            num_selected = tvm_tirx.ir.Var(f"{node.name}_num_selected", "int64")
         indices = self.block_builder.match_cast(
             indices, relax.TensorType([1, num_selected], "int64")
         )
@@ -2816,7 +3239,9 @@ class BaseFXGraphImporter(metaclass=abc.ABCMeta):
         x = self.env[node.args[0]]
         if isinstance(x, list | tuple | relax.ShapeExpr | relax.Tuple):
             return x[node.args[1]]
-        elif isinstance(x, tvm.ir.Var) and isinstance(x.ty, relax.TupleType | relax.TensorType):
+        elif isinstance(x, tvm_tirx.ir.Var) and isinstance(
+            x.ty, relax.TupleType | relax.TensorType
+        ):
             if isinstance(x.ty, relax.TupleType):
                 return self.block_builder.emit(relax.TupleGetItem(x, node.args[1]))
 
@@ -2891,14 +3316,31 @@ class BaseFXGraphImporter(metaclass=abc.ABCMeta):
             for i in expand_dim:
                 sliced_shape.insert(i, 1)
             return self.block_builder.emit(relax.op.reshape(sliced, sliced_shape))
-        elif isinstance(x, relax.Constant):
+        elif isinstance(x, tvm_tirx.ir.GenericConst):
             dtype = x.ty.dtype
-            return relax.const(x.data.numpy()[node.args[1]], dtype)
+            return relax.const(x.value.numpy()[node.args[1]], dtype)
         else:
             assert False
 
     def _item(self, node: fx.Node) -> relax.Var:
         x = self.env[node.args[0]]
+        shape = self.shape_of(x)
+        dtype = x.ty.dtype
+        analyzer = tvm_tirx.sym.Analyzer()
+        has_single_element = shape is not None and all(
+            analyzer.can_prove_equal(dim, 1) for dim in shape
+        )
+        if has_single_element and dtype.matches_code(DataTypeCode.INT, DataTypeCode.UINT):
+            scalar = x
+            if str(dtype) != "int64":
+                scalar = self.block_builder.emit(relax.op.astype(scalar, "int64"))
+            scalar = self.block_builder.emit(relax.op.reshape(scalar, [1]))
+            shape_value = self.block_builder.emit(relax.op.tensor_to_shape(scalar))
+            dim = tirx.Var(f"{node.name}_dim", "int64")
+            self.block_builder.match_cast(shape_value, relax.ShapeType([dim]))
+            return dim
+        if shape is not None and len(shape) == 0:
+            return x
         return self.block_builder.emit(relax.op.take(x, relax.const(0, "int64"), axis=0))
 
     def _sym_size_int(self, node: fx.Node) -> relax.Expr:
