@@ -20,8 +20,11 @@ import argparse
 import glob
 import importlib.util
 import logging
+import os
 import re
+import shutil
 import subprocess
+import tempfile
 from enum import Enum
 from pathlib import Path
 
@@ -116,6 +119,41 @@ def chmod(files: list[str]) -> None:
         subprocess.run(["chmod", "+x", *to_chmod], check=True)
 
 
+def check_no_symlink(path: Path) -> None:
+    """Refuse a repository-relative path that passes through a symlink.
+
+    Containers can leave symlinks in the shared workspace; following them would
+    let host transfers read or write files outside the repository.
+    """
+    if path.is_absolute() or ".." in path.parts:
+        raise RuntimeError(f"Artifact path must stay inside the repository: {path}")
+    for part in [path, *path.parents]:
+        if part != Path(".") and part.is_symlink():
+            raise RuntimeError(f"Refusing to transfer through symlink: {part}")
+
+
+def download(source: str, item: str, recursive: bool) -> list[str]:
+    """Download into a fresh directory, then move files into place without
+    following symlinks left in the workspace."""
+    staging = Path(tempfile.mkdtemp(prefix=".s3-download-", dir=REPO_ROOT))
+    try:
+        stdout = s3(source=source, destination=str(staging / item), recursive=recursive)
+        files = []
+        for downloaded in parse_output_files(stdout):
+            # aws prints destinations relative to the working directory.
+            source_path = REPO_ROOT / downloaded
+            dest = source_path.relative_to(staging)
+            check_no_symlink(dest.parent)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            if dest.is_symlink():
+                dest.unlink()
+            os.replace(source_path, dest)
+            files.append(str(dest))
+        return files
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
+
+
 def s3(source: str, destination: str, recursive: bool) -> list[str]:
     """
     Send or download the source to the destination in S3
@@ -131,6 +169,7 @@ def s3(source: str, destination: str, recursive: bool) -> list[str]:
         "s3",
         "cp",
         "--no-progress",
+        "--no-follow-symlinks",
     ]
     if recursive:
         command.append("--recursive")
@@ -221,18 +260,18 @@ if __name__ == "__main__":
                 source = s3_path + "/" + item
                 recursive = False
             try:
-                stdout = s3(source=source, destination=item, recursive=recursive)
-            except Exception:
+                files = download(source=source, item=item, recursive=recursive)
+            except subprocess.CalledProcessError:
                 # Optional artifacts (e.g. per-backend device runtime DSOs) may not
                 # exist in S3 when the build config didn't produce them. Skip silently.
                 logging.warning(f"Download failed for {item}, skipping (may be optional)")
                 continue
-            files = parse_output_files(stdout)
             chmod(files)
             for file in files:
                 # Show md5 after downloading
                 show_md5(file)
         elif action == Action.UPLOAD:
+            check_no_symlink(Path(item))
             if not Path(item).exists():
                 logging.warning(f"The path doesn't exist: {item}")
                 continue

@@ -544,6 +544,7 @@ class TorchFXImporter(BaseFXGraphImporter):
                     int(shape[i].value * scale_factor) for i in range(spatial_start, spatial_end)
                 )
 
+        nearest_exact = method == "nearest-exact"
         if method.startswith("nearest"):
             method = "nearest_neighbor"
         elif method.startswith("bi"):
@@ -551,8 +552,11 @@ class TorchFXImporter(BaseFXGraphImporter):
         elif method.startswith("tri"):
             method = method[3:]
 
+        rounding = {}
         if method == "nearest_neighbor":
-            coord_trans = "asymmetric"
+            # PyTorch picks floor(dst * scale), or floor((dst + 0.5) * scale) for nearest-exact
+            coord_trans = "half_pixel" if nearest_exact else "asymmetric"
+            rounding = {"rounding_method": "round_prefer_ceil" if nearest_exact else "floor"}
         elif align_corners is True:
             coord_trans = "align_corners"
         else:
@@ -571,6 +575,7 @@ class TorchFXImporter(BaseFXGraphImporter):
                     layout=layout_3d,
                     method=method,
                     coordinate_transformation_mode=coord_trans,
+                    **rounding,
                 )
             )
         else:
@@ -581,6 +586,7 @@ class TorchFXImporter(BaseFXGraphImporter):
                     layout=self.default_image_layout,
                     method=method,
                     coordinate_transformation_mode=coord_trans,
+                    **rounding,
                 )
             )
 
@@ -700,27 +706,6 @@ class TorchFXImporter(BaseFXGraphImporter):
 
         self.env[node.args[0]] = src
         return src
-
-    def _masked_scatter(self, node: fx.Node) -> relax.Var:
-        x = self.env[node.args[0]]
-        mask = self.env[node.args[1]]
-        source = self.env[node.args[2]]
-        ndim = len(mask.ty.shape)
-        if ndim == 1:
-            index = self.block_builder.emit(relax.op.cumsum(mask, 0, dtype="int32"))
-            index = self.block_builder.emit(relax.op.subtract(index, relax.const(1, "int32")))
-            gathered_source = self.block_builder.emit(relax.op.take(source, index, axis=0))
-        else:
-            f_mask = self.block_builder.emit(relax.op.reshape(mask, [-1]))
-            index = self.block_builder.emit(relax.op.cumsum(f_mask, 0, dtype="int32"))
-            index = self.block_builder.emit(relax.op.subtract(index, relax.const(1, "int32")))
-            source_shape = [-1] + [s for idx, s in enumerate(source.ty.shape) if idx >= ndim]
-            f_source = self.block_builder.emit(relax.op.reshape(source, source_shape))
-            gathered_source = self.block_builder.emit(relax.op.take(f_source, index, axis=0))
-            gathered_source = self.block_builder.emit(relax.op.reshape(gathered_source, x.ty.shape))
-        if ndim != len(x.ty.shape):
-            mask = self.block_builder.emit(relax.op.broadcast_to(mask, x.ty.shape))
-        return self.block_builder.emit(relax.op.where(mask, gathered_source, x))
 
     def _one_hot(self, node: fx.Node) -> relax.Var:
         x = self.env[node.args[0]]
