@@ -6153,7 +6153,8 @@ def test_mean_variance_norm():
                 lv4: R.Tensor((1, 3, 1, 1), dtype="float32") = R.power(lv, R.const(2.0, "float32"))
                 lv5: R.Tensor((1, 3, 1, 1), dtype="float32") = R.subtract(lv3, lv4)
                 lv6: R.Tensor((1, 3, 1, 1), dtype="float32") = R.sqrt(lv5)
-                gv: R.Tensor((1, 3, 32, 32), dtype="float32") = R.divide(lv1, lv6)
+                lv7: R.Tensor((1, 3, 1, 1), dtype="float32") = R.add(lv6, R.const(1e-9, "float32"))
+                gv: R.Tensor((1, 3, 32, 32), dtype="float32") = R.divide(lv1, lv7)
                 R.output(gv)
             return gv
 
@@ -6176,7 +6177,8 @@ def test_mean_variance_norm():
                 lv4: R.Tensor((1, 1, 1, 1), dtype="float32") = R.power(lv, R.const(2.0, "float32"))
                 lv5: R.Tensor((1, 1, 1, 1), dtype="float32") = R.subtract(lv3, lv4)
                 lv6: R.Tensor((1, 1, 1, 1), dtype="float32") = R.sqrt(lv5)
-                gv: R.Tensor((1, 3, 32, 32), dtype="float32") = R.divide(lv1, lv6)
+                lv7: R.Tensor((1, 1, 1, 1), dtype="float32") = R.add(lv6, R.const(1e-9, "float32"))
+                gv: R.Tensor((1, 3, 32, 32), dtype="float32") = R.divide(lv1, lv7)
                 R.output(gv)
             return gv
 
