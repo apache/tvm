@@ -390,6 +390,39 @@ def test_layer_norm():
 
 
 @pytest.mark.skipif(not tvm_tirx.runtime.enabled("llvm"), reason="LLVM is required")
+@pytest.mark.parametrize("axes", [(1, 2), (-1, 1)])
+def test_layer_norm_training_affine_axes(axes):
+    shape = (2, 3, 4, 5)
+    normalized = tuple(axis % len(shape) for axis in axes)
+    affine_shape = tuple(shape[axis] for axis in normalized)
+    x = relax.Var("x", relax.TensorType(shape, "float32"))
+    gamma = relax.Var("gamma", relax.TensorType(affine_shape, "float32"))
+    beta = relax.Var("beta", relax.TensorType(affine_shape, "float32"))
+    builder = relax.BlockBuilder()
+    with builder.function("main", [x, gamma, beta]):
+        with builder.dataflow():
+            output = builder.emit_output(relax.op.nn.layer_norm(x, gamma, beta, axes=list(axes)))
+        builder.emit_func_output(output)
+
+    data = np.arange(np.prod(shape), dtype="float32").reshape(shape) / 17
+    scale = 1 + np.arange(np.prod(affine_shape), dtype="float32").reshape(affine_shape) / 17
+    bias = scale / 3
+    axis_order = np.argsort(normalized)
+    broadcast_shape = [extent if axis in normalized else 1 for axis, extent in enumerate(shape)]
+    mean = data.mean(axis=normalized, keepdims=True)
+    var = data.var(axis=normalized, keepdims=True)
+    expected = (data - mean) / np.sqrt(var + np.float32(1e-5))
+    expected = expected * scale.transpose(axis_order).reshape(broadcast_shape)
+    expected += bias.transpose(axis_order).reshape(broadcast_shape)
+
+    after = relax.transform.DecomposeOpsForTraining()(builder.get())
+    relax.analysis.check_well_formed(after)
+    vm = relax.VirtualMachine(tvm.compile(after, target="llvm"), tvm_tirx.cpu())
+    args = [tvm_tirx.runtime.tensor(value) for value in (data, scale, bias)]
+    np.testing.assert_allclose(vm["main"](*args).numpy(), expected, rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.skipif(not tvm_tirx.runtime.enabled("llvm"), reason="LLVM is required")
 def test_layer_norm_fp16_training():
     @I.ir_module
     class Before:
