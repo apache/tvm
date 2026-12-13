@@ -11507,6 +11507,27 @@ def test_onehot(depth_dtype):
     check_correctness(model, inputs=values)
 
 
+def test_onehot_float_indices():
+    node = helper.make_node("OneHot", ["indices", "depth", "values"], ["y"])
+    graph = helper.make_graph(
+        [node],
+        "one_hot_float_indices_test",
+        inputs=[helper.make_tensor_value_info("indices", TensorProto.FLOAT, [3])],
+        initializer=[
+            helper.make_tensor("depth", TensorProto.INT64, [], [4]),
+            helper.make_tensor("values", TensorProto.FLOAT, [2], [2, 3]),
+        ],
+        outputs=[helper.make_tensor_value_info("y", TensorProto.FLOAT, [3, 4])],
+    )
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 14)])
+    executable = relax.build(from_onnx(model, keep_params_in_input=False), target="llvm")
+    vm = relax.VirtualMachine(executable, tvm_tirx.cpu())
+    indices = tvm_tirx.runtime.tensor(np.array([0.9, 1.8, -1.8], dtype="float32"))
+    np.testing.assert_array_equal(
+        vm["main"](indices).numpy(), [[3, 2, 2, 2], [2, 3, 2, 2], [2, 2, 2, 3]]
+    )
+
+
 def test_onehot_negative_indices():
     one_hot_node = helper.make_node("OneHot", ["indices", "depth", "values"], ["y"], axis=1)
     graph = helper.make_graph(
