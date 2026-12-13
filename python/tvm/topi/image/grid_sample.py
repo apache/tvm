@@ -299,7 +299,12 @@ def _grid_sample_2d(
     else:  # method == "bicubic"
         interpolation = _bicubic_sample
 
-    return te.compute((batch, in_channel, out_height, out_width), interpolation, tag="grid_sample")
+    # Grid coordinates may be wider than the image; only cast the final value.
+    return te.compute(
+        (batch, in_channel, out_height, out_width),
+        lambda n, c, h, w: interpolation(n, c, h, w).astype(data.dtype),
+        tag="grid_sample",
+    )
 
 
 def _grid_sample_3d(
@@ -463,8 +468,11 @@ def _grid_sample_3d(
     else:  # method == "nearest"
         interpolation = _nearest_sample
 
+    # Grid coordinates may be wider than the image; only cast the final value.
     return te.compute(
-        (batch, in_channel, out_depth, out_height, out_width), interpolation, tag="grid_sample"
+        (batch, in_channel, out_depth, out_height, out_width),
+        lambda n, c, d, h, w: interpolation(n, c, d, h, w).astype(data.dtype),
+        tag="grid_sample",
     )
 
 
