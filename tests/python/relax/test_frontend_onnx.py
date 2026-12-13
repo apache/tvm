@@ -4540,6 +4540,13 @@ def test_celu():
     check_correctness(make_unary_model("Celu", [2, 3], attrs={"alpha": 2.0}), opset=12)
 
 
+@pytest.mark.parametrize("alpha", [-0.5, -2.0])
+def test_celu_negative_alpha(alpha):
+    data = np.array([-5.0, -2.0, -0.5, 0.0, 0.5, 2.0], dtype="float32")
+    model = make_unary_model("Celu", data.shape, attrs={"alpha": alpha})
+    check_correctness(model, inputs={"x": data}, opset=12, rtol=1e-5)
+
+
 def test_selu():
     model = make_unary_model("Selu", [2, 3])
     tvm_model = from_onnx(model, keep_params_in_input=True)
