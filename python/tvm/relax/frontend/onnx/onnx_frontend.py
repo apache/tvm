@@ -4182,18 +4182,27 @@ class Resize(OnnxOpConverter):
                 scales = [int(val.value) for val in scales.values]
             else:
                 raise ValueError(f"Type {type(scales)} for scale is currently unsupported.")
-            sizes = []
+            if any(scale != 1 for scale in scales[:2]):
+                raise NotImplementedError("ONNX Resize cannot resize the batch or channel axis.")
 
-            for i, dim in enumerate(x.ty.shape):
-                sizes.append((scales[i] * dim).astype("int64"))
-            sizes = sizes[2:]
+            sizes = [
+                (scales[i] * dim).astype("int64") for i, dim in enumerate(x.ty.shape) if i >= 2
+            ]
         else:
             if isinstance(sizes, tvm_tirx.ir.GenericConst):
-                sizes = sizes.value.numpy().astype("int64").tolist()[2:]
+                sizes = sizes.value.numpy().astype("int64").tolist()
             elif isinstance(sizes, relax.expr.ShapeExpr):
-                sizes = [int(val.value) for val in sizes.values][2:]
+                sizes = [int(val.value) for val in sizes.values]
             else:
                 raise ValueError(f"Type {type(sizes)} for size is currently unsupported.")
+
+            analyzer = tvm_tirx.sym.Analyzer()
+            if any(
+                not analyzer.can_prove_equal(dim, tvm_tirx.ir.IntImm("int64", size))
+                for dim, size in zip(x.ty.shape.values[:2], sizes[:2])
+            ):
+                raise NotImplementedError("ONNX Resize cannot resize the batch or channel axis.")
+            sizes = sizes[2:]
 
         if use_dynamic_roi:
             return _emit_resize_topi_dynamic_roi(
