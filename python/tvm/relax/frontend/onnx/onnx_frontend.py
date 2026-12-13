@@ -4133,6 +4133,11 @@ class Resize(OnnxOpConverter):
         mode = attr.get("mode", b"nearest").decode("ascii")
         rounding_method = attr.get("nearest_mode", b"round_prefer_floor").decode("ascii")
 
+        if mode in ("linear", "cubic") and attr.get("antialias", 0):
+            raise NotImplementedError(
+                "ONNX Resize does not support antialias for linear or cubic interpolation."
+            )
+
         # Adapt attributes to fit TVM definition.
         if mode == "nearest":
             relax_mode = "nearest_neighbor"
