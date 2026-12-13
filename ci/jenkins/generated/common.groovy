@@ -29,9 +29,11 @@ docker_run_options = '--env CI --env PLATFORM --env TEST_STEP_NAME' +
   ' --env CMAKE_C_COMPILER_LAUNCHER= --env CMAKE_CXX_COMPILER_LAUNCHER='
 s3_bucket = 'tvm-jenkins-artifacts-prod'
 jenkins_scripts_root = 'ci/jenkins/scripts'
+ci_approvers = 'ci/jenkins/APPROVERS'
 // Host helpers outside jenkins_scripts_root; every file under that root is
 // checked as found on disk.
 jenkins_host_files = [
+  ci_approvers,
   'ci/jenkins/artifacts.py',
   'docker/bash.sh',
   'docker/build.sh',
@@ -43,6 +45,7 @@ images = image_platforms.collectEntries { name, platform -> [(name): ''] }
 source_images = [:]
 built_images = [:]
 upstream_revision = null
+ci_approval_error = null
 rebuild_docker_images = false
 s3_prefix = "tvm/${env.BRANCH_NAME}/${env.BUILD_NUMBER}"
 
@@ -241,11 +244,40 @@ def should_skip_ci(pr_number) {
   return git_skip_ci_code == 0
 }
 
+// Fork PRs from new contributors run CI only with approval (see
+// ci/jenkins/APPROVERS); returns the failure message, or null when the build may run.
+def check_ci_approval() {
+  if (!env.CHANGE_FORK) {
+    return null
+  }
+  def approved
+  withCredentials([string(
+    credentialsId: 'tvm-bot-jenkins-reader',
+    variable: 'GITHUB_TOKEN',
+    )]) {
+    approved = sh(
+      returnStatus: true,
+      script: "./${jenkins_scripts_root}/git_ci_approved.py --approvers ${ci_approvers}",
+      label: 'Check CI approval',
+    ) == 0
+  }
+  if (approved) {
+    return null
+  }
+  return "CI needs approval from a committer: this is the author's first contribution, so a " +
+    "committer listed in ${ci_approvers} must comment 'approve ci' on the pull request, " +
+    'then rerun CI.'
+}
+
 def prepare(node_type) {
   stage('Prepare') {
     node(node_type) {
       ws("workspace/exec_${env.EXECUTOR_NUMBER}/tvm/prepare") {
         init_git()
+        ci_approval_error = check_ci_approval()
+        if (ci_approval_error) {
+          return
+        }
 
         if (env.DETERMINE_DOCKER_IMAGES == 'yes') {
           sh(
@@ -408,6 +440,11 @@ def start() {
     prepare('CPU-SMALL-SPOT')
   } catch (Exception ex) {
     prepare('CPU-SMALL')
+  }
+  // Fail outside prepare so the retry above does not run the check twice.
+  if (ci_approval_error) {
+    currentBuild.description = 'Needs committer approval'
+    error(ci_approval_error)
   }
 }
 
