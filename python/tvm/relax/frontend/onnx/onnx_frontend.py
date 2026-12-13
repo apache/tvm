@@ -5664,6 +5664,188 @@ class SkipLayerNormalization(OnnxOpConverter):
         return relax.Tuple([output, placeholder, placeholder])
 
 
+class SimplifiedLayerNormalization(OnnxOpConverter):
+    """Converts a microsoft contrib SimplifiedLayerNormalization node into a Relax expression."""
+
+    @classmethod
+    def _impl_v1(cls, bb, inputs, attr, params):
+        data = inputs[0]
+        scale = inputs[1]
+        bias = inputs[2] if len(inputs) > 2 and inputs[2] is not None else None
+        axis = attr.get("axis", -1)
+        epsilon = attr.get("epsilon", 1e-05)
+        stash_type = attr.get("stash_type", 1)
+
+        stash_type_map = {1: "float32", 11: "float64"}
+        if stash_type not in stash_type_map:
+            raise ValueError(
+                "SimplifiedLayerNormalization currently only supports stash_type=1 (FLOAT), "
+                f"or stash_type=11 (DOUBLE), but got stash_type={stash_type}."
+            )
+        compute_dtype = stash_type_map[stash_type]
+
+        ndim = _get_known_tensor_rank(data)
+        if ndim is None:
+            raise ValueError("SimplifiedLayerNormalization requires a statically known input rank.")
+        axis = _normalize_constant_axes([axis], ndim, "SimplifiedLayerNormalization")[0]
+        axes = list(range(axis, ndim))
+
+        input_dtype = data.ty.dtype.dtype
+        scale_dtype = scale.ty.dtype.dtype
+
+        # Broadcast scale to the normalized shape if necessary
+        def _validate_broadcast_dims(src_shape, tgt_shape):
+            for s_dim, t_dim in zip(reversed(src_shape.values), reversed(tgt_shape.values)):
+                if isinstance(s_dim, tvm_tirx.ir.IntImm) and int(s_dim) == 1:
+                    continue
+
+                if isinstance(s_dim, tvm_tirx.ir.IntImm) and isinstance(t_dim, tvm_tirx.ir.IntImm):
+                    continue  # Static mismatch is handled by relax.op.broadcast_to / multiply
+
+                if not tvm_ffi.structural_equal(s_dim, t_dim):
+                    raise ValueError(
+                        "SimplifiedLayerNormalization requires each scale dimension to be 1, "
+                        "statically known with its target dimension, or structurally equal to "
+                        "its normalized input dimension."
+                    )
+
+        decompose_scale = True
+        if isinstance(data.ty.shape, relax.ShapeExpr) and isinstance(
+            scale.ty.shape, relax.ShapeExpr
+        ):
+            normalized_shape = relax.ShapeExpr(data.ty.shape.values[axis:])
+            if tvm_ffi.structural_equal(scale.ty.shape, normalized_shape):
+                decompose_scale = False
+            elif len(scale.ty.shape) <= len(normalized_shape):
+                _validate_broadcast_dims(scale.ty.shape, normalized_shape)
+                scale = relax.op.broadcast_to(scale, normalized_shape)
+                decompose_scale = False
+            else:
+                _validate_broadcast_dims(scale.ty.shape, data.ty.shape)
+
+        data_compute = (
+            data if input_dtype == compute_dtype else relax.op.astype(data, compute_dtype)
+        )
+        scale_compute = (
+            scale if scale_dtype == compute_dtype else relax.op.astype(scale, compute_dtype)
+        )
+
+        num_outputs = attr.get("tvm_custom", {}).get("num_outputs", 1)
+        full_reduce = len(axes) == ndim
+        use_decomposed = (
+            full_reduce or decompose_scale or num_outputs > 1 or compute_dtype != "float32"
+        )
+
+        if use_decomposed:
+            mean_square = relax.op.mean(
+                relax.op.multiply(data_compute, data_compute), axis=axes, keepdims=True
+            )
+            inv_std = relax.op.rsqrt(
+                relax.op.add(mean_square, relax.const(epsilon, dtype=compute_dtype))
+            )
+            # Decompose to avoid the TOPI rms_norm 0-dim indexing bug
+            output = bb.normalize(
+                relax.op.multiply(relax.op.multiply(data_compute, inv_std), scale_compute)
+            )
+            if not isinstance(output.ty.shape, relax.ShapeExpr):
+                raise ValueError(
+                    "SimplifiedLayerNormalization requires scale broadcasting "
+                    "with an inferable output shape."
+                )
+        else:
+            output = relax.op.nn.rms_norm(data_compute, scale_compute, axes, epsilon)
+
+        if bias is not None:
+            bias_compute = (
+                bias
+                if bias.ty.dtype.dtype == compute_dtype
+                else relax.op.astype(bias, compute_dtype)
+            )
+            output = relax.op.add(output, bias_compute)
+
+        if compute_dtype != scale_dtype:
+            output = relax.op.astype(output, scale_dtype)
+
+        if num_outputs == 1:
+            return output
+
+        return relax.Tuple([output, inv_std])
+
+
+class SkipSimplifiedLayerNormalization(OnnxOpConverter):
+    """Converts a microsoft contrib SkipSimplifiedLayerNormalization node into a Relax expression."""
+
+    @staticmethod
+    def _refine_1d_param(bb, param, norm_dim, norm_shape):
+        param = bb.normalize(param)
+        if not (isinstance(param.ty, relax.TensorType) and param.ty.ndim == 1):
+            return param
+        if isinstance(param.ty.shape, relax.ShapeExpr):
+            param_dim = param.ty.shape.values[0]
+            if tvm_ffi.structural_equal(param_dim, norm_dim):
+                return param
+            if isinstance(param_dim, tvm_tirx.ir.IntImm) and isinstance(
+                norm_dim, tvm_tirx.ir.IntImm
+            ):
+                return param
+        return bb.match_cast(param, relax.TensorType(norm_shape, param.ty.dtype.dtype))
+
+    @classmethod
+    def _impl_v1(cls, bb, inputs, attr, params):
+        data = inputs[0]
+        skip = inputs[1]
+        gamma = inputs[2]
+        bias = inputs[3] if len(inputs) > 3 and inputs[3] is not None else None
+
+        epsilon = attr.get("epsilon", 1e-12)
+        num_outputs = attr.get("tvm_custom", {}).get("num_outputs", 3)
+
+        input_dtype = data.ty.dtype.dtype
+        low_precision = input_dtype in ("float16", "bfloat16")
+        if low_precision:
+            data = relax.op.astype(data, "float32")
+            skip = relax.op.astype(skip, "float32")
+            gamma = relax.op.astype(gamma, "float32")
+            if bias is not None:
+                bias = relax.op.astype(bias, "float32")
+
+        data = bb.normalize(relax.op.add(data, skip))
+
+        if isinstance(data.ty.shape, relax.ShapeExpr):
+            norm_dim = data.ty.shape.values[-1]
+            norm_shape = relax.ShapeExpr([norm_dim])
+            gamma = cls._refine_1d_param(bb, gamma, norm_dim, norm_shape)
+            if bias is not None:
+                bias = cls._refine_1d_param(bb, bias, norm_dim, norm_shape)
+
+        if bias is not None:
+            data = relax.op.add(data, bias)
+
+        if input_dtype == "float64":
+            mean_square = relax.op.mean(relax.op.multiply(data, data), axis=[-1], keepdims=True)
+            inv_std = relax.op.rsqrt(
+                relax.op.add(mean_square, relax.const(epsilon, dtype="float64"))
+            )
+            output = relax.op.multiply(relax.op.multiply(data, inv_std), gamma)
+        else:
+            output = relax.op.nn.rms_norm(data, gamma, axes=-1, epsilon=epsilon)
+
+        if low_precision:
+            output = relax.op.astype(output, input_dtype)
+            if num_outputs > 3:
+                data = relax.op.astype(data, input_dtype)
+
+        placeholder = relax.const(0, dtype="float32")
+
+        if num_outputs > 3:
+            # Output 4 - input_skip_bias_sum
+            return relax.Tuple([output, placeholder, placeholder, data])
+        if num_outputs == 1:
+            return output
+
+        return relax.Tuple([output, placeholder, placeholder])
+
+
 class EmbedLayerNormalization(OnnxOpConverter):
     """Converts a microsoft contrib EmbedLayerNormalization node into a Relax expression."""
 
@@ -6938,8 +7120,10 @@ def _get_convert_map():
         "BatchNormalization": BatchNormalization,
         "LayerNormalization": LayerNormalization,
         "RMSNormalization": RMSNormalization,
+        "SimplifiedLayerNormalization": SimplifiedLayerNormalization,
         "GroupNormalization": GroupNormalization,
         "SkipLayerNormalization": SkipLayerNormalization,
+        "SkipSimplifiedLayerNormalization": SkipSimplifiedLayerNormalization,
         "EmbedLayerNormalization": EmbedLayerNormalization,
         "InstanceNormalization": InstanceNormalization,
         "MeanVarianceNormalization": MeanVarianceNormalization,
