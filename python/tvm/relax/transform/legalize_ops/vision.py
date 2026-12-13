@@ -52,18 +52,12 @@ def _all_class_non_max_suppression(block_builder: BlockBuilder, call: Call) -> E
     score_threshold = call.args[4]
     output_format = call.attrs.output_format
 
-    scores_shape = scores.ty.shape
-    if len(scores_shape) == 3:
-        _, _, num_boxes = scores_shape
-    elif len(scores_shape) == 2:
-        _, num_boxes = scores_shape
-    else:
-        raise ValueError(f"Unexpected scores shape: {scores_shape}")
-
     if isinstance(max_output_boxes_per_class, tvm_tirx.ir.GenericConst):
         max_boxes_val = int(max_output_boxes_per_class.value.numpy())
+    elif output_format == "onnx":
+        max_boxes_val = max_output_boxes_per_class
     else:
-        max_boxes_val = int(num_boxes)
+        max_boxes_val = int(scores.ty.shape[-1])
 
     # Get NMS result with fixed shape from TOPI
     nms_result = block_builder.call_te(

@@ -1103,13 +1103,7 @@ def _collect_selected_indices_ir(
 
     with IRBuilder() as ib:
         # Initialize output buffer to zero
-        # Calculate the actual output shape based on max_output_boxes_per_class
-        if isinstance(max_output_boxes_per_class, int):
-            max_output_rows = batch_classes * max_output_boxes_per_class
-        else:
-            # Fallback to a reasonable default if max_output_boxes_per_class is not an integer
-            max_output_rows = batch_classes * 10
-        with T.serial(0, max_output_rows) as init_i:
+        with T.serial(0, out.shape[0]) as init_i:
             with T.serial(0, 3) as init_j:  # 3 columns
                 T.tensor_store(out, (init_i, init_j), cast(0, "int64"))
 
@@ -1284,17 +1278,43 @@ def all_class_non_max_suppression(
 
     valid_count = _get_valid_box_count(sorted_scores, score_threshold_tensor)
 
+    runtime_limit = output_format == "onnx" and isinstance(max_output_boxes_per_class, te.Tensor)
     selected_indices, selected_scores, num_detections = run_all_class_nms(
         boxes,
         sorted_scores,
         sorted_indices,
         valid_count,
-        max_output_boxes_per_class,
+        num_boxes if runtime_limit else max_output_boxes_per_class,
         iou_threshold,
         _partial(_nms_loop, strict_iou=(output_format == "onnx")),
         return_scores=(output_format == "tensorflow"),
         score_threshold=score_threshold_tensor,  # Passed score_threshold as tensor
     )
+
+    if runtime_limit:
+        # Cap each class before packing, so the row offsets and the trimmed length agree.
+        limit = max_output_boxes_per_class
+        clamped = te.compute(
+            num_detections.shape,
+            lambda i: tvm_tirx.tirx.min(
+                cast(num_detections[i], "int64"),
+                tvm_tirx.tirx.max(limit() if len(limit.shape) == 0 else limit[0], 0),
+            ),
+            name="clamped_num",
+        )
+        offsets = cumsum(clamped, exclusive=True, dtype="int64")
+        selected = collect_selected_indices(
+            num_class,
+            selected_indices,
+            clamped,
+            offsets,
+            _collect_selected_indices_ir,
+            output_shape=output_shape
+            if output_shape is not None
+            else (batch * num_class * num_boxes, 3),
+        )
+        count = reduction.sum(clamped, axis=0)
+        return [selected, reshape(count, (1,))]
 
     if output_format == "onnx":
         row_offsets = cumsum(num_detections, exclusive=True, dtype="int64")
@@ -1313,31 +1333,6 @@ def all_class_non_max_suppression(
                 clamped = te.compute(
                     num_detections.shape,
                     lambda i: tvm_tirx.tirx.min(num_detections[i], k_expr),
-                    name="clamped_num",
-                )
-                return reduction.sum(cast(clamped, "int64"), axis=0)
-            if isinstance(max_output_boxes_per_class, te.Tensor):
-                if len(max_output_boxes_per_class.shape) == 0:
-                    kb = te.compute(
-                        num_detections.shape,
-                        lambda i: cast(max_output_boxes_per_class, "int32"),
-                        name="k_broadcast",
-                    )
-                elif (
-                    len(max_output_boxes_per_class.shape) == 1
-                    and max_output_boxes_per_class.shape[0] == 1
-                ):
-                    kb = te.compute(
-                        num_detections.shape,
-                        lambda i: cast(max_output_boxes_per_class[0], "int32"),
-                        name="k_broadcast",
-                    )
-                else:
-                    return reduction.sum(cast(num_detections, "int64"), axis=0)
-
-                clamped = te.compute(
-                    num_detections.shape,
-                    lambda i: tvm_tirx.tirx.min(num_detections[i], kb[i]),
                     name="clamped_num",
                 )
                 return reduction.sum(cast(clamped, "int64"), axis=0)

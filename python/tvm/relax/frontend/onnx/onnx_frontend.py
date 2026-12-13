@@ -6169,21 +6169,25 @@ class NonMaxSuppression(OnnxOpConverter):
 
         center_point_box = attr.get("center_point_box", 0)
 
-        if max_output_boxes_per_class is not None and isinstance(
-            max_output_boxes_per_class, tvm_tirx.ir.GenericConst
-        ):
-            max_output_boxes_per_class = int(max_output_boxes_per_class.value.numpy().item())
-        elif max_output_boxes_per_class is not None and isinstance(
-            max_output_boxes_per_class, relax.Var
-        ):
-            var_name = max_output_boxes_per_class.name
-            if var_name in params[1]:
-                _, param_value = params[1][var_name]
-                max_output_boxes_per_class = int(param_value.numpy().item())
-            else:
-                max_output_boxes_per_class = 0  # Default value
+        if max_output_boxes_per_class is None:
+            max_output_boxes_per_class = relax.const(0, "int64")
         else:
-            max_output_boxes_per_class = 0  # Default value
+            max_output_boxes_per_class = get_constant(max_output_boxes_per_class, params)
+            if isinstance(max_output_boxes_per_class, tvm_tirx.ir.GenericConst):
+                max_output_boxes_per_class = relax.const(
+                    int(max_output_boxes_per_class.value.numpy().item()), "int64"
+                )
+            else:
+                ty = max_output_boxes_per_class.ty
+                if ty.ndim != 0 and not (
+                    isinstance(ty.shape, relax.ShapeExpr)
+                    and ty.ndim == 1
+                    and isinstance(ty.shape[0], tvm_tirx.ir.IntImm)
+                    and ty.shape[0].value == 1
+                ):
+                    raise ValueError(
+                        "NonMaxSuppression expects a scalar max_output_boxes_per_class"
+                    )
 
         if iou_threshold is None:
             iou_threshold = relax.const(0.0, dtype="float32")
@@ -6223,7 +6227,7 @@ class NonMaxSuppression(OnnxOpConverter):
             relax.op.vision.all_class_non_max_suppression(
                 boxes,
                 scores,
-                relax.const(max_output_boxes_per_class, dtype="int64"),
+                max_output_boxes_per_class,
                 iou_threshold,
                 relax.const(score_threshold, dtype="float32"),
                 output_format="onnx",
