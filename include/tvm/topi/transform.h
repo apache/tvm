@@ -2073,7 +2073,7 @@ inline te::Tensor tensor_size(const te::Tensor& src, DLDataType dtype,
  * \param on_value value that locations represented by indices take on.
  * \param off_value value that other locations take on.
  * \param depth depth of the one-hot dimension.
- * \param axis axis to fill.
+ * \param axis Axis in the output tensor. Negative values count from the end.
  * \param dtype data type of the output tensor.
  * \param oshape shape of the output tensor.
  * \param name output tensor name.
@@ -2084,9 +2084,11 @@ inline Tensor one_hot(const Tensor& indices, const PrimExpr on_value, const Prim
                       int depth, int axis, PrimType dtype,
                       ffi::Array<PrimExpr> oshape = ffi::Array<PrimExpr>(),
                       const std::string name = "T_one_hot", const std::string tag = kInjective) {
-  int true_axis = (axis == -1) ? indices->shape.size() : axis;
+  const int ndim = static_cast<int>(indices->shape.size()) + 1;
+  TVM_FFI_ICHECK(-ndim <= axis && axis < ndim)
+      << "one_hot expects axis in [" << -ndim << ", " << ndim << "), but got " << axis;
+  const int true_axis = axis < 0 ? axis + ndim : axis;
   if (oshape.size() == 0) {
-    int ndim = indices->shape.size() + 1;
     int indices_index = 0;
     for (int i = 0; i < ndim; i++) {
       if (i == true_axis) {
