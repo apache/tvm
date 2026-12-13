@@ -7523,6 +7523,11 @@ def from_onnx(
     except ImportError as error:
         raise ImportError(f"Unable to import onnx which is required {error}")
 
+    if model.functions:
+        from onnx.inliner import inline_local_functions
+
+        model = inline_local_functions(model, convert_version=True)
+
     g = ONNXGraphImporter(
         shape_dict,
         dtype_dict,
