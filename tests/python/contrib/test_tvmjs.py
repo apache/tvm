@@ -108,6 +108,17 @@ def test_dump_tensor_cache_supports_per_parameter_encoding_roundtrip():
     np.testing.assert_allclose(b16_cache["compressed"].numpy(), compressed, rtol=4e-3, atol=1e-3)
 
 
+def test_dump_tensor_cache_roundtrips_empty_parameters(tmp_path):
+    # An empty parameter still has a name, shape, and dtype to preserve.
+    params = {"empty": np.empty((2, 0, 3), dtype="int32")}
+    tvmjs.dump_tensor_cache(params, str(tmp_path), encode_format="raw")
+    cache, _ = tvmjs.load_tensor_cache(str(tmp_path), tvm_tirx.cpu())
+
+    actual = cache["empty"].numpy()
+    assert actual.dtype == params["empty"].dtype
+    np.testing.assert_array_equal(actual, params["empty"])
+
+
 def test_dump_tensor_cache_supports_generator_input():
     params = (
         item
