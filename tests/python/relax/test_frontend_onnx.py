@@ -11485,8 +11485,11 @@ def test_flatten_dynamic():
 
 
 @pytest.mark.parametrize("depth_dtype", [TensorProto.INT64, TensorProto.FLOAT])
-def test_onehot(depth_dtype):
-    one_hot_node = helper.make_node("OneHot", ["indices", "depth", "values"], ["y"], axis=1)
+@pytest.mark.parametrize(
+    "axis, output_shape", [(1, [2, 10, 2]), (-2, [2, 10, 2]), (-3, [10, 2, 2])]
+)
+def test_onehot(depth_dtype, axis, output_shape):
+    one_hot_node = helper.make_node("OneHot", ["indices", "depth", "values"], ["y"], axis=axis)
     graph = helper.make_graph(
         [one_hot_node],
         "one_hot_test",
@@ -11497,7 +11500,7 @@ def test_onehot(depth_dtype):
             helper.make_tensor("depth", depth_dtype, [], [10]),
             helper.make_tensor("values", TensorProto.FLOAT, [2], [3, 1]),
         ],
-        outputs=[helper.make_tensor_value_info("y", TensorProto.FLOAT, [2, 10, 2])],
+        outputs=[helper.make_tensor_value_info("y", TensorProto.FLOAT, output_shape)],
     )
 
     model = helper.make_model(graph, producer_name="one_hot_test")
