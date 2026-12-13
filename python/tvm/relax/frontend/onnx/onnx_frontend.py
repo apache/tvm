@@ -14,7 +14,7 @@
 # KIND, either express or implied.  See the License for the
 # specific language governing permissions and limitations
 # under the License.
-# ruff: noqa: E501, E731, E741, RUF005
+# ruff: noqa: E501, E731, RUF005
 """ONNX: Open Neural Network Exchange importer for Relax.
 
 This module implements the required functionality to read ONNX models
@@ -839,14 +839,13 @@ class Equal(OnnxOpConverter):
         if all([isinstance(inp, tvm_tirx.ir.GenericConst) for inp in inputs]):
             output = inputs[0].value.numpy() == inputs[1].value.numpy()
             return relax.const(output, output.dtype)
-        elif all([isinstance(inp, tvm_tirx.ir.GenericConst | relax.ShapeExpr) for inp in inputs]):
-            lhs = get_prim_expr_list(inputs[0])
-            rhs = get_prim_expr_list(inputs[1])
-            if len(lhs) != len(rhs):
-                raise ValueError("Cannot compare two tensors with different shapes")
-            output = [tvm_ffi.structural_equal(l, r) for l, r in zip(lhs, rhs)]
-            return relax.const(output, "bool")
-        return relax.op.equal(inputs[0], inputs[1])
+
+        # Materialize Shape values so symbolic dimensions are compared at runtime.
+        lhs, rhs = (
+            relax.op.shape_to_tensor(inp) if isinstance(inp, relax.ShapeExpr) else inp
+            for inp in inputs
+        )
+        return relax.op.equal(lhs, rhs)
 
 
 class BitwiseBase(BinaryBase):

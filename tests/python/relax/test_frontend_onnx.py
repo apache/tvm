@@ -3932,6 +3932,37 @@ def test_equal():
     check_correctness(model)
 
 
+@pytest.mark.parametrize("rhs_is_shape", [False, True])
+def test_equal_shape_expr(rhs_is_shape):
+    inputs = [helper.make_tensor_value_info("x", TensorProto.FLOAT, ["n"])]
+    nodes = [helper.make_node("Shape", ["x"], ["lhs"])]
+    initializers = []
+    if rhs_is_shape:
+        inputs.append(helper.make_tensor_value_info("y", TensorProto.FLOAT, ["m"]))
+        nodes.append(helper.make_node("Shape", ["y"], ["rhs"]))
+    else:
+        initializers.append(helper.make_tensor("rhs", TensorProto.INT64, [1], [2]))
+    nodes.append(helper.make_node("Equal", ["lhs", "rhs"], ["output"]))
+    # Keep an LLVM kernel even if Equal is folded to a constant by the importer.
+    nodes.append(helper.make_node("Neg", ["x"], ["neg_x"]))
+    graph = helper.make_graph(
+        nodes,
+        "equal_shape",
+        inputs,
+        [
+            helper.make_tensor_value_info("output", TensorProto.BOOL, [1]),
+            helper.make_tensor_value_info("neg_x", TensorProto.FLOAT, ["n"]),
+        ],
+        initializer=initializers,
+    )
+    model = helper.make_model(graph, producer_name="equal_shape")
+    for n in [2, 3]:
+        data = {"x": np.ones((n,), dtype="float32")}
+        if rhs_is_shape:
+            data["y"] = np.ones((2,), dtype="float32")
+        check_correctness(model, inputs=data, opset=15, check_dtypes=True)
+
+
 def _make_where_shape_expr_model(t1_shape, cond_vals, y_vals, cond_is_input=False):
     """Build an ONNX model whose Where input X comes from a Shape op.
 
