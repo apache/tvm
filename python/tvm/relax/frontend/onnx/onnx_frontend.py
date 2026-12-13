@@ -3957,17 +3957,14 @@ class Attention(OnnxOpConverter):
                     relax.const(mask_filter_value, dtype=input_emb.ty.dtype),
                 )
             )
+            # Broadcast over heads and, for a 2D mask, over query positions.
+            query_len = 1 if len(mask_index_shape) == 2 else seq_len
+            mask_bias = bb.normalize(
+                relax.op.reshape(mask_bias, [batch_size, 1, query_len, seq_len])
+            )
             if qk_bias is None:
                 qk_bias = mask_bias
             else:
-                if len(mask_index_shape) == 2:
-                    mask_bias = bb.normalize(
-                        relax.op.reshape(mask_bias, [batch_size, 1, 1, seq_len])
-                    )
-                elif len(mask_index_shape) == 3:
-                    mask_bias = bb.normalize(
-                        relax.op.reshape(mask_bias, [batch_size, 1, seq_len, seq_len])
-                    )
                 qk_bias = bb.normalize(relax.op.add(qk_bias, mask_bias))
 
         QKV = relax.op.matmul(input_emb, weight)
