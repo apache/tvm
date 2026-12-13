@@ -7175,6 +7175,7 @@ class ONNXGraphImporter:
             # from onnx v0.2, GraphProto.input has type ValueInfoProto,
             #  and the name is 'i.name'
             i_name, i_shape, d_type, i_shape_name, value_dict = get_info(i, value_dict)
+            # Initializers are already registered and handled separately.
             if i_name not in self._nodes:
                 self._num_input += 1
                 self._input_names.append(i_name)
@@ -7197,8 +7198,9 @@ class ONNXGraphImporter:
                 else:
                     dtype = d_type
                 var_name = self._sanitize_name(i_name) if self._sanitize else i_name
-                self._nodes[i_name] = self._new_var(var_name, shape=i_shape, dtype=dtype)
-            self._inputs[i_name] = self._nodes[i_name]
+                var = self._new_var(var_name, shape=i_shape, dtype=dtype)
+                self._nodes[i_name] = var
+                self._inputs[i_name] = var
 
     def _check_for_unsupported_ops(self, graph: onnx.onnx_ml_pb2.GraphProto):
         convert_map = _get_convert_map()
