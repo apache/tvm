@@ -835,6 +835,33 @@ SHAPE_PARAMS = [
 ]
 
 
+@pytest.mark.parametrize("as_constants", [False, True])
+def test_multi_input_broadcasting_zero_extent(as_constants):
+    shapes = {"a": (0, 3), "b": (1, 3)}
+    nodes = []
+    inputs = []
+    if as_constants:
+        for name, shape in shapes.items():
+            value = numpy_helper.from_array(np.zeros(shape, dtype="float32"))
+            nodes.append(helper.make_node("Constant", [], [name], value=value))
+    else:
+        inputs = [
+            helper.make_tensor_value_info(name, TensorProto.FLOAT, shape)
+            for name, shape in shapes.items()
+        ]
+    nodes.append(helper.make_node("Min", list(shapes), ["output"]))
+    graph = helper.make_graph(
+        nodes,
+        "min_zero_broadcast",
+        inputs,
+        [helper.make_tensor_value_info("output", TensorProto.FLOAT, (0, 3))],
+    )
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 13)])
+    # The override preserves zero as a static extent for the graph-input path.
+    mod = from_onnx(model, shape_dict=None if as_constants else shapes, keep_params_in_input=False)
+    tvm_tirx.ir.assert_structural_equal(mod["main"].ret_ty, R.Tensor((0, 3), "float32"))
+
+
 def test_multi_input_broadcasting():
     """Multi-input reductions should import broadcast + stack + reduce."""
 
