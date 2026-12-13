@@ -16,8 +16,13 @@
 # under the License.
 # ruff: noqa: E501
 
+import numpy as np
+import pytest
+
+import tvm
 import tvm_tirx
 import tvm_tirx.testing
+from tvm import relax, te, topi
 from tvm.relax import script as R
 from tvm.relax.transform import LegalizeOps
 from tvm.s_tir import script as Ts
@@ -558,6 +563,61 @@ def test_floordiv_primvalue():
 
     After = LegalizeOps()(Before)
     tvm_tirx.ir.assert_structural_equal(Expected, After)
+
+
+@pytest.mark.skipif(not tvm_tirx.runtime.enabled("llvm"), reason="LLVM is required")
+@pytest.mark.parametrize("dtype", ["float16", "float32", "float64"])
+def test_log_add_exp_compile_and_run(dtype):
+    @tvm_tirx.script.ir_module
+    class LogAddExp:
+        @R.function
+        def main(x: R.Tensor((13,), dtype), y: R.Tensor((13,), dtype)) -> R.Tensor((13,), dtype):
+            gv: R.Tensor((13,), dtype) = R.log_add_exp(x, y)
+            return gv
+
+    inf, nan = np.inf, np.nan
+    # The first four pairs are from #21136. exp() underflows or overflows for the first three
+    # in float16 and float32, and for the next two in every dtype.
+    x = np.array([-100, -200, 100, 0, 1000, -1000, -inf, inf, inf, -inf, inf, nan, 1], dtype=dtype)
+    y = np.array([-100, -201, 100, 0, 1000, -1001, -inf, inf, 1, 1, -inf, 1, nan], dtype=dtype)
+    with np.errstate(invalid="ignore"):
+        expected = np.logaddexp(x, y)
+    ex = tvm.compile(LogAddExp, target="llvm")
+    vm = relax.VirtualMachine(ex, tvm_tirx.cpu())
+    out = vm["main"](tvm_tirx.runtime.tensor(x), tvm_tirx.runtime.tensor(y))
+    rtol = 1e-3 if dtype == "float16" else 1e-6
+    tvm_tirx.testing.assert_allclose(out.numpy(), expected, rtol=rtol)
+
+
+@pytest.mark.skipif(not tvm_tirx.runtime.enabled("llvm"), reason="LLVM is required")
+@pytest.mark.parametrize(
+    "lhs, rhs",
+    [
+        ("float16", "float32"),
+        ("float32", "float64"),
+        ("float64", "float32"),
+        ("float16", 1.5),
+        (1.5, "float64"),
+    ],
+)
+def test_log_add_exp_mixed_dtypes(lhs, rhs):
+    # topi.log_add_exp promotes its operands like the other binary ops. A Python float is a
+    # float32 constant.
+    args, placeholders, inputs = [], [], []
+    for arg, values in [(lhs, [-3, 0, 2, 5]), (rhs, [-4, 0.5, 2, -1])]:
+        if isinstance(arg, str):
+            placeholders.append(te.placeholder((4,), dtype=arg))
+            inputs.append(np.array(values, dtype=arg))
+            args.append((placeholders[-1], inputs[-1]))
+        else:
+            args.append((arg, np.float32(arg)))
+    out = topi.log_add_exp(args[0][0], args[1][0])
+    expected = np.logaddexp(args[0][1], args[1][1])
+    assert out.dtype.dtype == str(expected.dtype)
+    f = tvm.compile(te.create_function([*placeholders, out]), target="llvm")
+    result = tvm_tirx.runtime.tensor(np.zeros(4, dtype=expected.dtype))
+    f(*[tvm_tirx.runtime.tensor(x) for x in inputs], result)
+    tvm_tirx.testing.assert_allclose(result.numpy(), expected, rtol=1e-5)
 
 
 def test_multiply():
