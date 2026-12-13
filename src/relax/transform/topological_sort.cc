@@ -29,6 +29,7 @@
 
 #include <algorithm>
 #include <deque>
+#include <optional>
 #include <unordered_map>
 #include <unordered_set>
 #include <variant>
@@ -134,6 +135,32 @@ class BindingOrderCollector : ExprVisitor {
  private:
   void VisitVarDef(const Var&) override {}
 
+  void AddDependency(const Var& producer, const DataflowNode& consumer) {
+    dependencies_.downstream_users[producer].push_back(consumer);
+    dependencies_.upstream_requirements[consumer].push_back(producer);
+  }
+
+  void VisitBindingBlock_(const DataflowBlockObj* block) override {
+    std::optional<Var> last_match_cast;
+    std::vector<Var> preceding;
+    for (const auto& binding : block->bindings) {
+      if (last_match_cast) {
+        AddDependency(*last_match_cast, binding->var);
+      }
+      // A MatchCast can define symbolic dimensions used without referencing its result Var.
+      if (binding.as<MatchCastObj>()) {
+        for (const auto& var : preceding) {
+          AddDependency(var, binding->var);
+        }
+        preceding.clear();
+        last_match_cast = binding->var;
+      } else {
+        preceding.push_back(binding->var);
+      }
+      VisitBinding(binding);
+    }
+  }
+
   void VisitExpr_(const FunctionObj* op) override {
     for (const auto& var : op->params) {
       graph_vars_.insert(var);
@@ -157,10 +184,7 @@ class BindingOrderCollector : ExprVisitor {
     if (!graph_vars_.count(upstream_requirement)) {
       return;
     }
-    auto downstream_user = current_binding_;
-
-    dependencies_.downstream_users[upstream_requirement].push_back(downstream_user);
-    dependencies_.upstream_requirements[downstream_user].push_back(upstream_requirement);
+    AddDependency(upstream_requirement, current_binding_);
   }
 
   DataflowNode current_binding_ = OutputNode();
