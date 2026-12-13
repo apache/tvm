@@ -16124,5 +16124,43 @@ def test_qlinearconv_scale_overflow():
     )
 
 
+@pytest.mark.parametrize("op_type", ["ReduceMax", "ReduceMin"])
+@pytest.mark.parametrize(
+    "axes, noop, width, symbolic",
+    [
+        ([1], False, 3, False),
+        ([], False, 3, False),
+        ([], True, 3, False),
+        ([1], False, 0, False),
+        ([1], False, 0, True),
+        ([1], False, 3, True),
+    ],
+)
+def test_reduce_boolean_extremum(op_type, axes, noop, width, symbolic):
+    x = np.array([[False, True, False], [True, True, True], [False, False, False]], dtype="bool")
+    x = x[:, :width]
+    input_shape = [x.shape[0], "width"] if symbolic else list(x.shape)
+    output_shape = list(x.shape) if noop else ([x.shape[0]] if axes else [])
+    graph = helper.make_graph(
+        [
+            helper.make_node(
+                op_type, ["X", "axes"], ["Y"], keepdims=0, noop_with_empty_axes=int(noop)
+            )
+        ],
+        "reduce_boolean_extremum",
+        [helper.make_tensor_value_info("X", TensorProto.BOOL, input_shape)],
+        [helper.make_tensor_value_info("Y", TensorProto.BOOL, output_shape)],
+        [helper.make_tensor("axes", TensorProto.INT64, [len(axes)], axes)],
+    )
+    model = helper.make_model(graph)
+    if width == 0:
+        # ONNX Runtime rejects empty Boolean inputs. Check ONNX's identity directly.
+        actual = run_in_tvm(model, inputs={"X": x}, opset=20)
+        expected = np.full(output_shape, op_type == "ReduceMin", dtype="bool")
+        np.testing.assert_array_equal(actual.numpy(), expected, strict=True)
+    else:
+        check_correctness(model, inputs={"X": x}, opset=20, check_dtypes=True)
+
+
 if __name__ == "__main__":
     tvm_tirx.testing.main()
