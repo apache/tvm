@@ -925,6 +925,42 @@ class BitShift(BitwiseBase):
 
         return cls.base_impl(bb, inputs, attr, params)
 
+    @classmethod
+    def _impl_v28(cls, bb, inputs, attr, params):
+        value, shifts = inputs[0], inputs[1]
+        dtype = value.ty.dtype.dtype
+        element_type = tvm_ffi.dtype(dtype)
+        signed = element_type.type_code == DataTypeCode.INT
+        sign_extend = signed and attr.get("direction") == b"RIGHT"
+
+        # Keep constant inputs foldable during import.
+        if isinstance(value, tvm_tirx.ir.GenericConst) and isinstance(
+            shifts, tvm_tirx.ir.GenericConst
+        ):
+            counts = shifts.value.numpy()
+            out_of_range = (counts < 0) | (counts >= element_type.bits)
+            zero = _np.asarray(0, dtype=dtype)
+            safe_counts = relax.const(_np.where(out_of_range, zero, counts), dtype)
+            shifted = cls._impl_v11(bb, [value, safe_counts], attr, params).value.numpy()
+            fallback = (
+                _np.where(value.value.numpy() < 0, -1, 0).astype(dtype) if sign_extend else zero
+            )
+            return relax.const(_np.where(out_of_range, fallback, shifted), dtype)
+
+        zero = relax.const(0, dtype)
+        out_of_range = relax.op.greater_equal(shifts, relax.const(element_type.bits, dtype))
+        if signed:
+            out_of_range = relax.op.logical_or(out_of_range, relax.op.less(shifts, zero))
+        # Keep the shift defined even if the backend evaluates both branches of the select.
+        safe_counts = bb.normalize(relax.op.where(out_of_range, zero, shifts))
+        shifted = cls._impl_v11(bb, [value, safe_counts], attr, params)
+        fallback = (
+            relax.op.where(relax.op.less(value, zero), relax.const(-1, dtype), zero)
+            if sign_extend
+            else zero
+        )
+        return relax.op.where(out_of_range, fallback, shifted)
+
 
 class Sigmoid(OnnxOpConverter):
     """Converts an onnx Sigmoid node into an equivalent Relax expression."""
