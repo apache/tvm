@@ -44,6 +44,7 @@
 #include <tvm/tirx/analysis.h>
 #include <tvm/tirx/function.h>
 
+#include <algorithm>
 #include <optional>
 
 #include "../../support/arena.h"
@@ -830,7 +831,9 @@ class OperatorFusor : public ExprMutator {
    */
   OperatorFusor(IRModule mod, const IndexedForwardGraph& graph, const std::vector<Group*>& groups,
                 bool lift_constant = true)
-      : OperatorFusor(mod, CreateGroupMap(graph, groups), lift_constant) {}
+      : OperatorFusor(mod, CreateGroupMap(graph, groups), lift_constant) {
+    check_inplace_order_ = true;
+  }
 
   /*!
    * \brief The main transformation on the IRModule
@@ -883,6 +886,11 @@ class OperatorFusor : public ExprMutator {
     // Step 2. Collect all group's boundary (i.e. the output vars for each group)
     CollectFuncBoundary(block->bindings);
 
+    const auto sorted_bindings = TopoSortByGroupDep(block->bindings);
+    if (check_inplace_order_ && !PreservesInplaceOrder(block->bindings, sorted_bindings)) {
+      return ExprMutator::VisitBindingBlock_(block);
+    }
+
     // Step 3. Create the grouped function for each group.
     for (auto& [g, creator] : group2func_) {
       creator.CreateFunction(g->attrs);
@@ -906,7 +914,7 @@ class OperatorFusor : public ExprMutator {
     // tuple-producing function is emitted and remapping is done.
     // To guarantee this, we process bindings in the order of the topological sort of the group
     // dependency relations.
-    for (const auto& binding : TopoSortByGroupDep(block->bindings)) {
+    for (const auto& binding : sorted_bindings) {
       // Case 1. If the binding is the only binding in its group, recurse into it and emit the
       // transformed binding as usual.
       Group* group = GetGroupFromBinding(binding);
@@ -1093,6 +1101,37 @@ class OperatorFusor : public ExprMutator {
   }
 
  private:
+  // The dataflow graph does not represent the effects of writing to an input buffer.
+  // Keep the original block if grouping moves a binding across an in-place call.
+  // A binding can access the same buffer through a different variable.
+  static bool PreservesInplaceOrder(const ffi::Array<Binding>& original,
+                                    const ffi::Array<Binding>& reordered) {
+    auto is_inplace = [](const Binding& binding) {
+      static const Op op = Op::Get("relax.call_tir_inplace");
+      const auto* call = GetBoundValue(binding).as<CallObj>();
+      return call != nullptr && call->op.same_as(op);
+    };
+    if (std::none_of(original.begin(), original.end(), is_inplace)) {
+      return true;
+    }
+
+    // Each binding must stay in the same interval between in-place calls.
+    std::unordered_map<const BindingObj*, size_t> intervals;
+    size_t interval = 0;
+    for (const auto& binding : original) {
+      intervals.emplace(binding.get(), interval);
+      interval += is_inplace(binding);
+    }
+    interval = 0;
+    for (const auto& binding : reordered) {
+      if (intervals.at(binding.get()) != interval) {
+        return false;
+      }
+      interval += is_inplace(binding);
+    }
+    return true;
+  }
+
   // Topologically sort bindings according to the group dependency relations.
   ffi::Array<Binding> TopoSortByGroupDep(const ffi::Array<Binding>& bindings) {
     std::unordered_map<Group*, std::vector<Binding>> bindings_per_group;
@@ -1148,6 +1187,8 @@ class OperatorFusor : public ExprMutator {
   std::unordered_map<Group*, std::vector<Group*>> group_deps_;
   /*! \brief Whether or not to lift bound constants to parameters of the grouped function. */
   bool lift_constants_{true};
+  /*! \brief Validate the order of in-place calls when applying an automatic partition. */
+  bool check_inplace_order_{false};
 };
 
 IRModule FuseOps(IRModule mod, int opt_level, size_t max_fuse_depth) {
