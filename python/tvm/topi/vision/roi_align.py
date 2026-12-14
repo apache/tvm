@@ -92,6 +92,72 @@ def _sample_common(
     return te.max(sample_value(rh, rw), axis=[rh, rw])
 
 
+def bilinear_sample_max_nchw(data, indices, max_y, max_x):
+    """Sample a point, returning the max of the four bilinearly weighted corner values.
+
+    This mirrors ``bilinear_sample_nchw`` except that it returns the maximum of
+    the four ``weight * corner value`` terms instead of their sum. That is the
+    semantics of the ONNX RoiAlign "max" mode (see the ONNX reference
+    implementation): for each sample point, the result is the largest weighted
+    corner contribution, and the bin result is the largest of those over the
+    sample points in the bin.
+    """
+    batch_id = indices[0]
+    channel_id = indices[1]
+    in_y = indices[2]
+    in_x = indices[3]
+
+    y_low = te.floor(in_y).astype("int32")
+    y_high = y_low + 1
+    x_low = te.floor(in_x).astype("int32")
+    x_high = x_low + 1
+
+    wy_h = in_y - y_low
+    wx_h = in_x - x_low
+    wy_l = 1 - wy_h
+    wx_l = 1 - wx_h
+
+    zero = tvm_tirx.tirx.const(0.0, data.dtype)
+
+    def _corner(wy, wx, yp, xp):
+        in_range = te.all(0 <= yp, yp <= max_y, 0 <= xp, xp <= max_x)
+        return te.if_then_else(in_range, wy * wx * data[batch_id, channel_id, yp, xp], zero)
+
+    return te.max(
+        te.max(_corner(wy_l, wx_l, y_low, x_low), _corner(wy_l, wx_h, y_low, x_high)),
+        te.max(_corner(wy_h, wx_l, y_high, x_low), _corner(wy_h, wx_h, y_high, x_high)),
+    )
+
+
+def bilinear_sample_max_nhwc(data, indices, max_y, max_x):
+    """NHWC version of :func:`bilinear_sample_max_nchw`."""
+    batch_id = indices[0]
+    channel_id = indices[3]
+    in_y = indices[1]
+    in_x = indices[2]
+
+    y_low = te.floor(in_y).astype("int32")
+    y_high = y_low + 1
+    x_low = te.floor(in_x).astype("int32")
+    x_high = x_low + 1
+
+    wy_h = in_y - y_low
+    wx_h = in_x - x_low
+    wy_l = 1 - wy_h
+    wx_l = 1 - wx_h
+
+    zero = tvm_tirx.tirx.const(0.0, data.dtype)
+
+    def _corner(wy, wx, yp, xp):
+        in_range = te.all(0 <= yp, yp <= max_y, 0 <= xp, xp <= max_x)
+        return te.if_then_else(in_range, wy * wx * data[batch_id, yp, xp, channel_id], zero)
+
+    return te.max(
+        te.max(_corner(wy_l, wx_l, y_low, x_low), _corner(wy_l, wx_h, y_low, x_high)),
+        te.max(_corner(wy_h, wx_l, y_high, x_low), _corner(wy_h, wx_h, y_high, x_high)),
+    )
+
+
 def roi_align_nchw(data, rois, pooled_size, spatial_scale, mode, sample_ratio=-1, aligned=False):
     """ROI align operator in NCHW layout."""
     avg_mode = mode in (b"avg", "avg", 0)
@@ -118,6 +184,13 @@ def roi_align_nchw(data, rois, pooled_size, spatial_scale, mode, sample_ratio=-1
         val = bilinear_sample_nchw(data, (n, c, y, x), height - 1, width - 1)
         return tvm_tirx.tirx.if_then_else(outside, zero, val)
 
+    def _bilinear_max(n, c, y, x):
+        outside = tvm_tirx.tirx.any(y < -1.0, x < -1.0, y > height_f, x > width_f)
+        y = te.min(te.max(y, 0.0), tvm_tirx.tirx.Cast(dtype, height - 1))
+        x = te.min(te.max(x, 0.0), tvm_tirx.tirx.Cast(dtype, width - 1))
+        val = bilinear_sample_max_nchw(data, (n, c, y, x), height - 1, width - 1)
+        return tvm_tirx.tirx.if_then_else(outside, zero, val)
+
     return te.compute(
         (num_roi, channel, pooled_size_h, pooled_size_w),
         lambda i, c, ph, pw: _sample_common(
@@ -133,7 +206,7 @@ def roi_align_nchw(data, rois, pooled_size, spatial_scale, mode, sample_ratio=-1
             aligned,
             dtype,
             avg_mode,
-            _bilinear,
+            _bilinear if avg_mode else _bilinear_max,
         ),
         tag="pool,roi_align_nchw",
     )
@@ -165,6 +238,13 @@ def roi_align_nhwc(data, rois, pooled_size, spatial_scale, mode, sample_ratio=-1
         val = bilinear_sample_nhwc(data, (n, y, x, c), height - 1, width - 1)
         return tvm_tirx.tirx.if_then_else(outside, zero, val)
 
+    def _bilinear_max(n, c, y, x):
+        outside = tvm_tirx.tirx.any(y < -1.0, x < -1.0, y > height_f, x > width_f)
+        y = te.min(te.max(y, 0.0), tvm_tirx.tirx.Cast(dtype, height - 1))
+        x = te.min(te.max(x, 0.0), tvm_tirx.tirx.Cast(dtype, width - 1))
+        val = bilinear_sample_max_nhwc(data, (n, y, x, c), height - 1, width - 1)
+        return tvm_tirx.tirx.if_then_else(outside, zero, val)
+
     return te.compute(
         (num_roi, pooled_size_h, pooled_size_w, channel),
         lambda i, ph, pw, c: _sample_common(
@@ -180,7 +260,7 @@ def roi_align_nhwc(data, rois, pooled_size, spatial_scale, mode, sample_ratio=-1
             aligned,
             dtype,
             avg_mode,
-            _bilinear,
+            _bilinear if avg_mode else _bilinear_max,
         ),
         tag="pool,roi_align_nhwc",
     )
