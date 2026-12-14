@@ -1111,6 +1111,15 @@ def conv2d_winograd_nchw(
     )
 
 
+def _winograd_transform_dtype(tile_size, out_dtype):
+    # In F(8,3), G[8,2]**2 / 8 rounds to zero in float16, while the data
+    # and inverse transforms can overflow. Float32 matrices promote the
+    # products and reductions before the first rounding of a packed value.
+    if tile_size == 8 and out_dtype == "float16":
+        return "float32"
+    return out_dtype
+
+
 def _conv2d_winograd_nhwc_impl(
     data,
     weight,
@@ -1178,7 +1187,8 @@ def _conv2d_winograd_nhwc_impl(
     r = KW
     m = tile_size
     alpha = m + r - 1
-    A, B, G = winograd_transform_matrices(m, r, out_dtype)
+    transform_dtype = _winograd_transform_dtype(m, out_dtype)
+    A, B, G = winograd_transform_matrices(m, r, transform_dtype)
 
     H = (H + pad_t + pad_b - KH) // HSTR + 1
     W = (W + pad_l + pad_r - KW) // WSTR + 1
@@ -1269,10 +1279,13 @@ def _conv2d_winograd_nhwc_impl(
         },
     )
 
-    # output
+    def _output(n, h, w, co):
+        value = inverse[h % m, w % m, n * nH * nW + (h // m) * nW + (w // m), co]
+        return value.astype(out_dtype) if transform_dtype != out_dtype else value
+
     output = te.compute(
         (N, H, W, CO),
-        lambda n, h, w, co: inverse[h % m, w % m, n * nH * nW + (h // m) * nW + (w // m), co],
+        _output,
         name="conv2d_winograd",
     )
 
@@ -1293,6 +1306,10 @@ def _conv2d_winograd_nchw_impl(
     meta_schedule_original_shape=None,
 ):
     """
+    For F(8,3) with float16 output, precompute weights in float32 from
+    the raw filter using float32 G, in (alpha, alpha, CI, CO) order.
+    Casting a cached float16 pack cannot recover underflowed coefficients.
+
     write_cache_level: Optional[int] = None
         The cache level to write to in multi-level tiling rule in MetaSchedule.
     """
@@ -1326,7 +1343,10 @@ def _conv2d_winograd_nchw_impl(
 
     r = KW
     m = tile_size
-    A, B, G = winograd_transform_matrices(m, r, out_dtype)
+    transform_dtype = _winograd_transform_dtype(m, out_dtype)
+    if pre_computed and transform_dtype != out_dtype and weight.dtype != transform_dtype:
+        raise ValueError("Recompute F(8,3) precomputed weights in float32 from the raw filter")
+    A, B, G = winograd_transform_matrices(m, r, transform_dtype)
 
     H = (H + pt + pb - KH) // HSTR + 1
     W = (W + pl + pr - KW) // WSTR + 1
@@ -1400,10 +1420,13 @@ def _conv2d_winograd_nchw_impl(
         attrs={"schedule_rule": "conv2d_nchw_winograd_inverse"},
     )
 
-    # output
+    def _output(n, co, h, w):
+        value = inverse[co, n * nH * nW + (h // m) * nW + (w // m), h % m, w % m]
+        return value.astype(out_dtype) if transform_dtype != out_dtype else value
+
     output = te.compute(
         (N, CO, H, W),
-        lambda n, co, h, w: inverse[co, n * nH * nW + (h // m) * nW + (w // m), h % m, w % m],
+        _output,
         name="conv2d_winograd",
     )
 
