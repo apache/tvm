@@ -1151,7 +1151,10 @@ def test_same_buffer_multiple_read():
             for ax0, ax1, ax2, ax3 in T.grid(T.int64(2), T.int64(4), T.int64(64), T.int64(64)):
                 with Ts.sblock("T_concat"):
                     v_ax0, v_ax1, v_ax2, v_ax3 = Ts.axis.remap("SSSS", [ax0, ax1, ax2, ax3])
-                    Ts.reads(inp_0[v_ax0 - T.int64(1), v_ax1, v_ax2, v_ax3])
+                    Ts.reads(
+                        inp_0[v_ax0 - T.int64(1), v_ax1, v_ax2, v_ax3],
+                        inp_0[v_ax0, v_ax1, v_ax2, v_ax3],
+                    )
                     Ts.writes(T_concat_handle_intermediate[v_ax0, v_ax1, v_ax2, v_ax3])
                     T_concat_handle_intermediate[v_ax0, v_ax1, v_ax2, v_ax3] = T.if_then_else(
                         T.int64(1) <= v_ax0,
@@ -2407,6 +2410,130 @@ def test_block_name_numeric_suffix_deduplication():
             cls = Expected
             with R.dataflow():
                 gv = R.call_tir(cls.fused_add_mul, (x,), ty_args=[R.Tensor((10,), dtype="float32")])
+                R.output(gv)
+            return gv
+
+    _check(Before, Expected)
+
+
+def test_same_tensor_distinct_read_regions():
+    """Distinct read regions of the same tensor are all kept after fusion."""
+
+    @I.ir_module
+    class Before:
+        @Ts.function(private=True)
+        def two_reads(A: T.Tensor((8,), "float32"), Y: T.Tensor((4,), "float32")):
+            T.func_attr({"tirx.noalias": True})
+            for i in range(4):
+                with Ts.sblock("b"):
+                    vi = Ts.axis.spatial(4, i)
+                    Ts.reads(A[vi], A[vi + 1])
+                    Ts.writes(Y[vi])
+                    Y[vi] = A[vi] + A[vi + 1]
+
+        @R.function(private=True)
+        def fused(x: R.Tensor((8,), "float32")) -> R.Tensor((4,), dtype="float32"):
+            R.func_attr({"Primitive": True})
+            cls = Before
+            with R.dataflow():
+                gv = R.call_tir(cls.two_reads, (x,), ty_args=[R.Tensor((4,), dtype="float32")])
+                R.output(gv)
+            return gv
+
+        @R.function
+        def main(x: R.Tensor((8,), dtype="float32")) -> R.Tensor((4,), dtype="float32"):
+            cls = Before
+            with R.dataflow():
+                gv = cls.fused(x)
+                R.output(gv)
+            return gv
+
+    @I.ir_module
+    class Expected:
+        @Ts.function(private=True)
+        def fused(
+            x: T.Tensor((T.int64(8),), "float32"),
+            Y_intermediate: T.Tensor((T.int64(4),), "float32"),
+        ):
+            T.func_attr({"tirx.noalias": True})
+
+            with Ts.sblock("root"):
+                Ts.reads()
+                Ts.writes()
+                for i in range(4):
+                    with Ts.sblock("b"):
+                        vi = Ts.axis.spatial(4, i)
+                        Ts.reads(x[vi], x[vi + 1])
+                        Ts.writes(Y_intermediate[vi])
+                        Y_intermediate[vi] = x[vi] + x[vi + 1]
+
+        @R.function
+        def main(x: R.Tensor((8,), dtype="float32")) -> R.Tensor((4,), dtype="float32"):
+            cls = Expected
+            with R.dataflow():
+                gv = R.call_tir(cls.fused, (x,), ty_args=[R.Tensor((4,), dtype="float32")])
+                R.output(gv)
+            return gv
+
+    _check(Before, Expected)
+
+
+def test_same_tensor_identical_read_regions():
+    """Identical read regions of the same tensor are deduplicated after fusion."""
+
+    @I.ir_module
+    class Before:
+        @Ts.function(private=True)
+        def dup_reads(A: T.Tensor((4,), "float32"), Y: T.Tensor((4,), "float32")):
+            T.func_attr({"tirx.noalias": True})
+            for i in range(4):
+                with Ts.sblock("b"):
+                    vi = Ts.axis.spatial(4, i)
+                    Ts.reads(A[vi], A[vi])
+                    Ts.writes(Y[vi])
+                    Y[vi] = A[vi] + A[vi]
+
+        @R.function(private=True)
+        def fused(x: R.Tensor((4,), "float32")) -> R.Tensor((4,), dtype="float32"):
+            R.func_attr({"Primitive": True})
+            cls = Before
+            with R.dataflow():
+                gv = R.call_tir(cls.dup_reads, (x,), ty_args=[R.Tensor((4,), dtype="float32")])
+                R.output(gv)
+            return gv
+
+        @R.function
+        def main(x: R.Tensor((4,), dtype="float32")) -> R.Tensor((4,), dtype="float32"):
+            cls = Before
+            with R.dataflow():
+                gv = cls.fused(x)
+                R.output(gv)
+            return gv
+
+    @I.ir_module
+    class Expected:
+        @Ts.function(private=True)
+        def fused(
+            x: T.Tensor((T.int64(4),), "float32"),
+            Y_intermediate: T.Tensor((T.int64(4),), "float32"),
+        ):
+            T.func_attr({"tirx.noalias": True})
+
+            with Ts.sblock("root"):
+                Ts.reads()
+                Ts.writes()
+                for i in range(4):
+                    with Ts.sblock("b"):
+                        vi = Ts.axis.spatial(4, i)
+                        Ts.reads(x[vi])
+                        Ts.writes(Y_intermediate[vi])
+                        Y_intermediate[vi] = x[vi] + x[vi]
+
+        @R.function
+        def main(x: R.Tensor((4,), dtype="float32")) -> R.Tensor((4,), dtype="float32"):
+            cls = Expected
+            with R.dataflow():
+                gv = R.call_tir(cls.fused, (x,), ty_args=[R.Tensor((4,), dtype="float32")])
                 R.output(gv)
             return gv
 
