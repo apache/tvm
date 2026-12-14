@@ -4686,6 +4686,184 @@ def test_interpolate():
     verify_model(InterpolateBicubic(), example_args, {}, expected_bicubic)
 
 
+def test_interpolate_antialiased_downsampling():
+    class Model(torch.nn.Module):
+        def forward(self, x):
+            return torch.nn.functional.interpolate(
+                x,
+                size=(16, 16),
+                mode="bilinear",
+                align_corners=False,
+                antialias=True,
+            )
+
+    x = torch.zeros(1, 1, 32, 32)
+    x[:, :, 12:20, 12:20] = 1.0
+
+    verify_model_numerically(Model(), (x,))
+
+
+def test_interpolate_antialiased_random_downsampling():
+    class Model(torch.nn.Module):
+        def forward(self, x):
+            return torch.nn.functional.interpolate(
+                x,
+                size=(11, 9),
+                mode="bilinear",
+                align_corners=False,
+                antialias=True,
+            )
+
+    x = torch.randn(2, 3, 31, 23, dtype=torch.float32)
+    verify_model_numerically(
+        Model(),
+        (x,),
+        rtol=1e-5,
+        atol=1e-6,
+    )
+
+
+@pytest.mark.parametrize(
+    "value", [float("nan"), float("inf"), float("-inf")], ids=["nan", "inf", "neg_inf"]
+)
+@pytest.mark.parametrize(
+    "input_size,output_size,position",
+    [
+        ((1, 8), (1, 4), (0, 0)),
+        ((8, 3), (4, 3), (7, 0)),
+        ((8, 8), (4, 4), (3, 4)),
+        ((8, 5), (4, 9), (0, 0)),
+        ((8, 5), (4, 9), (4, 2)),
+        ((8, 5), (4, 9), (7, 4)),
+        ((5, 8), (9, 4), (0, 0)),
+        ((5, 8), (9, 4), (2, 4)),
+        ((5, 8), (9, 4), (4, 7)),
+    ],
+)
+def test_interpolate_antialiased_nonfinite(value, input_size, output_size, position):
+    class Model(Module):
+        def forward(self, x):
+            return torch.nn.functional.interpolate(
+                x, size=output_size, mode="bilinear", align_corners=False, antialias=True
+            )
+
+    x = torch.ones((1, 1, *input_size), dtype=torch.float32)
+    x[(0, 0, *position)] = value
+    model = Model()
+    expected = model(x).numpy()
+    mod = from_exported_program(export(model, (x,)))
+    vm = relax.VirtualMachine(relax.build(mod, target="llvm"), tvm_tirx.cpu())
+    actual = vm["main"](tvm_tirx.runtime.tensor(x.numpy()))[0].numpy()
+
+    assert actual.shape == expected.shape
+    for classify in (np.isnan, np.isposinf, np.isneginf, np.isfinite):
+        np.testing.assert_array_equal(classify(actual), classify(expected))
+    finite = np.isfinite(expected)
+    assert finite.any() and not finite.all()
+    np.testing.assert_allclose(actual[finite], expected[finite], rtol=1e-5, atol=1e-6)
+
+
+@pytest.mark.parametrize("keyword", [False, True])
+@pytest.mark.parametrize("scale_name", ["scales_h", "scales_w"])
+def test_interpolate_antialiased_rejects_scales_w(keyword, scale_name):
+    from types import SimpleNamespace
+
+    from tvm.relax.frontend.torch.exported_program_translator import ExportedProgramImporter
+
+    importer = ExportedProgramImporter.__new__(ExportedProgramImporter)
+    input_node = object()
+    input_type = relax.TensorType((2, 3, 31, 23), dtype="float32")
+    importer.env = {input_node: relax.Var("x", input_type)}
+    if keyword:
+        node = SimpleNamespace(args=(input_node, (11, 9), False), kwargs={scale_name: 0.5})
+    else:
+        scales = (0.5, None) if scale_name == "scales_h" else (None, 0.5)
+        node = SimpleNamespace(args=(input_node, (11, 9), False, *scales), kwargs={})
+
+    with pytest.raises(NotImplementedError, match="scale factors"):
+        importer._upsample_bilinear2d_aa(node)
+
+
+def test_interpolate_antialiased_rejects_align_corners():
+    class Model(Module):
+        def forward(self, x):
+            return torch.nn.functional.interpolate(
+                x, size=(4, 4), mode="bilinear", align_corners=True, antialias=True
+            )
+
+    ep = export(Model(), (torch.ones((1, 1, 8, 8)),))
+    with pytest.raises(NotImplementedError, match="align_corners=True"):
+        from_exported_program(ep)
+
+
+def test_interpolate_antialiased_horizontal_only():
+    class Model(torch.nn.Module):
+        def forward(self, x):
+            return torch.nn.functional.interpolate(
+                x,
+                size=(16, 16),
+                mode="bilinear",
+                align_corners=False,
+                antialias=True,
+            )
+
+    # Horizontal stripe:
+    # All rows have identical values.
+    # Only the columns from 12 to 19 contain ones.
+    x = torch.zeros(1, 1, 32, 32)
+    x[:, :, :, 12:20] = 1.0
+
+    verify_model_numerically(Model(), (x,))
+
+
+def test_interpolate_antialiased_vertical_only():
+    class Model(torch.nn.Module):
+        def forward(self, x):
+            return torch.nn.functional.interpolate(
+                x,
+                size=(16, 16),
+                mode="bilinear",
+                align_corners=False,
+                antialias=True,
+            )
+
+    # Vertical stripe:
+    # All columns have identical values.
+    # Only the rows from 12 to 19 contain ones.
+    x = torch.zeros(1, 1, 32, 32)
+    x[:, :, 12:20, :] = 1.0
+
+    verify_model_numerically(Model(), (x,))
+
+
+@pytest.mark.parametrize(
+    "input_shape, output_size",
+    [
+        ((1, 1, 31, 23), (11, 36)),  # H down, W up
+        ((1, 1, 19, 37), (32, 13)),  # H up, W down
+    ],
+)
+def test_interpolate_antialiased_mixed_scaling(input_shape, output_size):
+    class Model(torch.nn.Module):
+        def forward(self, x):
+            return torch.nn.functional.interpolate(
+                x,
+                size=output_size,
+                mode="bilinear",
+                align_corners=False,
+                antialias=True,
+            )
+
+    x = torch.zeros(input_shape)
+    x[:, :, 1, -2] = 1.0
+    verify_model_numerically(
+        Model(),
+        (x,),
+        rtol=1e-7,
+        atol=5e-7,
+    )
+
+
 def test_interpolate_antialiased():
     """Test bilinear interpolation with antialiasing enabled."""
 
