@@ -171,6 +171,10 @@ def print_results(
         if len(bench_results) > 0:
             for key in bench_results[0]:
                 keys.append(str(key))
+        if sort_by is not None and bench_results:
+            if sort_by not in keys:
+                raise ValueError(f"sort_by key {sort_by} not in benchmark results")
+            bench_results = sorted(bench_results, key=lambda record: record[sort_by], reverse=bool(desc))
         print("\t".join(keys))
         for record in bench_results:
             values = []
