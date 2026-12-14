@@ -1235,6 +1235,13 @@ class Concat(OnnxOpConverter):
         axis = attr.get("axis", 0)
         _, param_dict = params
 
+        # Fold tensor constants before the shape-like fast path: INT64 data
+        # constants alone do not imply shape construction.
+        if all(isinstance(inp, tvm_tirx.ir.GenericConst) for inp in inputs):
+            const_inputs = [inp.value.numpy() for inp in inputs]
+            out = _np.concatenate(const_inputs, axis=axis)
+            return relax.const(out, inputs[0].ty.dtype)
+
         def is_shape_like(x: Any) -> bool:
             if isinstance(x, relax.ShapeExpr):
                 return True
@@ -1266,15 +1273,6 @@ class Concat(OnnxOpConverter):
                 else:
                     raise NotImplementedError(f"Unsupported input type: {type(inp)}")
             return relax.ShapeExpr(const_inputs)
-
-        # If all inputs are constant, perform computation directly.
-        if all([isinstance(inp, tvm_tirx.ir.GenericConst) for inp in inputs]):
-            const_inputs = []
-            for inp in inputs:
-                const_inputs.append(inp.value.numpy())
-            out = _np.concatenate(const_inputs, axis=axis)
-            dtype = inputs[0].ty.dtype
-            return relax.const(out, dtype)
 
         return relax.op.concat(inputs, axis=axis)
 
