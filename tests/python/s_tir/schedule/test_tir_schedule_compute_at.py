@@ -18,6 +18,7 @@
 # ruff: noqa: E501, F401
 from __future__ import annotations
 
+import numpy as np
 import pytest
 
 import tvm
@@ -1445,6 +1446,76 @@ def test_fail_all_producers_under_loop(use_block_name):
     loop, _ = sch.get_loops(sch.get_sblock("C"))
     with pytest.raises(tvm.s_tir.ScheduleError, match="requires all the producer"):
         sch.reverse_compute_at(block, loop)
+
+
+def _run_llvm(mod, a_np):
+    """Compile `mod(A, out)` with LLVM, run it on `a_np` and return the output as numpy."""
+    func = tvm.compile(mod, target="llvm")
+    out = tvm_tirx.runtime.tensor(np.zeros_like(a_np))
+    func(tvm_tirx.runtime.tensor(a_np), out)
+    return out.numpy()
+
+
+def test_fail_reverse_compute_at_consumer_before_loop(use_block_name):
+    # B has no producer in the scope, so the producer check is vacuous. Moving B under D's loop
+    # would place it after its consumer C, which would then read B before it is written.
+    A = te.placeholder((4,), "int32", name="A")
+    B = te.compute((4,), lambda i: A[i] + 1, name="B")
+    C = te.compute((4,), lambda i: B[i] * 2, name="C")
+    D = te.compute((4,), lambda i: C[i] + 1, name="D")
+    sch = tvm.s_tir.Schedule(te.create_function([A, D]))
+    block = "B" if use_block_name else sch.get_sblock("B")
+    (d_loop,) = sch.get_loops(sch.get_sblock("D"))
+    with pytest.raises(tvm.s_tir.ScheduleError, match="execute before it"):
+        sch.reverse_compute_at(block, d_loop)
+
+
+def test_fail_reverse_compute_at_some_consumers_before_loop():
+    # One consumer (E) runs before the target loop and another (C) after it: still rejected.
+    A = te.placeholder((4,), "int32", name="A")
+    B = te.compute((4,), lambda i: A[i] + 1, name="B")
+    E = te.compute((4,), lambda i: B[i] - 1, name="E")
+    X = te.compute((4,), lambda i: A[i] + 7, name="X")
+    C = te.compute((4,), lambda i: B[i] * 2, name="C")
+    F = te.compute((4,), lambda i: E[i] + X[i] + C[i], name="F")
+    sch = tvm.s_tir.Schedule(te.create_function([A, F]))
+    (x_loop,) = sch.get_loops(sch.get_sblock("X"))
+    with pytest.raises(tvm.s_tir.ScheduleError, match="execute before it"):
+        sch.reverse_compute_at(sch.get_sblock("B"), x_loop)
+
+
+def test_reverse_compute_at_no_producer_consumer_after_loop():
+    # B has no producer in the scope and its only consumer C runs after X's loop, so moving B
+    # under X's loop is valid and B still executes before C.
+    A = te.placeholder((4,), "int32", name="A")
+    B = te.compute((4,), lambda i: A[i] + 1, name="B")
+    X = te.compute((4,), lambda i: A[i] + 7, name="X")
+    C = te.compute((4,), lambda i: B[i] * 2, name="C")
+    D = te.compute((4,), lambda i: X[i] + C[i], name="D")
+    sch = tvm.s_tir.Schedule(te.create_function([A, D]))
+    (x_loop,) = sch.get_loops(sch.get_sblock("X"))
+    sch.reverse_compute_at(sch.get_sblock("B"), x_loop)
+    order = [sch.get(b).name_hint for b in sch.get_child_blocks(sch.get_sblock("root"))]
+    assert order.index("B") < order.index("C")
+    assert sch.get_sref(sch.get_loops(sch.get_sblock("B"))[0]).same_as(
+        sch.get_sref(sch.get_loops(sch.get_sblock("X"))[0])
+    )
+    a_np = np.arange(4, dtype="int32")
+    np.testing.assert_array_equal(_run_llvm(sch.mod, a_np), (a_np + 7) + (a_np + 1) * 2)
+
+
+def test_reverse_compute_at_no_producer_consumer_under_loop():
+    # The only consumer C is under the target loop, so B is placed right before it.
+    A = te.placeholder((4,), "int32", name="A")
+    B = te.compute((4,), lambda i: A[i] + 1, name="B")
+    C = te.compute((4,), lambda i: B[i] * 2, name="C")
+    sch = tvm.s_tir.Schedule(te.create_function([A, C]))
+    (c_loop,) = sch.get_loops(sch.get_sblock("C"))
+    sch.reverse_compute_at(sch.get_sblock("B"), c_loop)
+    order = [sch.get(b).name_hint for b in sch.get_child_blocks(sch.get_sblock("root"))]
+    assert order == ["B", "C"]
+    a_np = np.arange(4, dtype="int32")
+    np.testing.assert_array_equal(_run_llvm(sch.mod, a_np), (a_np + 1) * 2)
 
 
 def test_compute_at_int64_loop(use_block_name):
