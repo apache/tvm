@@ -56,7 +56,7 @@ def ecr_push(full_name) {
           docker tag ${full_name} \$AWS_ECR_REPO/${full_name}
           retry 5 docker push \$AWS_ECR_REPO/${full_name}
         """,
-        label: 'Upload image to ECR'
+        label: 'Upload image to ECR',
       )
     }
   } finally {
@@ -79,10 +79,7 @@ def build_image(image_name) {
     script: 'git log -1 --format=\'%h\''
   ).trim()
   def full_name = "${image_name}:${env.BRANCH_NAME}-${hash}-${env.BUILD_NUMBER}".replace('/', '_')
-  sh(
-    script: "${docker_build} ${image_name} --spec ${full_name}",
-    label: 'Build docker image'
-  )
+  ci.docker_build("${image_name} --spec ${full_name}", 'Build docker image')
   return ecr_push(full_name)
 }
 

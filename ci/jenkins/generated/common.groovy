@@ -24,18 +24,28 @@ image_platforms = [ci_arm: 'ARM', ci_cpu: 'CPU', ci_gpu: 'GPU', ci_wasm: 'CPU']
 enable_docker_hub_cache = true
 max_time = 180
 // Temporarily bypass image sccache wrappers and inherited compiler launchers.
-docker_run = 'docker/bash.sh --env CI --env PLATFORM --env TEST_STEP_NAME' +
+docker_run_options = '--env CI --env PLATFORM --env TEST_STEP_NAME' +
   ' --env CC=/usr/bin/gcc --env CXX=/usr/bin/g++' +
   ' --env CMAKE_C_COMPILER_LAUNCHER= --env CMAKE_CXX_COMPILER_LAUNCHER='
-docker_build = 'docker/build.sh'
 s3_bucket = 'tvm-jenkins-artifacts-prod'
 jenkins_scripts_root = 'ci/jenkins/scripts'
+ci_approvers = 'ci/jenkins/APPROVERS'
+// Host helpers outside jenkins_scripts_root; every file under that root is
+// checked as found on disk.
+jenkins_host_files = [
+  ci_approvers,
+  'ci/jenkins/artifacts.py',
+  'docker/bash.sh',
+  'docker/build.sh',
+  'docker/dev_common.sh',
+]
 
 // ------ Runtime state ------
 images = image_platforms.collectEntries { name, platform -> [(name): ''] }
 source_images = [:]
 built_images = [:]
 upstream_revision = null
+ci_approval_error = null
 rebuild_docker_images = false
 s3_prefix = "tvm/${env.BRANCH_NAME}/${env.BUILD_NUMBER}"
 
@@ -47,6 +57,25 @@ properties([parameters(image_platforms.collect { name, platform ->
 
 def per_exec_ws(folder) {
   return "workspace/exec_${env.EXECUTOR_NUMBER}/" + folder
+}
+
+// readTrusted rejects helper changes from an untrusted SCM revision.
+def check_trusted(paths) {
+  paths.unique().each { path -> readTrusted(path) }
+}
+
+def docker_run(args, label) {
+  sh(
+    script: "docker/bash.sh ${docker_run_options} ${args}",
+    label: label,
+  )
+}
+
+def docker_build(args, label) {
+  sh(
+    script: "docker/build.sh ${args}",
+    label: label,
+  )
 }
 
 def update_upstream_revision(git_ref) {
@@ -72,40 +101,23 @@ def merge_with_target() {
   )
 }
 
-def checkout_trusted_files() {
-  // trust everything from branch builds
-  if (env.BRANCH_NAME == null || !env.BRANCH_NAME.startsWith('PR-')) {
-    return;
-  }
-
-  // Trust contributors listed in the pinned target revision.
-  // That target must contain the matching scripts and artifacts.py registry.
-  // Before the coordinated rename reaches the target, use a trusted branch;
-  // never mix target scripts with untrusted PR artifact metadata.
-  grep_code = sh(
-    returnStatus: true,
-    script: "git show '${upstream_revision}:CONTRIBUTORS.md' | grep '@${env.CHANGE_AUTHOR}'",
-    label: 'Check if change is from a contributor',
-  )
-
-  if (grep_code == 1) {
-    // Any scripts that run on the bare host and not inside a Docker container
-    // (especially those that access secrets) should be checked out here so
-    // only trusted versions are used in CI
-    sh(
-      script: "git checkout ${upstream_revision} ${jenkins_scripts_root}/. ci/jenkins/artifacts.py",
-      label: 'Check out trusted files',
-    )
-  }
-}
-
 def init_git() {
   retry(5) {
     checkout scm
   }
+  // Check every file in the helper directory, not a fixed list: Python
+  // searches the script directory before the standard library, so an added
+  // file could shadow imports. readTrusted fails on files an untrusted change
+  // adds or modifies; trusted authors may change helpers freely.
+  def helper_files = sh(
+    script: "find ci/jenkins -name __pycache__ -prune -exec rm -rf {} + && find ${jenkins_scripts_root} -type f -o -type l",
+    label: 'List host helpers',
+    returnStdout: true,
+  ).trim().split('\n') as List
+  check_trusted(jenkins_host_files + helper_files)
 
   // Add more info about job node
-  sh (
+  sh(
     script: './ci/jenkins/scripts/show_node_info.sh',
     label: 'Show executor node info',
   )
@@ -130,7 +142,6 @@ def init_git() {
     """,
     label: 'Update git submodules',
   )
-  checkout_trusted_files()
 }
 
 // Apply only after Hub selection and job overrides; inputs stay public image names.
@@ -173,7 +184,7 @@ def ecr_pull(full_name) {
           . ${jenkins_scripts_root}/retry.sh
           retry 5 docker pull ${full_name}
         """,
-        label: 'Pull image from ECR'
+        label: 'Pull image from ECR',
       )
     } finally {
       sh(
@@ -210,7 +221,7 @@ def should_skip_ci(pr_number) {
     // never skip CI on build sourced from a branch
     return false
   }
-  glob_skip_ci_code = sh (
+  glob_skip_ci_code = sh(
     returnStatus: true,
     script: "./${jenkins_scripts_root}/git_skip_ci_globs.py",
     label: 'Check if CI should be skipped due to changed files',
@@ -224,7 +235,7 @@ def should_skip_ci(pr_number) {
     )]) {
     // Exit code of 1 means run full CI (or the script had an error, so run
     // full CI just in case). Exit code of 0 means skip CI.
-    git_skip_ci_code = sh (
+    git_skip_ci_code = sh(
       returnStatus: true,
       script: "./${jenkins_scripts_root}/git_skip_ci.py --pr '${pr_number}'",
       label: 'Check if CI should be skipped',
@@ -233,11 +244,40 @@ def should_skip_ci(pr_number) {
   return git_skip_ci_code == 0
 }
 
+// Fork PRs from new contributors run CI only with approval (see
+// ci/jenkins/APPROVERS); returns the failure message, or null when the build may run.
+def check_ci_approval() {
+  if (!env.CHANGE_FORK) {
+    return null
+  }
+  def approved
+  withCredentials([string(
+    credentialsId: 'tvm-bot-jenkins-reader',
+    variable: 'GITHUB_TOKEN',
+    )]) {
+    approved = sh(
+      returnStatus: true,
+      script: "./${jenkins_scripts_root}/git_ci_approved.py --approvers ${ci_approvers}",
+      label: 'Check CI approval',
+    ) == 0
+  }
+  if (approved) {
+    return null
+  }
+  return "CI needs approval from a committer: this is the author's first contribution, so a " +
+    "committer listed in ${ci_approvers} must comment 'approve ci' on the pull request, " +
+    'then rerun CI.'
+}
+
 def prepare(node_type) {
   stage('Prepare') {
     node(node_type) {
       ws("workspace/exec_${env.EXECUTOR_NUMBER}/tvm/prepare") {
         init_git()
+        ci_approval_error = check_ci_approval()
+        if (ci_approval_error) {
+          return
+        }
 
         if (env.DETERMINE_DOCKER_IMAGES == 'yes') {
           sh(
@@ -265,6 +305,13 @@ def prepare(node_type) {
           source_images[name] = params["${name}_param"] ?: images[name]
           images[name] = docker_hub_image(source_images[name], cache)
         }
+        // Image names come from the untrusted docker-images.ini and are
+        // interpolated into host shell commands.
+        images.each { name, image ->
+          if (image && !(image ==~ /[A-Za-z0-9][A-Za-z0-9._\/:@-]*/)) {
+            error("Invalid Docker image name for ${name}: ${image}")
+          }
+        }
         sh(
           script: 'echo "Docker images being used in this build:"\n' +
             images.collect { name, image -> "echo \" ${name} = ${image}\"" }.join('\n'),
@@ -272,7 +319,7 @@ def prepare(node_type) {
         )
 
         skip_ci = should_skip_ci(env.CHANGE_ID)
-        rebuild_docker_images = sh (
+        rebuild_docker_images = sh(
           returnStatus: true,
           script: "./${jenkins_scripts_root}/git_change_docker.sh",
           label: 'Check for any docker changes',
@@ -343,9 +390,9 @@ def upload_artifacts(tag, options) {
   )
 }
 
-def download_artifacts(tag) {
+def download_artifacts(tag, options = '') {
   sh(
-    script: "./${jenkins_scripts_root}/s3.py --action download --bucket ${s3_bucket} --prefix ${s3_prefix}/${tag}",
+    script: "./${jenkins_scripts_root}/s3.py --action download --bucket ${s3_bucket} --prefix ${s3_prefix}/${tag} ${options}",
     label: 'Download artifacts from S3',
   )
 }
@@ -385,11 +432,19 @@ def docker_init(image) {
 // Preparation retries Exceptions unconditionally; Errors and cancellation of the
 // previous build are deliberately outside this fallback.
 def start() {
+  // Host helpers must not leave bytecode in ci/, which containers mount
+  // read-only; checked-out caches are removed before the trust check.
+  env.PYTHONDONTWRITEBYTECODE = '1'
   cancel_previous_build()
   try {
     prepare('CPU-SMALL-SPOT')
   } catch (Exception ex) {
     prepare('CPU-SMALL')
+  }
+  // Fail outside prepare so the retry above does not run the check twice.
+  if (ci_approval_error) {
+    currentBuild.description = 'Needs committer approval'
+    error(ci_approval_error)
   }
 }
 
