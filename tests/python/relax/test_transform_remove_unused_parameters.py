@@ -237,5 +237,66 @@ def test_remove_extra_shape_variables():
     tvm_tirx.ir.assert_structural_equal(After, Expected)
 
 
+def test_retained_prim_parameter_not_repromoted():
+    """A retained scalar parameter must not be promoted again as a shape parameter.
+
+    The private function keeps its `PrimType` parameter `s`, which is
+    itself the symbolic var it carries.  Removing the unused
+    `tir_vars` shape parameter still requires promoting `m` and `n`
+    (the retained tensor only defines the composite dim `m * n`), but
+    `s` must not gain a second `param_s: R.Shape([s])` parameter.
+    """
+
+    m_main = T.dynamic("m", "int64")
+    n_main = T.dynamic("n", "int64")
+    m_func = T.dynamic("m", "int64")
+    n_func = T.dynamic("n", "int64")
+
+    @I.ir_module
+    class Before:
+        @R.function
+        def main(
+            A: R.Tensor([m_main, n_main], "int64"),
+            lv: R.Tensor([m_main * n_main], "int64"),
+            s: T.int64,
+        ):
+            return Before.func(lv, R.prim_value(s), R.shape([m_main, n_main]))
+
+        @R.function(private=True)
+        def func(
+            lv: R.Tensor([m_func * n_func], "int64"),
+            s: T.int64,
+            tir_vars: R.Shape([m_func, n_func]),
+        ):
+            return lv, s
+
+    m_main = T.dynamic("m", "int64")
+    n_main = T.dynamic("n", "int64")
+    m_func = T.dynamic("m", "int64")
+    n_func = T.dynamic("n", "int64")
+
+    @I.ir_module
+    class Expected:
+        @R.function
+        def main(
+            A: R.Tensor([m_main, n_main], "int64"),
+            lv: R.Tensor([m_main * n_main], "int64"),
+            s: T.int64,
+        ):
+            return Expected.func(lv, R.prim_value(s), R.shape([n_main]), R.shape([m_main]))
+
+        @R.function(private=True)
+        def func(
+            lv: R.Tensor([m_func * n_func], "int64"),
+            s: T.int64,
+            param_n: R.Shape([n_func]),
+            param_m: R.Shape([m_func]),
+        ):
+            return lv, s
+
+    After = tvm.relax.transform.RemoveUnusedParameters()(Before)
+    tvm_tirx.ir.assert_structural_equal(After, Expected)
+
+
 if __name__ == "__main__":
     tvm_tirx.testing.main()
