@@ -2077,6 +2077,57 @@ class BaseFXGraphImporter(metaclass=abc.ABCMeta):
 
         return convert
 
+    def _masked_scatter(self, node: fx.Node) -> relax.Var:
+        x, mask, source = self.retrieve_args(node)[:3]
+        # torch broadcasts x and mask to a common shape before it consumes source, so the
+        # prefix sum below has to run on the broadcast mask: each broadcast row then takes
+        # its own source elements instead of reusing the first row's.
+        if not tvm_ffi.structural_equal(self.shape_of(x), self.shape_of(mask)):
+            output_shape = self.block_builder.normalize(relax.op.where(mask, x, x)).ty.shape
+            if output_shape is None:
+                # Relax cannot prove the broadcast shape (e.g. symbolic (n,) against (4,)).
+                # torch.export rejects such graphs, but fail loudly rather than skip the
+                # broadcast and return a wrongly shaped result.
+                raise NotImplementedError(
+                    "masked_scatter requires an inferable broadcast shape for x and mask."
+                )
+            if not tvm_ffi.structural_equal(self.shape_of(x), output_shape):
+                x = self.block_builder.emit(relax.op.broadcast_to(x, output_shape))
+            if not tvm_ffi.structural_equal(self.shape_of(mask), output_shape):
+                mask = self.block_builder.emit(relax.op.broadcast_to(mask, output_shape))
+        # With an empty mask or an empty source nothing can be scattered, so the result is x.
+        # Returning early also keeps the scan and gather away from zero-length axes.
+        if any(self._static_dim(d) == 0 for d in mask.ty.shape) or any(
+            self._static_dim(d) == 0 for d in source.ty.shape
+        ):
+            return x
+        ndim = len(mask.ty.shape)
+        one = relax.const(1, "int32")
+        # mode="clip" keeps every read in bounds. Lanes before the first True get index -1,
+        # and a mask that selects more elements than source holds would index past its end.
+        # torch raises in the second case; the importer cannot, so those lanes read the last
+        # source element instead of out of bounds. Either way `where` discards unselected lanes.
+        if ndim == 1:
+            index = self.block_builder.emit(relax.op.cumsum(mask, 0, dtype="int32"))
+            index = self.block_builder.emit(relax.op.subtract(index, one))
+            # torch consumes source in flattened order, whatever its rank
+            if len(source.ty.shape) != 1:
+                source = self.block_builder.emit(relax.op.reshape(source, [-1]))
+            gathered_source = self.block_builder.emit(
+                relax.op.take(source, index, axis=0, mode="clip")
+            )
+        else:
+            f_mask = self.block_builder.emit(relax.op.reshape(mask, [-1]))
+            index = self.block_builder.emit(relax.op.cumsum(f_mask, 0, dtype="int32"))
+            index = self.block_builder.emit(relax.op.subtract(index, one))
+            # torch consumes source in flattened order, whatever its rank
+            f_source = self.block_builder.emit(relax.op.reshape(source, [-1]))
+            gathered_source = self.block_builder.emit(
+                relax.op.take(f_source, index, axis=0, mode="clip")
+            )
+            gathered_source = self.block_builder.emit(relax.op.reshape(gathered_source, x.ty.shape))
+        return self.block_builder.emit(relax.op.where(mask, gathered_source, x))
+
     def _where(self, node: fx.Node) -> relax.Var:
         condition = self.env[node.args[0]]
         x = self.env[node.args[1]]

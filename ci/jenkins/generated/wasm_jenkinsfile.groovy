@@ -32,20 +32,18 @@ stage('Build') {
     name: 'BUILD: WASM', folder: 'tvm/build-wasm', variables: ['PLATFORM=wasm']) {
     ci.docker_init(images.ci_wasm)
     withEnv(ci.build_environment()) {
-      sh(
-        script: """${docker_run} ${images.ci_wasm} bash -euo pipefail -c '
+      ci.docker_run("""${images.ci_wasm} bash -euo pipefail -c '
           source ./tests/scripts/task_install_build_dependencies.sh
           ./tests/scripts/task_build_wasm.sh
         '""",
-        label: 'Build wasm wheels and C++ tests',
+        'Build wasm wheels and C++ tests',
       )
     }
-    sh(
-      script: """${docker_run} ${images.ci_wasm} bash -euo pipefail -c '
+    ci.docker_run("""${images.ci_wasm} bash -euo pipefail -c '
             source ./tests/scripts/test_task_install_dist_wheels.sh
             ./tests/scripts/task_web_wasm.sh
           '""",
-      label: 'Run WASM lint and tests',
+      'Run WASM lint and tests',
     )
   }
 }
