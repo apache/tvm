@@ -2709,16 +2709,30 @@ class BaseFXGraphImporter(metaclass=abc.ABCMeta):
         if dim is None:
             dim = node.kwargs.get("dims", None)
 
-        # fx.symbolic_trace never executes the model, so torch's IndexError for an
-        # out-of-range dim does not fire; reject the axis here instead of dropping it.
+        shape = self.shape_of(x)
         if dim is not None:
-            rank = len(self.shape_of(x))
-            for d in dim if isinstance(dim, list | tuple) else [dim]:
+            # fx.symbolic_trace never executes the model, so torch's IndexError for an
+            # out-of-range dim does not fire; reject the axis here instead of dropping it.
+            rank = len(shape)
+            axes = dim if isinstance(dim, list | tuple) else [dim]
+            for d in axes:
                 if isinstance(d, int) and not -rank <= d < rank:
                     raise ValueError(
                         f"squeeze dim {d} is out of range "
                         f"[-{rank}, {rank - 1}] for an input of rank {rank}"
                     )
+        else:
+            axes = range(len(shape)) if isinstance(shape, relax.ShapeExpr) else ()
+
+        # torch.export can list every axis for squeeze(). Relax removes explicit
+        # symbolic axes, even when the known unit axes explain the entire rank change.
+        output_rank = getattr(node.meta.get("val"), "ndim", None)
+        if output_rank is not None and any(self._static_dim(shape[d]) is None for d in axes):
+            unit_axes = [d for d in axes if self._static_dim(shape[d]) == 1]
+            if len(shape) - len(unit_axes) == output_rank:
+                if not unit_axes:
+                    return x
+                dim = unit_axes
 
         return self.block_builder.emit(relax.op.squeeze(x, dim))
 

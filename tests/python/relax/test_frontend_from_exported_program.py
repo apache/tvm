@@ -6054,6 +6054,26 @@ def test_squeeze():
     verify_model(Squeeze3(), example_args, {}, Expected3)
 
 
+@pytest.mark.parametrize("shape", [(4, 160), (4, 1, 160)])
+@pytest.mark.parametrize("run_ep_decomposition", [True, False])
+def test_squeeze_dynamic_dims(shape, run_ep_decomposition):
+    class Squeeze(Module):
+        def forward(self, x):
+            return x.squeeze()
+
+    rows = torch.export.Dim("rows", min=2)
+    cols = torch.export.Dim("cols", min=2)
+    ep = export(
+        Squeeze(),
+        (torch.zeros(shape, dtype=torch.int32),),
+        dynamic_shapes={"x": {0: rows, len(shape) - 1: cols}},
+    )
+    main = from_exported_program(ep, run_ep_decomposition=run_ep_decomposition)["main"]
+    input_shape = main.params[0].ty.shape
+    expected = relax.ShapeExpr([input_shape[0], input_shape[-1]])
+    tvm_tirx.ir.assert_structural_equal(main.ret_ty.fields[0].shape, expected)
+
+
 def test_stack():
     class Stack0(Module):
         def forward(self, x, y):
