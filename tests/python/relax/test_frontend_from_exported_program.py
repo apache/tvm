@@ -3943,6 +3943,29 @@ def test_maxpool3d():
     verify_model(MaxPool3d3(), example_args3, {}, expected3)
 
 
+@pytest.mark.parametrize("run_ep_decomposition", [False, True])
+def test_maxpool3d_default_stride(run_ep_decomposition):
+    kernel_size = (3, 2, 3)
+
+    class MaxPool3d(Module):
+        def __init__(self, stride):
+            super().__init__()
+            self.stride = stride
+
+        def forward(self, x):
+            return torch.nn.functional.max_pool3d(
+                x, kernel_size, self.stride, padding=1, dilation=(1, 2, 1), ceil_mode=True
+            )
+
+    example_args = (torch.randn(1, 2, 6, 6, 6),)
+    default_stride = export(MaxPool3d(None), args=example_args, strict=False)
+    explicit_stride = export(MaxPool3d(kernel_size), args=example_args, strict=False)
+
+    expected = from_exported_program(explicit_stride, run_ep_decomposition=run_ep_decomposition)
+    actual = from_exported_program(default_stride, run_ep_decomposition=run_ep_decomposition)
+    tvm_tirx.ir.assert_structural_equal(actual, expected)
+
+
 def test_scaled_dot_product_attention():
     class Attention1(Module):
         def forward(self, q, k, v):
