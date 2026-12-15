@@ -32,12 +32,11 @@ stage('Build') {
     name: 'BUILD: arm', folder: 'tvm/build-arm', variables: ['PLATFORM=arm']) {
     ci.docker_init(images.ci_arm)
     withEnv(ci.build_environment()) {
-      sh(
-        script: """${docker_run} ${images.ci_arm} bash -euo pipefail -c '
+      ci.docker_run("""${images.ci_arm} bash -euo pipefail -c '
           source ./tests/scripts/task_install_build_dependencies.sh
           ./tests/scripts/task_build_arm.sh
         '""",
-        label: 'Build arm wheels and C++ tests',
+        'Build arm wheels and C++ tests',
       )
     }
     ci.upload_artifacts('arm', '--path "dist/*.whl"')
