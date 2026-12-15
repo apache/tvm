@@ -1689,18 +1689,6 @@ def test_symbolic_prim_arg_not_bound_by_derived_tensor_shape():
     assert sum(isinstance(param.ty, tvm_tirx.ir.PrimType) for param in fused.params) == 1
 
 
-def _fuse_and_check_fused(mod, *, fold_constant=False):
-    """Legalize and run FuseOps, then check a fused function exists and the IR is well formed."""
-    mod = relax.transform.LegalizeOps()(mod)
-    mod = relax.transform.AnnotateTIROpPattern()(mod)
-    if fold_constant:
-        mod = relax.transform.FoldConstant()(mod)
-    mod = relax.transform.FuseOps()(mod)
-    # Guard against vacuous tests: they only exercise the bug if some group actually fuses.
-    assert any(gv.name_hint.startswith("fused_") for gv in mod.get_global_vars())
-    relax.analysis.check_well_formed(mod)
-
-
 def test_fuseops_respects_match_cast_shape_dependency():
     """A call_tir's out_ty may use a symbolic var only an earlier match_cast defines."""
 
@@ -1783,117 +1771,157 @@ def test_fuseops_respects_match_cast_shape_dependency():
     mod = bb.get()
     relax.analysis.check_well_formed(mod)
 
-    _fuse_and_check_fused(mod, fold_constant=True)
+    mod = relax.transform.LegalizeOps()(mod)
+    mod = relax.transform.AnnotateTIROpPattern()(mod)
+    mod = relax.transform.FoldConstant()(mod)
+    mod = relax.transform.FuseOps()(mod)
 
-
-def test_fuseops_respects_match_cast_dependency_through_call_args():
-    """A symbolic var used only as a call argument still depends on its match_cast."""
-
-    @I.ir_module
-    class Before:
-        make_shape_n = T.int64()
-
-        @Ts.function(private=True)
-        def make_shape(
-            x: T.Tensor((make_shape_n, T.int64(8)), "float32"),
-            out: T.Tensor((T.int64(2),), "int64"),
-        ):
-            T.func_attr({"op_pattern": 0, "tirx.noalias": True})
-            with Ts.sblock("write0"):
-                out[0] = x.shape[0]
-            with Ts.sblock("write1"):
-                out[1] = T.int64(8)
-
-        copy_m = T.int64()
-
-        @Ts.function(private=True)
-        def copy_scalar(
-            x: T.Tensor((copy_m, T.int64(8)), "float32"),
-            scalar: T.int64(),
-            out: T.Tensor((copy_m, T.int64(8)), "float32"),
-        ):
-            T.func_attr({"op_pattern": 8, "tirx.noalias": True})
-            for i, j in T.grid(out.shape[0], T.int64(8)):
-                with Ts.sblock("copy"):
-                    vi, vj = Ts.axis.remap("SS", [i, j])
-                    out[vi, vj] = T.float32(1.0) + T.Cast("float32", scalar)
-
-    def emit_scalar_copy(bb, x, shape_gv, copy_gv, shape_var, name_prefix):
-        shape_tensor = bb.emit(
-            relax.call_tir(shape_gv, (x,), ty_args=[relax.TensorType((2,), "int64")]),
-            name_hint=f"{name_prefix}_shape_tensor",
-        )
-        shape = bb.emit(relax.op.tensor_to_shape(shape_tensor), name_hint=f"{name_prefix}_shape")
-        bb.match_cast(
-            shape,
-            relax.ShapeType([shape_var, 8]),
-            name_hint=f"{name_prefix}_shape_bound",
-        )
-        # `shape_var` is only a scalar argument here; the output type has no symbolic var
-        # introduced by the match_cast.
-        return bb.emit(
-            relax.call_tir(
-                copy_gv,
-                (x, shape_var),
-                ty_args=[relax.TensorType((m, 8), "float32")],
-            ),
-            name_hint=f"{name_prefix}_copy",
-        )
-
-    shape_gv = Before.get_global_var("make_shape")
-    copy_gv = Before.get_global_var("copy_scalar")
-    bb = relax.BlockBuilder(Before)
-
-    m = tvm_tirx.tirx.Var("m", "int64")
-    s0 = tvm_tirx.tirx.Var("s0", "int64")
-    s1 = tvm_tirx.tirx.Var("s1", "int64")
-    x = relax.Var("x", relax.TensorType((m, 8), "float32"))
-
-    with bb.function("main", params=[x]):
-        with bb.dataflow():
-            first = emit_scalar_copy(bb, x, shape_gv, copy_gv, s0, "first")
-            left = bb.emit(relax.op.add(first, relax.const(0.5, "float32")))
-
-            second = emit_scalar_copy(bb, x, shape_gv, copy_gv, s1, "second")
-            right = bb.emit(relax.op.subtract(second, relax.const(0.375, "float32")))
-            added = bb.emit(relax.op.add(left, right))
-            gv = bb.emit_output(added)
-        bb.emit_func_output(gv)
-
-    mod = bb.get()
+    # Guard against the test becoming vacuous: it only exercises the bug if subtract+add
+    # actually get fused into a group whose dependency can pull the call_tir forward.
+    assert any(gv.name_hint.startswith("fused_") for gv in mod.get_global_vars())
     relax.analysis.check_well_formed(mod)
 
-    _fuse_and_check_fused(mod)
+
+@I.ir_module
+class _MatchCastElemwiseFuncs:
+    ew_p = T.int64()
+    ew_q = T.int64()
+
+    @Ts.function(private=True)
+    def ew(
+        x: T.Tensor((ew_p,), "float32"),
+        out: T.Tensor((ew_q,), "float32"),
+    ):
+        T.func_attr({"op_pattern": 0, "tirx.noalias": True})
+        for i in range(out.shape[0]):
+            with Ts.sblock("ew"):
+                vi = Ts.axis.spatial(out.shape[0], i)
+                out[vi] = T.float32(1.0)
+
+    ew_scalar_p = T.int64()
+    ew_scalar_q = T.int64()
+
+    @Ts.function(private=True)
+    def ew_scalar(
+        x: T.Tensor((ew_scalar_p,), "float32"),
+        s: T.int64,
+        out: T.Tensor((ew_scalar_q,), "float32"),
+    ):
+        T.func_attr({"op_pattern": 0, "tirx.noalias": True})
+        for i in range(out.shape[0]):
+            with Ts.sblock("ew_scalar"):
+                vi = Ts.axis.spatial(out.shape[0], i)
+                out[vi] = T.Cast("float32", s)
 
 
-def test_fuseops_rematch_of_param_dim_is_not_a_definition():
-    """A match_cast re-checking a parameter's dim must not become that dim's producer."""
+def _f32(dim):
+    return relax.TensorType((dim,), "float32")
 
-    bb = relax.BlockBuilder()
-    n = tvm_tirx.tirx.Var("n", "int64")
-    x = relax.Var(
-        "x",
-        relax.TensorType(
-            n,
-        ),
-        "float32",
-    )
 
-    with bb.function("main", params=[x]):
-        with bb.dataflow():
-            a = bb.emit(relax.op.add(x, relax.const(1.0, "float32")))
-            # Only checks `n`, which the parameter already defines.
-            checked = bb.match_cast(a, relax.TensorType((n,), "float32"))
-            # `b` uses `a` (not `checked`), so it can share a group with `a`, and its
-            # type mentions `n`.
-            b = bb.emit(relax.op.multiply(a, relax.const(2.0, "float32")))
-            out = bb.emit_output(relax.Tuple([checked, b]))
-        bb.emit_func_output(out)
+def _ew(arg, out_dim, func="ew"):
+    """A call_tir of one of `_MatchCastElemwiseFuncs`' elementwise functions."""
+    gv = _MatchCastElemwiseFuncs.get_global_var(func)
+    args = arg if isinstance(arg, tuple) else (arg,)
+    return relax.call_tir(gv, args, ty_args=[_f32(out_dim)])
 
+
+def _fuse_match_cast_elemwise(build):
+    """Build a module with `_MatchCastElemwiseFuncs`, run FuseOps, and return the fused names."""
+    bb = relax.BlockBuilder(_MatchCastElemwiseFuncs)
+    build(bb)
     mod = bb.get()
     relax.analysis.check_well_formed(mod)
+    mod = relax.transform.AnnotateTIROpPattern()(mod)
+    mod = relax.transform.FuseOps()(mod)
+    relax.analysis.check_well_formed(mod)
+    return [gv.name_hint for gv in mod.get_global_vars() if gv.name_hint.startswith("fused_")]
 
-    _fuse_and_check_fused(mod)
+
+def test_fuseops_match_cast_rematch_of_defined_dim_does_not_block_fusion():
+    """A match_cast that only re-checks a dim defined by a parameter defines nothing.
+
+    The two elementwise calls around it use `n` in their types, but `n` comes from the
+    parameter, so they must still fuse.
+    """
+
+    def build(bb):
+        n = tvm_tirx.tirx.Var("n", "int64")
+        x = relax.Var("x", _f32(n))
+        with bb.function("main", [x]):
+            with bb.dataflow():
+                a = bb.emit(_ew(x, n))
+                checked = bb.match_cast(a, _f32(n))
+                b = bb.emit(_ew(a, n))
+                out = bb.emit_output(relax.Tuple([b, checked]))
+            bb.emit_func_output(out)
+
+    assert _fuse_match_cast_elemwise(build) == ["fused_ew_ew"]
+
+
+def test_fuseops_match_cast_new_dim_between_fusible_calls():
+    """A call may not be fused across the match_cast that defines a dim its result type uses.
+
+    `a` and `b` are fusible, but `b`'s result type uses `s`, defined by a match_cast of `a`.
+    Fusing them would put the group both before and after that match_cast.
+    """
+
+    def build(bb):
+        m = tvm_tirx.tirx.Var("m", "int64")
+        s = tvm_tirx.tirx.Var("s", "int64")
+        x = relax.Var("x", _f32(m))
+        with bb.function("main", [x]):
+            with bb.dataflow():
+                a = bb.emit(_ew(x, m))
+                bb.match_cast(a, _f32(s))
+                b = bb.emit(_ew(a, s))
+                out = bb.emit_output(b)
+            bb.emit_func_output(out)
+
+    # Conservative by design: if FuseOps later learns to split a group around the match_cast.
+    # this expectation should be updated.
+    assert _fuse_match_cast_elemwise(build) == []
+
+
+def test_fuseops_match_cast_new_dim_used_as_scalar_argument():
+    """A call using a match_cast-defined dim only as a scalar argument is not fused across it."""
+
+    def build(bb):
+        m = tvm_tirx.tirx.Var("m", "int64")
+        s = tvm_tirx.tirx.Var("s", "int64")
+        x = relax.Var("x", _f32(m))
+        with bb.function("main", [x]):
+            with bb.dataflow():
+                a = bb.emit(_ew(x, m))
+                bb.match_cast(a, _f32(s))
+                b = bb.emit(_ew((a, s), m, "ew_scalar"))
+                out = bb.emit_output(b)
+            bb.emit_func_output(out)
+
+    # Conservative by design, as above: `s` is used only as an argument, not in any type.
+    assert _fuse_match_cast_elemwise(build) == []
+
+
+def test_fuseops_match_cast_dim_used_after_the_dataflow_block():
+    """A use outside the dataflow block must not keep fusible calls inside it apart.
+
+    `b` does not use `s`, so `a` and `b` fuse. Only `c`, which is outside the dataflow block and
+    is never reordered, uses `s`.
+    """
+
+    def build(bb):
+        m = tvm_tirx.tirx.Var("m", "int64")
+        s = tvm_tirx.tirx.Var("s", "int64")
+        x = relax.Var("x", _f32(m))
+        with bb.function("main", [x]):
+            with bb.dataflow():
+                a = bb.emit(_ew(x, m))
+                bb.match_cast(a, _f32(s))
+                b = bb.emit(_ew(a, m))
+                gv = bb.emit_output(b)
+            c = bb.emit(_ew(gv, s))
+            bb.emit_func_output(c)
+
+    assert _fuse_match_cast_elemwise(build) == ["fused_ew_ew"]
 
 
 def test_primitive_call_arg_not_inlined():
