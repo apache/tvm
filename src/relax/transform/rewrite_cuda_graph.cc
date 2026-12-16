@@ -381,9 +381,13 @@ class CUDAGraphRewritePlanner : public ExprVisitor {
         // calls to other Relax functions are not allowed
         return false;
       }
-      if (const auto* extern_func = call->op.as<ExternFuncObj>();
-          extern_func != nullptr && extern_func->global_symbol.starts_with("vm.builtin")) {
-        return false;
+      if (const auto* extern_func = call->op.as<ExternFuncObj>()) {
+        // Even with static inputs, a packed call such as relax.run.nonzero can
+        // produce a data-dependent shape that cannot be replayed in a graph.
+        if (extern_func->global_symbol.starts_with("vm.builtin") ||
+            !IsStatic(binding->var->ty.as_or_throw<Type>(), nullptr, &tir_vars)) {
+          return false;
+        }
       }
       return true;
     }();
