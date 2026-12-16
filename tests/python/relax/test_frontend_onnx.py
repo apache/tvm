@@ -9210,6 +9210,60 @@ def test_pad(dynamic):
         )
 
 
+@pytest.mark.parametrize(
+    "input_shape, target, axes",
+    [
+        ((5, 2), [2, 5], None),  # Odd crop and pad with all axes implicit.
+        ((1, 4, 5), [8, 1], [-1, 1]),  # Reordered axes and an untouched batch.
+        ((2, 3, 6), [2], [2]),
+        ((2, 3, 4), [7], [1]),
+        ((2, 3), [2, 3], None),
+    ],
+)
+def test_center_crop_pad(input_shape, target, axes):
+    node = helper.make_node("CenterCropPad", ["x", "shape"], ["y"], axes=axes)
+    graph = helper.make_graph(
+        [node],
+        "center_crop_pad",
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT, input_shape)],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT, [None] * len(input_shape))],
+        initializer=[helper.make_tensor("shape", TensorProto.INT64, [len(target)], target)],
+    )
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 18)])
+    data = np.arange(1, np.prod(input_shape) + 1, dtype="float32").reshape(input_shape)
+    check_correctness(model, inputs={"x": data}, opset=18, check_dtypes=True)
+
+
+def test_center_crop_pad_symbolic_input():
+    node = helper.make_node("CenterCropPad", ["x", "shape"], ["y"])
+    graph = helper.make_graph(
+        [node],
+        "center_crop_pad",
+        [helper.make_tensor_value_info("x", TensorProto.UINT8, ["height", 2])],
+        [helper.make_tensor_value_info("y", TensorProto.UINT8, [2, 5])],
+        initializer=[helper.make_tensor("shape", TensorProto.INT64, [2], [2, 5])],
+    )
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 18)])
+    data = np.arange(10, dtype="uint8").reshape(5, 2)
+    check_correctness(model, inputs={"x": data}, opset=18, check_dtypes=True)
+
+
+def test_center_crop_pad_dynamic_target():
+    node = helper.make_node("CenterCropPad", ["x", "shape"], ["y"])
+    graph = helper.make_graph(
+        [node],
+        "center_crop_pad",
+        [
+            helper.make_tensor_value_info("x", TensorProto.FLOAT, [3, 5]),
+            helper.make_tensor_value_info("shape", TensorProto.INT64, [2]),
+        ],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT, [None, None])],
+    )
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 18)])
+    with pytest.raises(ValueError, match="CenterCropPad requires a constant target shape"):
+        from_onnx(model, opset=18)
+
+
 def test_pad_opset18_axes():
     """Pad-18 introduced the optional axes input but not mode="wrap" (Pad-19 only).
     opset-18 axes must lower correctly for constant/reflect/edge modes (matching
