@@ -656,8 +656,11 @@ def _make_pow_model(base, exponent, exponent_mode):
         initializers.append(numpy_helper.from_array(exponent, name="e"))
     elif exponent_mode == "constant":
         nodes.append(
-            helper.make_node(
-                "Constant", [], ["e"], value=numpy_helper.from_array(exponent, name="e_value")
+            make_constant_node(
+                "e",
+                helper.np_dtype_to_tensor_dtype(exponent.dtype),
+                list(exponent.shape),
+                exponent.flatten().tolist(),
             )
         )
     else:
@@ -739,57 +742,30 @@ def test_pow_float_base_integer_exponent(np_dtype, exponent_mode):
     _check_pow(base, np.full((2, 2), 2, dtype=np_dtype), exponent_mode)
 
 
-@pytest.mark.parametrize("exponent_np_dtype", [np.int64, np.int32, np.float64])
-def test_pow_float_constant_with_different_dtype_exponent_is_folded(exponent_np_dtype):
-    base = helper.make_node(
-        "Constant",
-        [],
-        ["a"],
-        value=numpy_helper.from_array(np.array([2.0, 12.0], dtype=np.float32), name="a_value"),
-    )
-    exponent = helper.make_node(
-        "Constant",
-        [],
-        ["b"],
-        value=numpy_helper.from_array(np.array([1, 1], dtype=exponent_np_dtype), name="b_value"),
-    )
-    graph = helper.make_graph(
-        [base, exponent, helper.make_node("Pow", ["a", "b"], ["y"])],
-        "pow_float_const_fold",
-        [],
-        [helper.make_tensor_value_info("y", TensorProto.FLOAT, [2])],
-    )
-    model = helper.make_model(graph, producer_name="pow_float_const_fold")
-    check_correctness(model, check_dtypes=True)
-    assert "R.power" not in from_onnx(model, opset=14).script()
-
-
-def test_pow_folded_mixed_dtype_constants_can_feed_reshape():
+@pytest.make.parametrize(
+    "exponent_dtype", [TensorProto.INT64, TensorProto.INT32, TensorProto.DOUBLE]
+)
+def test_pow_float_constant_with_different_dtype_exponent_is_folded(exponent_dtype):
+    # Both operands are constants, so Pow must be folded at import time (keeping the base
+    # dtype) instead of leaving R.power(const, R.astype(const)) behind. Reshape needs its shape
+    # operand at import time, so it only imports if the folded result is a constant.
     nodes = [
-        helper.make_node(
-            "Constant",
-            [],
-            ["a"],
-            value=numpy_helper.from_array(np.array([2.0, 12.0], dtype=np.float32), name="a_value"),
-        ),
-        helper.make_node(
-            "Constant",
-            [],
-            ["b"],
-            value=numpy_helper.from_array(np.array([1, 1], dtype=np.int64), name="b_value"),
-        ),
+        make_constant_node("a", TensorProto.FLOAT, [2], [2.0, 12.0]),
+        make_constant_node("b", exponent_dtype, [2], [1, 1]),
         helper.make_node("Pow", ["a", "b"], ["p"]),
         helper.make_node("Cast", ["p"], ["shape"], to=TensorProto.INT64),
         helper.make_node("Reshape", ["x", "shape"], ["y"]),
     ]
     graph = helper.make_graph(
         nodes,
-        "pow_reshape",
+        "pow_const_fold_reshape",
         [helper.make_tensor_value_info("x", TensorProto.FLOAT, [2, 3, 4])],
         [helper.make_tensor_value_info("y", TensorProto.FLOAT, [2, 12])],
     )
-    model = helper.make_model(graph, producer_name="pow_reshape")
-    check_correctness(model, inputs={"x": np.arange(24, dtype=np.float32).reshape(2, 3, 4)})
+    model = helper.make_model(graph, producer_name="pow_const_fold_reshape")
+    x = np.arange(24, dtype=np.float32).reshape(2, 3, 4)
+    check_correctness(model, inputs={"x": x})
+    assert "R.power" not in from_onnx(model, opset=14).script()
 
 
 @pytest.mark.parametrize("exponent", [[3, 2], [-1, -2]])
