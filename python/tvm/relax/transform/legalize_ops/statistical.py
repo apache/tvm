@@ -104,6 +104,7 @@ def _te_median(
 ) -> te.Tensor | tuple[te.Tensor, te.Tensor]:
     # currently only supports one axis or no axis ~ same pytorch
     # todo: support multiple axis ~ same numpy
+    input_ndim = len(x.shape)
     shape_prod = _compute_shape_prod(x, axis)
     mid_index = (shape_prod - 1) // 2
 
@@ -122,6 +123,8 @@ def _te_median(
     median_val = topi.gather(x_sorted, axis=ax, indices=indices)
     median_idx = topi.gather(index_sorted, axis=ax, indices=indices)
 
+    if axis is None and keepdims:
+        return topi.reshape(median_val, [1] * input_ndim)
     if axis is None or len(axis) == 0:
         return median_val if keepdims else topi.squeeze(median_val, axis=axis)
 
