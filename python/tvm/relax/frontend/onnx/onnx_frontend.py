@@ -703,14 +703,12 @@ class Div(BinaryBase):
                 if tvm_tirx.ir.is_prim_expr(inputs[1])
                 else inputs[1].ty.dtype.dtype
             )
-            lhs_code = tvm_ffi.dtype(lhs_dtype).type_code
-            rhs_code = tvm_ffi.dtype(rhs_dtype).type_code
+            both_integer = _relax_dtype_is_integer(lhs_dtype) and _relax_dtype_is_integer(rhs_dtype)
+            lhs_is_signed = tvm_ffi.dtype(lhs_dtype).type_code == DataTypeCode.INT
         except (AttributeError, ValueError, TypeError, RuntimeError):
             return cls.base_impl(bb, inputs, attr, params)
 
-        lhs_is_integer = lhs_code == DataTypeCode.INT or lhs_code == DataTypeCode.UINT
-        rhs_is_integer = rhs_code == DataTypeCode.INT or rhs_code == DataTypeCode.UINT
-        if not (lhs_is_integer and rhs_is_integer):
+        if not both_integer:
             return cls.base_impl(bb, inputs, attr, params)
 
         if cls._is_zero(inputs[1]):
@@ -719,7 +717,7 @@ class Div(BinaryBase):
         if all(isinstance(inp, tvm_tirx.ir.GenericConst) for inp in inputs):
             lhs = inputs[0].value.numpy()
             rhs = inputs[1].value.numpy()
-            output = cls._numpy_integer_divide(lhs, rhs, lhs_code == DataTypeCode.INT)
+            output = cls._numpy_integer_divide(lhs, rhs, lhs_is_signed)
             return relax.const(output, lhs_dtype)
 
         has_prim_expr = any(tvm_tirx.ir.is_prim_expr(inp) for inp in inputs)
@@ -745,8 +743,8 @@ class Pow(BinaryBase):
             str(exponent.ty.dtype.dtype)
         ):
             value = exponent.value.numpy()
-            if value.size == 1 and value.ndim <= base.ty.ndim and value.reshape(-1)[0] >= 0:
-                n = int(value.reshape(-1)[0])
+            if value.size == 1 and value.ndim <= base.ty.ndim and value.item() >= 0:
+                n = int(value.item())
         if n is None:
             fp_base = bb.emit(relax.op.astype(base, "float64"))
             fp_exponent = relax.op.astype(exponent, "float64")
@@ -777,7 +775,6 @@ class Pow(BinaryBase):
                             output = _np.power(base, exponent)
                         else:
                             output = _np.power(base.astype("float64"), exponent.astype("float64"))
-                            output = _np.nan_to_num(output, nan=0.0, posinf=0.0, neginf=0.0)
                         output = output.astype(base_dtype)
                     return relax.const(output, base_dtype)
                 return cls._integer_power(bb, inputs[0], inputs[1])
