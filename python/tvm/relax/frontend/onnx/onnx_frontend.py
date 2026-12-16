@@ -6656,6 +6656,51 @@ class QLinearMatMul(OnnxOpConverter):
         return cls._impl_v10(bb, inputs, attr, params)
 
 
+class MelWeightMatrix(OnnxOpConverter):
+    """Build the ONNX mel filter bank at import time for constant inputs."""
+
+    @classmethod
+    def _impl_v17(cls, bb, inputs, attr, params):
+        values = []
+        for arg in inputs:
+            value = get_constant(arg, params)
+            if not isinstance(value, tvm_tirx.ir.GenericConst):
+                raise NotImplementedError("MelWeightMatrix requires constant inputs")
+            scalar = value.value.numpy()
+            if scalar.ndim != 0:
+                raise ValueError("MelWeightMatrix requires scalar inputs")
+            values.append(scalar.item())
+
+        num_bins, dft_length, sample_rate, lower, upper = values
+        if num_bins <= 0 or dft_length <= 0 or sample_rate <= 0:
+            raise ValueError(
+                "MelWeightMatrix requires positive num_mel_bins, dft_length and sample_rate"
+            )
+        if not 0 <= lower < upper <= sample_rate / 2:
+            raise ValueError(
+                "MelWeightMatrix requires 0 <= lower_edge_hertz < upper_edge_hertz <= sample_rate / 2"
+            )
+
+        # ONNX spaces the bin boundaries uniformly in mel, excluding the upper endpoint.
+        low_mel = 2595 * math.log10(1 + lower / 700)
+        high_mel = 2595 * math.log10(1 + upper / 700)
+        mel = _np.linspace(low_mel, high_mel, num_bins + 2, endpoint=False)
+        hz = 700 * (10 ** (mel / 2595) - 1)
+        bins = _np.floor((dft_length + 1) * hz / sample_rate).astype("int64")
+
+        dtype = get_type(attr.get("output_datatype", "float32"))
+        weights = _np.zeros((dft_length // 2 + 1, num_bins), dtype=dtype)
+        for i in range(num_bins):
+            left, center, right = bins[i : i + 3]
+            # Preserve the unit peak even when adjacent points share a DFT bin.
+            weights[center, i] = 1
+            if left < center:
+                weights[left:center, i] = _np.arange(center - left) / (center - left)
+            if center < right:
+                weights[center:right, i] = _np.arange(right - center, 0, -1) / (right - center)
+        return relax.const(weights, dtype)
+
+
 class DFT(OnnxOpConverter):
     """Converts an onnx DFT node into an equivalent Relax expression."""
 
@@ -6982,6 +7027,7 @@ def _get_convert_map():
         "Resize": Resize,
         "Einsum": Einsum,
         "DFT": DFT,
+        "MelWeightMatrix": MelWeightMatrix,
         "Range": Range,
         "OneHot": OneHot,
         "Unique": Unique,
