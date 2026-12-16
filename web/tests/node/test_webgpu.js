@@ -16,6 +16,9 @@
  * specific language governing permissions and limitations
  * under the License.
  */
+const fs = require("fs");
+const path = require("path");
+const { Instance, createPolyfillWASI, wasmPath } = require("../../dist/tvmjs.bundle");
 const { WebGPUContext } = require("../../src/webgpu");
 
 global.GPUBufferUsage = {
@@ -712,4 +715,59 @@ test("sync propagates a pending readback failure", async () => {
 
   await expect(context.sync()).rejects.toBe(readError);
   expect(queue.onSubmittedWorkDone).toHaveBeenCalledTimes(1);
+});
+
+function webGPUModuleBytes(code) {
+  const size = (n) => {
+    const bytes = Buffer.alloc(8);
+    bytes.writeBigUInt64LE(BigInt(n));
+    return bytes;
+  };
+  const str = (s) => Buffer.concat([size(Buffer.byteLength(s)), Buffer.from(s)]);
+  const name = str("main");
+  const functionInfo = [name, size(0), size(0), size(0)];
+  return new Uint8Array(Buffer.concat([
+    size(1), name, ...functionInfo,
+    size(1), name, str(code),
+  ]));
+}
+
+test.each([1, 3])("preloads each reachable WebGPU module once (count = %i)", async (count) => {
+  const wasm = fs.readFileSync(path.join(wasmPath(), "tvmjs_runtime.wasm"));
+  const tvm = new Instance(new WebAssembly.Module(wasm), createPolyfillWASI());
+  const { device } = createMockDevice();
+  device.addEventListener = jest.fn();
+  device.lost = new Promise(() => {});
+  device.createComputePipelineAsync = jest.fn().mockResolvedValue({});
+  tvm.initWebGPU(device);
+  const progress = jest.fn();
+  tvm.registerInitProgressCallback(progress);
+  tvm.beginScope();
+  try {
+    const load = tvm.getGlobalFunc("ffi.Module.load_from_bytes.webgpu");
+    const root = tvm.systemLib();
+    const codes = Array.from({ length: count }, (_, i) =>
+      `@compute @workgroup_size(${i + 1}) fn main() {}`);
+    const modules = codes.map((code) => load(webGPUModuleBytes(code)));
+    load(webGPUModuleBytes("@compute @workgroup_size(8) fn main() {}"));
+    root.importModule(modules[0]);
+    if (count === 3) {
+      root.importModule(modules[1]);
+      modules[0].importModule(modules[2]);
+      modules[1].importModule(modules[2]);
+    }
+
+    await tvm.asyncLoadWebGPUPipelines(root);
+
+    expect(device.createShaderModule.mock.calls.map(([desc]) => desc.code).sort()).toEqual(codes);
+    expect(device.createComputePipelineAsync).toHaveBeenCalledTimes(count);
+    expect(progress).toHaveBeenLastCalledWith(expect.objectContaining({
+      progress: 1, text: expect.stringContaining(`[${count}/${count}]`),
+    }));
+    for (const mod of modules) expect(tvm.isPackedFunc(mod.getFunction("main", false))).toBe(true);
+    expect(device.createComputePipeline).not.toHaveBeenCalled();
+  } finally {
+    tvm.endScope();
+    tvm.dispose();
+  }
 });

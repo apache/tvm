@@ -2247,67 +2247,80 @@ export class Instance implements Disposable {
     this.registerFunc("__async." + name, asyncVariant, override);
   }
 
+  private webGPUModules(mod: Module): Module[] {
+    const typeInfo = (this.exports.TVMFFIGetTypeInfo as ctypes.FTVMFFIGetTypeInfo)(
+      TypeIndex.kTVMFFIModule
+    );
+    const offset = this.memory.loadModuleImportsOffset(typeInfo);
+    const getKind = this.getGlobalFunc("ffi.ModuleGetKind");
+    const seen = new Set<Pointer>();
+    const modules: Module[] = [];
+    const visit = (imports: TVMArray) => {
+      const size = imports.size();
+      for (let i = 0; i < size; ++i) {
+        const child = imports.get(i);
+        assert(child instanceof Module);
+        const handle = child.getHandle();
+        if (seen.has(handle)) continue;
+        seen.add(handle);
+        if (getKind(child) === "webgpu") modules.push(child);
+        const ptr = this.memory.loadPointer(handle + offset);
+        assert(this.memory.loadObjectTypeIndex(ptr) === TypeIndex.kTVMFFIArray);
+        visit(new TVMArray(ptr, this.lib, this.ctx));
+      }
+    };
+    visit(this.makeTVMArray([mod]));
+    return modules.map((owner) => this.detachFromCurrentScope(owner));
+  }
+
   /**
    * Asynchronously load webgpu pipelines when possible.
    * @param mod The input module.
    */
   async asyncLoadWebGPUPipelines(mod: Module): Promise<void> {
-    if (this.lib.webGPUContext === undefined) throw Error("WebGPU not initialied");
+    if (this.lib.webGPUContext === undefined) throw Error("WebGPU not initialized");
     const webgpuContext = this.lib.webGPUContext;
+    const modules = this.withNewScope(() => this.webGPUModules(mod));
+    try {
+      const shaders = this.withNewScope(() => modules.flatMap((owner) => {
+        const fmap: Record<string, FunctionInfo> = JSON.parse(
+          owner.getFunction("webgpu.get_fmap", false)()
+        );
+        const getShader = owner.getFunction("webgpu.get_shader", false);
+        return Object.entries(fmap).map(([key, info]) => {
+          assert(key === info.name);
+          return { owner, info, code: getShader(key) };
+        });
+      }));
 
-    this.beginScope();
-    const fmap_str = mod.getFunction("webgpu.get_fmap", true)() as string;
-    const fmap: Record<string, FunctionInfo> = JSON.parse(fmap_str);
-    const fGetShader = this.detachFromCurrentScope(
-      mod.getFunction("webgpu.get_shader")
-    );
-    const fUpdatePrebuild = this.detachFromCurrentScope(
-      mod.getFunction("webgpu.update_prebuild")
-    );
-    this.endScope();
-
-    const perf = compact.getPerformance();
-    const tstart = perf.now();
-    let tlastReport = tstart;
-    let finishCounter = 0;
-    const fmapEntries = Object.entries(fmap);
-
-    let allEvents = Promise.resolve();
-
-    for (const [key, finfo] of fmapEntries) {
-      const code = fGetShader(key);
-      assert(key === finfo.name);
-      const event = webgpuContext.createShaderAsync(finfo, code).then((func) => {
-        this.beginScope();
-        fUpdatePrebuild(key, func);
-        this.endScope();
-
-      }).then(() => {
+      const perf = compact.getPerformance();
+      const tstart = perf.now();
+      let tlastReport = tstart;
+      let finishCounter = 0;
+      const results = await Promise.allSettled(shaders.map(async ({ owner, info, code }) => {
+        const func = await webgpuContext.createShaderAsync(info, code);
+        this.withNewScope(() => {
+          owner.getFunction("webgpu.update_prebuild", false)(info.name, func);
+        });
         finishCounter += 1;
         const tend = perf.now();
-        // skip report if gap is smaller than 1000
-        if ((tend - tlastReport) < 1000 && finishCounter != fmapEntries.length) {
-          return;
-        }
+        if (tend - tlastReport < 1000 && finishCounter !== shaders.length) return;
         tlastReport = tend;
-        const timeElapsed = Math.ceil((perf.now() - tstart) / 1000);
-        // report
-        for (let j = 0; j < this.initProgressCallback.length; ++j) {
-          const progress = finishCounter / fmapEntries.length;
-          let text = "Loading GPU shader modules[" + finishCounter + "/" + fmapEntries.length + "]: ";
-          text += Math.floor(progress * 100).toString() + "% completed, "
-          text += timeElapsed + " secs elapsed.";
-          this.initProgressCallback[j]({
-            progress: progress,
-            timeElapsed: timeElapsed,
-            text: text
-          });
+        const timeElapsed = Math.ceil((tend - tstart) / 1000);
+        const progress = finishCounter / shaders.length;
+        let text = "Loading GPU shader modules[" + finishCounter + "/" + shaders.length + "]: ";
+        text += Math.floor(progress * 100).toString() + "% completed, ";
+        text += timeElapsed + " secs elapsed.";
+        for (const callback of this.initProgressCallback) {
+          callback({ progress, timeElapsed, text });
         }
-      });
-      allEvents = Promise.all([allEvents, event]).then(() => { });
+      }));
+      for (const result of results) {
+        if (result.status === "rejected") throw result.reason;
+      }
+    } finally {
+      for (const owner of modules) owner.dispose();
     }
-    await allEvents;
-    assert(finishCounter === fmapEntries.length);
   }
 
   /**
