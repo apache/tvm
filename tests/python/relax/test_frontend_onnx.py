@@ -10778,6 +10778,36 @@ def test_pool():
             )
 
 
+@pytest.mark.parametrize("pool_name", ["MaxPool", "AveragePool"])
+@pytest.mark.parametrize("auto_pad", ["SAME_UPPER", "SAME_LOWER"])
+@pytest.mark.parametrize(
+    "shape, kernel_shape, strides",
+    [
+        ([1, 1, 11], [2], [2]),
+        ([1, 1, 11, 11], [2, 2], [2, 2]),
+        ([1, 1, 7, 9], [3, 3], [2, 3]),
+    ],
+)
+def test_pool_same_padding_odd_extent(pool_name, auto_pad, shape, kernel_shape, strides):
+    # SAME_UPPER and SAME_LOWER both produce ceil(input / stride) outputs.
+    node = helper.make_node(
+        pool_name,
+        ["x"],
+        ["y"],
+        kernel_shape=kernel_shape,
+        strides=strides,
+        auto_pad=auto_pad,
+    )
+    graph = helper.make_graph(
+        [node],
+        "pool_same_padding_odd_extent",
+        inputs=[helper.make_tensor_value_info("x", TensorProto.FLOAT, shape)],
+        outputs=[helper.make_tensor_value_info("y", TensorProto.FLOAT, None)],
+    )
+    model = helper.make_model(graph, producer_name="pool_same_padding_odd_extent")
+    check_correctness(model, opset=19)
+
+
 @pytest.mark.parametrize("p", [1, 3])
 def test_lppool_negative_input(p: int):
     input_data = np.array([[[-1.0, 2.0, -3.0, 4.0]]], dtype="float32")
