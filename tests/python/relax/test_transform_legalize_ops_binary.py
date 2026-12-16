@@ -204,6 +204,44 @@ def test_add_primvalue():
     tvm_tirx.ir.assert_structural_equal(Expected, After)
 
 
+def test_mod_float16():
+    # CUDA code generation needs a float32 or float64 remainder even for half inputs.
+    @tvm_tirx.script.ir_module
+    class Mod:
+        @R.function
+        def main(x: R.Tensor((2, 1, 4), "float16"), y: R.Tensor((1, 3, 1), "float16")):
+            return R.mod(x, y)
+
+    @tvm_tirx.script.ir_module
+    class Expected:
+        @R.function
+        def main(x: R.Tensor((2, 1, 4), "float16"), y: R.Tensor((1, 3, 1), "float16")):
+            gv = R.call_tir(Expected.mod, (x, y), ty_args=[R.Tensor((2, 3, 4), dtype="float16")])
+            return gv
+
+        @Ts.function(private=True)
+        def mod(
+            x: T.Tensor((T.int64(2), T.int64(1), T.int64(4)), "float16"),
+            y: T.Tensor((T.int64(1), T.int64(3), T.int64(1)), "float16"),
+            out: T.Tensor((T.int64(2), T.int64(3), T.int64(4)), "float16"),
+        ):
+            T.func_attr({"tirx.noalias": True})
+            for i, j, k in T.grid(T.int64(2), T.int64(3), T.int64(4)):
+                with Ts.sblock("T_mod"):
+                    vi, vj, vk = Ts.axis.remap("SSS", [i, j, k])
+                    Ts.reads(x[vi, T.int64(0), vk], y[T.int64(0), vj, T.int64(0)])
+                    Ts.writes(out[vi, vj, vk])
+                    out[vi, vj, vk] = T.Cast(
+                        "float16",
+                        T.truncmod(
+                            T.Cast("float32", x[vi, T.int64(0), vk]),
+                            T.Cast("float32", y[T.int64(0), vj, T.int64(0)]),
+                        ),
+                    )
+
+    tvm_tirx.ir.assert_structural_equal(LegalizeOps()(Mod), Expected)
+
+
 def test_divide():
     # fmt: off
     @tvm_tirx.script.ir_module
