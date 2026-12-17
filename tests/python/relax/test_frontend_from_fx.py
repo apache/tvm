@@ -661,9 +661,7 @@ def test_linear():
             # block 0
             with R.dataflow():
                 lv: R.Tensor((10, 7), dtype="float32") = R.permute_dims(w1, axes=None)
-                lv1: R.Tensor((1, 3, 10, 7), dtype="float32") = R.matmul(
-                    input_1, lv, out_dtype="float32"
-                )
+                lv1: R.Tensor((1, 3, 10, 7), dtype="float32") = R.matmul(input_1, lv)
                 lv2: R.Tensor((1, 3, 10, 7), dtype="float32") = R.add(lv1, w2)
                 gv: R.Tensor((1, 3, 10, 7), dtype="float32") = lv2
                 R.output(gv)
@@ -687,9 +685,7 @@ def test_linear():
             # block 0
             with R.dataflow():
                 lv: R.Tensor((10, 7), dtype="float32") = R.permute_dims(w1, axes=None)
-                lv1: R.Tensor((1, 3, 10, 7), dtype="float32") = R.matmul(
-                    input_1, lv, out_dtype="float32"
-                )
+                lv1: R.Tensor((1, 3, 10, 7), dtype="float32") = R.matmul(input_1, lv)
                 gv: R.Tensor((1, 3, 10, 7), dtype="float32") = lv1
                 R.output(gv)
             return gv
@@ -722,9 +718,7 @@ def test_linear():
         ) -> R.Tensor((10, 10), dtype="float32"):
             # block 0
             with R.dataflow():
-                lv: R.Tensor((10, 10), dtype="float32") = R.matmul(
-                    input_1, input_2, out_dtype="float32"
-                )
+                lv: R.Tensor((10, 10), dtype="float32") = R.matmul(input_1, input_2)
                 gv: R.Tensor((10, 10), dtype="float32") = lv
                 R.output(gv)
             return gv
@@ -734,6 +728,104 @@ def test_linear():
         [([10, 10], "float32"), ([10, 10], "float32")],
         {},
         expected3,
+    )
+
+
+def test_linear_float64():
+    class Dense(Module):
+        def __init__(self):
+            super().__init__()
+            self.linear = torch.nn.Linear(3, 2, bias=True)
+
+        def forward(self, input):
+            return self.linear(input)
+
+    class DenseFunc(Module):
+        def __init__(self):
+            super().__init__()
+            self.weight = torch.randn(size=[2, 3], dtype=torch.float64)
+            self.bias = torch.randn(size=[2], dtype=torch.float64)
+
+        def forward(self, input):
+            return torch.nn.functional.linear(input, self.weight, self.bias)
+
+    @tvm_tirx.script.ir_module
+    class Expected:
+        @R.function
+        def main(
+            input_1: R.Tensor((1, 3), dtype="float64"),
+            w1: R.Tensor((2, 3), dtype="float64"),
+            w2: R.Tensor((2,), dtype="float64"),
+        ) -> R.Tensor((1, 2), dtype="float64"):
+            # block 0
+            with R.dataflow():
+                lv: R.Tensor((3, 2), dtype="float64") = R.permute_dims(w1, axes=None)
+                lv1: R.Tensor((1, 2), dtype="float64") = R.matmul(input_1, lv)
+                lv2: R.Tensor((1, 2), dtype="float64") = R.add(lv1, w2)
+                gv: R.Tensor((1, 2), dtype="float64") = lv2
+                R.output(gv)
+            return gv
+
+    input_info = [([1, 3], "float64")]
+
+    model = Dense().double()
+    binding = {"w1": model.linear.weight.detach().numpy(), "w2": model.linear.bias.detach().numpy()}
+    verify_model(model, input_info, binding, Expected)
+
+    model = DenseFunc()
+    binding = {"w1": model.weight.detach().numpy(), "w2": model.bias.detach().numpy()}
+    verify_model(model, input_info, binding, Expected)
+
+
+def test_matmul_bmm_float64():
+    class MatMul(Module):
+        def forward(self, x, y):
+            return torch.matmul(x, y)
+
+    @tvm_tirx.script.ir_module
+    class ExpectedMatMul:
+        @R.function
+        def main(
+            input_1: R.Tensor((2, 3), dtype="float64"),
+            input_2: R.Tensor((3, 4), dtype="float64"),
+        ) -> R.Tensor((2, 4), dtype="float64"):
+            # block 0
+            with R.dataflow():
+                lv: R.Tensor((2, 4), dtype="float64") = R.matmul(input_1, input_2)
+                gv: R.Tensor((2, 4), dtype="float64") = lv
+                R.output(gv)
+            return gv
+
+    verify_model(
+        MatMul(),
+        [([2, 3], "float64"), ([3, 4], "float64")],
+        {},
+        ExpectedMatMul,
+    )
+
+    class BMM(Module):
+        def forward(self, x, y):
+            return torch.bmm(x, y)
+
+    @tvm_tirx.script.ir_module
+    class ExpectedBMM:
+        @R.function
+        def main(
+            input_1: R.Tensor((2, 3, 4), dtype="float64"),
+            input_2: R.Tensor((2, 4, 5), dtype="float64"),
+        ) -> R.Tensor((2, 3, 5), dtype="float64"):
+            # block 0
+            with R.dataflow():
+                lv: R.Tensor((2, 3, 5), dtype="float64") = R.matmul(input_1, input_2)
+                gv: R.Tensor((2, 3, 5), dtype="float64") = lv
+                R.output(gv)
+            return gv
+
+    verify_model(
+        BMM(),
+        [((2, 3, 4), "float64"), ((2, 4, 5), "float64")],
+        {},
+        ExpectedBMM,
     )
 
 
@@ -751,9 +843,7 @@ def test_bmm():
         ) -> R.Tensor((4, 128, 512), dtype="float32"):
             # block 0
             with R.dataflow():
-                lv: R.Tensor((4, 128, 512), dtype="float32") = R.matmul(
-                    input_1, input_2, out_dtype="float32"
-                )
+                lv: R.Tensor((4, 128, 512), dtype="float32") = R.matmul(input_1, input_2)
                 gv: R.Tensor((4, 128, 512), dtype="float32") = lv
                 R.output(gv)
             return gv
@@ -4054,7 +4144,7 @@ def test_addmm():
         ) -> R.Tensor((10, 10), dtype="float32"):
             # block 0
             with R.dataflow():
-                lv: R.Tensor((10, 10), dtype="float32") = R.matmul(x2, x3, out_dtype="float32")
+                lv: R.Tensor((10, 10), dtype="float32") = R.matmul(x2, x3)
                 lv1: R.Tensor((10, 10), dtype="float32") = R.add(x1, lv)
                 gv: R.Tensor((10, 10), dtype="float32") = lv1
                 R.output(gv)
@@ -4070,7 +4160,7 @@ def test_addmm():
         ) -> R.Tensor((10, 10), dtype="float32"):
             # block 0
             with R.dataflow():
-                lv: R.Tensor((10, 10), dtype="float32") = R.matmul(x2, x3, out_dtype="float32")
+                lv: R.Tensor((10, 10), dtype="float32") = R.matmul(x2, x3)
                 lv1: R.Tensor((10, 10), dtype="float32") = R.multiply(lv, R.const(0.5, "float32"))
                 lv2: R.Tensor((10, 10), dtype="float32") = R.multiply(x1, R.const(0.8, "float32"))
                 lv3: R.Tensor((10, 10), dtype="float32") = R.add(lv2, lv1)

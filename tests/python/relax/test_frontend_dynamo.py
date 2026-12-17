@@ -227,7 +227,7 @@ def test_subgraph_capture():
             # block 0
             with R.dataflow():
                 lv: R.Tensor((100, 10), dtype="float32") = R.permute_dims(inp_0, axes=None)
-                lv1: R.Tensor((10, 10), dtype="float32") = R.matmul(w0, lv, out_dtype="float32")
+                lv1: R.Tensor((10, 10), dtype="float32") = R.matmul(w0, lv)
                 lv2: R.Tensor((10, 10), dtype="float32") = R.add(lv1, w1)
                 lv3: R.Tensor((10, 10), dtype="float32") = R.nn.relu(lv2)
                 gv: R.Tensor((10, 10), dtype="float32") = lv3
@@ -300,7 +300,7 @@ def test_subgraph_capture():
             with R.dataflow():
                 lv: R.Tensor((10, 100), dtype="float32") = R.add(inp_0, R.const(1.0, "float32"))
                 lv1: R.Tensor((100, 10), dtype="float32") = R.permute_dims(w0, axes=None)
-                lv2: R.Tensor((10, 10), dtype="float32") = R.matmul(lv, lv1, out_dtype="float32")
+                lv2: R.Tensor((10, 10), dtype="float32") = R.matmul(lv, lv1)
                 lv3: R.Tensor((10, 10), dtype="float32") = R.add(lv2, w1)
                 lv4: R.Tensor((10, 10), dtype="float32") = R.nn.relu(lv3)
                 gv: R.Tensor((10, 10), dtype="float32") = lv4
