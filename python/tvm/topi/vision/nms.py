@@ -1279,6 +1279,10 @@ def all_class_non_max_suppression(
 
     if not isinstance(score_threshold, te.Tensor):
         score_threshold_tensor = te.compute((), lambda: score_threshold, name="score_threshold")
+    elif len(score_threshold.shape) == 1 and score_threshold.shape[0] == 1:
+        score_threshold_tensor = te.compute(
+            (), lambda: score_threshold[0], name="score_threshold_scalar"
+        )
     else:
         score_threshold_tensor = score_threshold
 
