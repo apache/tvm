@@ -916,7 +916,7 @@ class BaseFXGraphImporter(metaclass=abc.ABCMeta):
 
         res = None
         if alpha != 0:
-            res = self.block_builder.emit(relax.op.linear_algebra.matmul(y, z, out_dtype="float32"))
+            res = self.block_builder.emit(relax.op.linear_algebra.matmul(y, z))
             if alpha != 1:
                 dtype = res.ty.dtype
                 res = self.block_builder.emit(relax.op.multiply(res, relax.const(alpha, dtype)))
@@ -1586,7 +1586,7 @@ class BaseFXGraphImporter(metaclass=abc.ABCMeta):
         x = args[0]
         weight = args[1]
         bias = args[2] if len(args) > 2 else None
-        return self.block_builder.emit(relax.op.linear(x, weight, bias, "float32"))
+        return self.block_builder.emit(relax.op.linear(x, weight, bias))
 
     def _max_pool1d_impl(
         self,

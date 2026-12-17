@@ -92,6 +92,9 @@ def verify_model_numerically(torch_model, example_args, rtol=1e-7, atol=1e-7, dy
     assert pytorch_output_np.shape == tvm_output_np.shape, (
         f"Shape mismatch: PyTorch {pytorch_output_np.shape} vs TVM {tvm_output_np.shape}"
     )
+    assert pytorch_output_np.dtype == tvm_output_np.dtype, (
+        f"Dtype mismatch: PyTorch {pytorch_output_np.dtype} vs TVM {tvm_output_np.dtype}"
+    )
     tvm_tirx.testing.assert_allclose(pytorch_output_np, tvm_output_np, rtol=rtol, atol=atol)
 
 
@@ -1941,7 +1944,7 @@ def test_addmm():
         ) -> R.Tuple(R.Tensor((10, 10), dtype="float32")):
             # block 0
             with R.dataflow():
-                lv: R.Tensor((10, 10), dtype="float32") = R.matmul(x2, x3, out_dtype="float32")
+                lv: R.Tensor((10, 10), dtype="float32") = R.matmul(x2, x3)
                 lv1: R.Tensor((10, 10), dtype="float32") = R.add(x1, lv)
                 gv: R.Tuple(R.Tensor((10, 10), dtype="float32")) = (lv1,)
                 R.output(gv)
@@ -1957,7 +1960,7 @@ def test_addmm():
         ) -> R.Tuple(R.Tensor((10, 10), dtype="float32")):
             # block 0
             with R.dataflow():
-                lv: R.Tensor((10, 10), dtype="float32") = R.matmul(x2, x3, out_dtype="float32")
+                lv: R.Tensor((10, 10), dtype="float32") = R.matmul(x2, x3)
                 lv1: R.Tensor((10, 10), dtype="float32") = R.multiply(lv, R.const(0.5, "float32"))
                 lv2: R.Tensor((10, 10), dtype="float32") = R.multiply(x1, R.const(0.8, "float32"))
                 lv3: R.Tensor((10, 10), dtype="float32") = R.add(lv2, lv1)
@@ -1993,7 +1996,7 @@ def test_sparse_addmm():
             x3: R.Tensor((10, 10), dtype="float32"),
         ) -> R.Tuple(R.Tensor((10, 10), dtype="float32")):
             with R.dataflow():
-                lv: R.Tensor((10, 10), dtype="float32") = R.matmul(x2, x3, out_dtype="float32")
+                lv: R.Tensor((10, 10), dtype="float32") = R.matmul(x2, x3)
                 lv1: R.Tensor((10, 10), dtype="float32") = R.add(x1, lv)
                 gv: R.Tuple(R.Tensor((10, 10), dtype="float32")) = (lv1,)
                 R.output(gv)
@@ -2008,7 +2011,7 @@ def test_sparse_addmm():
             x3: R.Tensor((10, 10), dtype="float32"),
         ) -> R.Tuple(R.Tensor((10, 10), dtype="float32")):
             with R.dataflow():
-                lv: R.Tensor((10, 10), dtype="float32") = R.matmul(x2, x3, out_dtype="float32")
+                lv: R.Tensor((10, 10), dtype="float32") = R.matmul(x2, x3)
                 lv1: R.Tensor((10, 10), dtype="float32") = R.multiply(lv, R.const(0.5, "float32"))
                 lv2: R.Tensor((10, 10), dtype="float32") = R.multiply(x1, R.const(0.8, "float32"))
                 lv3: R.Tensor((10, 10), dtype="float32") = R.add(lv2, lv1)
@@ -2338,9 +2341,7 @@ def test_baddbmm():
             inp_2: R.Tensor((4, 256, 512), dtype="float32"),
         ) -> R.Tuple(R.Tensor((4, 128, 512), dtype="float32")):
             with R.dataflow():
-                lv: R.Tensor((4, 128, 512), dtype="float32") = R.matmul(
-                    inp_1, inp_2, out_dtype="float32"
-                )
+                lv: R.Tensor((4, 128, 512), dtype="float32") = R.matmul(inp_1, inp_2)
                 lv1: R.Tensor((4, 128, 512), dtype="float32") = R.add(inp_0, lv)
                 gv: R.Tuple(R.Tensor((4, 128, 512), dtype="float32")) = (lv1,)
                 R.output(gv)
@@ -2359,9 +2360,7 @@ def test_baddbmm():
             inp_2: R.Tensor((4, 256, 512), dtype="float32"),
         ) -> R.Tuple(R.Tensor((4, 128, 512), dtype="float32")):
             with R.dataflow():
-                lv: R.Tensor((4, 128, 512), dtype="float32") = R.matmul(
-                    inp_1, inp_2, out_dtype="float32"
-                )
+                lv: R.Tensor((4, 128, 512), dtype="float32") = R.matmul(inp_1, inp_2)
                 lv1: R.Tensor((4, 128, 512), dtype="float32") = R.multiply(
                     lv, R.const(2, "float32")
                 )
@@ -2382,9 +2381,7 @@ def test_baddbmm():
             inp_2: R.Tensor((4, 256, 512), dtype="float32"),
         ) -> R.Tuple(R.Tensor((4, 128, 512), dtype="float32")):
             with R.dataflow():
-                lv: R.Tensor((4, 128, 512), dtype="float32") = R.matmul(
-                    inp_1, inp_2, out_dtype="float32"
-                )
+                lv: R.Tensor((4, 128, 512), dtype="float32") = R.matmul(inp_1, inp_2)
                 lv1: R.Tensor((4, 128, 512), dtype="float32") = R.multiply(
                     lv, R.const(2, "float32")
                 )
@@ -2440,9 +2437,7 @@ def test_bmm():
         ) -> R.Tuple(R.Tensor((4, 128, 512), dtype="float32")):
             # block 0
             with R.dataflow():
-                lv: R.Tensor((4, 128, 512), dtype="float32") = R.matmul(
-                    input_1, input_2, out_dtype="float32"
-                )
+                lv: R.Tensor((4, 128, 512), dtype="float32") = R.matmul(input_1, input_2)
                 gv: R.Tuple(R.Tensor((4, 128, 512), dtype="float32")) = (lv,)
                 R.output(gv)
             return gv
@@ -3580,7 +3575,7 @@ def test_linear():
             with R.dataflow():
                 lv: R.Tensor((30, 10), dtype="float32") = R.reshape(input_1, R.shape([30, 10]))
                 lv1: R.Tensor((10, 7), dtype="float32") = R.permute_dims(w1, axes=[1, 0])
-                lv2: R.Tensor((30, 7), dtype="float32") = R.matmul(lv, lv1, out_dtype="float32")
+                lv2: R.Tensor((30, 7), dtype="float32") = R.matmul(lv, lv1)
                 lv3: R.Tensor((30, 7), dtype="float32") = R.add(w2, lv2)
                 lv4: R.Tensor((1, 3, 10, 7), dtype="float32") = R.reshape(
                     lv3, R.shape([1, 3, 10, 7])
@@ -3608,7 +3603,7 @@ def test_linear():
             with R.dataflow():
                 lv: R.Tensor((10, 7), dtype="float32") = R.permute_dims(w1, axes=[1, 0])
                 lv1: R.Tensor((30, 10), dtype="float32") = R.reshape(input_1, R.shape([30, 10]))
-                lv2: R.Tensor((30, 7), dtype="float32") = R.matmul(lv1, lv, out_dtype="float32")
+                lv2: R.Tensor((30, 7), dtype="float32") = R.matmul(lv1, lv)
                 lv3: R.Tensor((1, 3, 10, 7), dtype="float32") = R.reshape(
                     lv2, R.shape([1, 3, 10, 7])
                 )
@@ -3629,6 +3624,47 @@ def test_linear():
     model = Dense2()
     binding = {"w1": model.linear.weight.detach().numpy()}
     verify_model(model, example_args, binding, expected2)
+
+
+@pytest.mark.skipif(not env.has_llvm(), reason="need llvm")
+def test_matmul_linear_float64():
+    class Matmul64(Module):
+        def forward(self, x):
+            return torch.matmul(x, x)
+
+    class Linear64(Module):
+        def __init__(self):
+            super().__init__()
+            self.linear = nn.Linear(3, 2, bias=True)
+            with torch.no_grad():
+                self.linear.weight.copy_(torch.arange(6, dtype=torch.float64).reshape(2, 3))
+                self.linear.bias.copy_(torch.tensor([1.0, 2.0], dtype=torch.float64))
+
+        def forward(self, x):
+            return self.linear(x)
+
+    class BMM64(Module):
+        def forward(self, x, y):
+            return torch.bmm(x, y)
+
+    class Addmm64(Module):
+        def forward(self, x, y, z):
+            return torch.addmm(x, y, z)
+
+    x = torch.tensor([[1.0, 2.0], [3.0, 4.0]], dtype=torch.float64)
+    verify_model_numerically(Matmul64(), (x,))
+
+    x_lin = torch.tensor([[1.0, 2.0, 3.0]], dtype=torch.float64)
+    verify_model_numerically(Linear64().double(), (x_lin,))
+
+    bmm_x = torch.randn(2, 3, 4, dtype=torch.float64)
+    bmm_y = torch.randn(2, 4, 5, dtype=torch.float64)
+    verify_model_numerically(BMM64(), (bmm_x, bmm_y))
+
+    add_x = torch.randn(3, 5, dtype=torch.float64)
+    add_y = torch.randn(3, 4, dtype=torch.float64)
+    add_z = torch.randn(4, 5, dtype=torch.float64)
+    verify_model_numerically(Addmm64(), (add_x, add_y, add_z))
 
 
 def test_maxpool1d():
@@ -8267,7 +8303,7 @@ def test_mm():
             b: R.Tensor((3, 4), dtype="float32"),
         ) -> R.Tuple(R.Tensor((2, 4), dtype="float32")):
             with R.dataflow():
-                lv: R.Tensor((2, 4), dtype="float32") = R.matmul(a, b, out_dtype="float32")
+                lv: R.Tensor((2, 4), dtype="float32") = R.matmul(a, b)
                 gv: R.Tuple(R.Tensor((2, 4), dtype="float32")) = (lv,)
                 R.output(gv)
             return gv
@@ -8298,9 +8334,7 @@ def test_sparse_mm():
                 lv: R.Tensor((3, 50), dtype="float32") = R.full(
                     R.shape([3, 50]), R.const(0.0, "float32"), dtype="float32"
                 )
-                lv1: R.Tensor((3, 50), dtype="float32") = R.matmul(
-                    sparse_input, dense_input, out_dtype="float32"
-                )
+                lv1: R.Tensor((3, 50), dtype="float32") = R.matmul(sparse_input, dense_input)
                 gv: R.Tuple(R.Tensor((3, 50), dtype="float32")) = (lv1,)
                 R.output(gv)
             return gv
