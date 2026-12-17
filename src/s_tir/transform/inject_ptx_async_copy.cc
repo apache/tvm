@@ -132,6 +132,12 @@ class PTXAsyncCopyInjector : public StmtExprMutator {
         auto src_offset = CopyOffset(load->indices[0]);
         auto dst_offset = CopyOffset(store->indices[0], /*allow_broadcast=*/true);
         if (src_offset.has_value() && dst_offset.has_value()) {
+          // Splitting a copy must not repeat evaluation of an impure expression.
+          auto can_split = [&]() {
+            return SideEffect(src_offset.value()) == CallEffectKind::kPure &&
+                   SideEffect(dst_offset.value()) == CallEffectKind::kPure &&
+                   (!predicated || SideEffect(predicate_value.value()) == CallEffectKind::kPure);
+          };
           // Both addresses must be naturally aligned for the entire transaction. Padding
           // shared rows can reduce their alignment even when the allocation is aligned.
           // Both offsets are still in source elements, before applying index_factor.
@@ -141,13 +147,7 @@ class PTXAsyncCopyInjector : public StmtExprMutator {
                 !IsAligned(src_offset.value(), lanes) || !IsAligned(dst_offset.value(), lanes)) {
               continue;
             }
-            // Do not duplicate expressions with side effects when splitting a copy.
-            if (width < bytes &&
-                (SideEffect(src_offset.value()) != CallEffectKind::kPure ||
-                 SideEffect(dst_offset.value()) != CallEffectKind::kPure ||
-                 (predicated && SideEffect(predicate_value.value()) != CallEffectKind::kPure))) {
-              break;
-            }
+            if (width < bytes && !can_split()) break;
             static const Op ptx_cp_async_op = Op::Get("tirx.s_tir.cp_async_raw");
             ffi::Array<Stmt> copies;
             for (int i = 0; i < indices_lanes; i += lanes) {
@@ -161,6 +161,21 @@ class PTXAsyncCopyInjector : public StmtExprMutator {
             }
             if (copies.size() == 1) return copies[0];
             return SeqStmt(copies);
+          }
+          // A sub-four-byte alignment also rules out the original wide CUDA store.
+          // Fall back to scalar accesses for plain, contiguous, same-type copies.
+          if (indices_lanes > 1 && src.dtype() == dst.dtype() && src.dtype().IsScalar() &&
+              src.ty()->data_alignment % elem_bytes == 0 &&
+              dst.ty()->data_alignment % elem_bytes == 0 && can_split()) {
+            PrimVar lane("lane");
+            PrimExpr src_index = src_offset.value() + prim::cast(lane, src_offset.value().ty());
+            PrimExpr dst_index = dst_offset.value() + prim::cast(lane, dst_offset.value().ty());
+            PrimExpr value = TensorLoad(src, {src_index});
+            if (predicated) {
+              value = if_then_else(predicate_value.value(), value, prim::MakeConst(src.dtype(), 0));
+            }
+            return For(lane, 0, indices_lanes, 1, ForKind::kDefault,
+                       SeqStmt(TensorStore(dst, {dst_index}, value)));
           }
         }
       }

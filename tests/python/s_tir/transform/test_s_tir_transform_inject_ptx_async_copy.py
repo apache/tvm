@@ -158,7 +158,31 @@ def test_inject_async_copy_no_aligned_width():
         @Ts.function
         def main(A: T.Tensor((16,), "float16")):
             shared = T.alloc_tensor(ty_args=[T.Tensor((16,), "float16", scope="shared")])
-            shared[T.Ramp(1, 1, 8)] = A[T.Ramp(0, 1, 8)]
+            for lane in range(8):
+                shared[1 + lane] = A[lane]
+
+    after = tvm.s_tir.transform.InjectPTXAsyncCopy()(Before)
+    tvm_tirx.ir.assert_structural_equal(after, Expected)
+
+
+def test_inject_async_copy_scalar_predicated():
+    @I.ir_module
+    class Before:
+        @Ts.function
+        def main(A: T.Tensor((16,), "float16"), pred: T.bool):
+            shared = T.alloc_tensor(ty_args=[T.Tensor((16,), "float16", scope="shared")])
+            with Ts.async_copy_scope():
+                shared[T.Ramp(0, 1, 8)] = T.if_then_else(
+                    pred, A[T.Ramp(1, 1, 8)], T.Broadcast(T.float16(0), 8)
+                )
+
+    @I.ir_module
+    class Expected:
+        @Ts.function
+        def main(A: T.Tensor((16,), "float16"), pred: T.bool):
+            shared = T.alloc_tensor(ty_args=[T.Tensor((16,), "float16", scope="shared")])
+            for lane in range(8):
+                shared[lane] = T.if_then_else(pred, A[1 + lane], T.float16(0))
 
     after = tvm.s_tir.transform.InjectPTXAsyncCopy()(Before)
     tvm_tirx.ir.assert_structural_equal(after, Expected)
