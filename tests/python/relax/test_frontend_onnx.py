@@ -12391,19 +12391,23 @@ def test_empty_optional_graph_output_raises():
         from_onnx(model, opset=18, keep_params_in_input=True)
 
 
-def test_optional_has_element_requires_one_input():
+@pytest.mark.parametrize("opset", [15, 18])
+def test_optional_has_element_without_input(opset):
     has_element_node = helper.make_node("OptionalHasElement", [], ["output"])
     graph = helper.make_graph(
         [has_element_node],
-        "test_optional_has_element_requires_one_input",
+        "test_optional_has_element_without_input",
         inputs=[],
         outputs=[helper.make_tensor_value_info("output", TensorProto.BOOL, [])],
     )
-    model = helper.make_model(graph, producer_name="test_optional_has_element_requires_one_input")
-    model.opset_import[0].version = 18
+    model = helper.make_model(graph, producer_name="test_optional_has_element_without_input")
+    model.opset_import[0].version = opset
 
-    with pytest.raises(ValueError, match="expects one input"):
-        from_onnx(model, opset=18, keep_params_in_input=True)
+    if opset == 15:
+        with pytest.raises(ValueError, match="expects one input"):
+            from_onnx(model, opset=opset, keep_params_in_input=True)
+    else:
+        check_correctness(model, opset=opset, check_dtypes=True)
 
 
 def test_optional_get_element_empty_raises():
