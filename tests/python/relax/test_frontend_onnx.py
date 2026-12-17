@@ -10763,6 +10763,10 @@ def test_pool():
         ([1, 1, 32, 32, 32], "SAME_LOWER", [3, 3, 4], [2, 2, 2], None),
         ([1, 1, 32, 32, 32], "VALID", [3, 3, 5], [2, 2, 3], None),
         ([1, 1, 32, 32, 32], "SAME_UPPER", [3, 3, 5], [1, 1, 1], None),
+        ([1, 1, 5], "SAME_LOWER", [4], [2], None),
+        ([1, 1, 5, 7], "SAME_LOWER", [4, 3], [2, 2], None),
+        ([1, 1, 5, 7, 6], "SAME_LOWER", [3, 2, 4], [2, 3, 2], None),
+        ([1, 1, 5, 7], "SAME_UPPER", [4, 3], [2, 2], None),
     ]
 
     for pool_name in ["MaxPool", "AveragePool", "LpPool"]:
@@ -10776,6 +10780,41 @@ def test_pool():
                 pads,
                 make_expected(pool_name, shape, auto_pad, kernel_shape, strides, pads),
             )
+
+
+@pytest.mark.parametrize(
+    "shape, kernel_shape, strides",
+    [
+        ([1, 1, 1, 5], [1, 3], [1, 2]),
+        ([1, 1, 5, 7], [4, 3], [2, 2]),
+        ([1, 2, 5, 7, 6], [3, 2, 4], [2, 3, 2]),
+    ],
+)
+def test_max_pool_same_lower_nondivisible(shape, kernel_shape, strides):
+    output_shape = list(shape)
+    for axis in range(len(kernel_shape)):
+        output_shape[2 + axis] = (shape[2 + axis] + strides[axis] - 1) // strides[axis]
+
+    node = helper.make_node(
+        "MaxPool",
+        ["x"],
+        ["y"],
+        kernel_shape=kernel_shape,
+        strides=strides,
+        auto_pad="SAME_LOWER",
+    )
+    graph = helper.make_graph(
+        [node],
+        "max_pool_same_lower_nondivisible_test",
+        inputs=[helper.make_tensor_value_info("x", TensorProto.FLOAT, shape)],
+        outputs=[helper.make_tensor_value_info("y", TensorProto.FLOAT, output_shape)],
+    )
+    model = helper.make_model(
+        graph,
+        producer_name="max_pool_same_lower_nondivisible_test",
+        opset_imports=[helper.make_opsetid("", 14)],
+    )
+    check_correctness(model, opset=14)
 
 
 @pytest.mark.parametrize("p", [1, 3])

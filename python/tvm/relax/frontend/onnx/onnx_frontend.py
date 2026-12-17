@@ -4734,12 +4734,7 @@ class Pool(OnnxOpConverter):
                 output_spatial_shape = [0 for _ in input_spatial_shape]
 
                 for i, _ in enumerate(input_spatial_shape):
-                    if auto_pad == "SAME_UPPER":
-                        output_spatial_shape[i] = int(_np.ceil(input_spatial_shape[i] / strides[i]))
-                    else:
-                        output_spatial_shape[i] = int(
-                            _np.floor(input_spatial_shape[i] / strides[i])
-                        )
+                    output_spatial_shape[i] = int(_np.ceil(input_spatial_shape[i] / strides[i]))
                     pad_i = (
                         (output_spatial_shape[i] - 1) * strides[i]
                         + ((kernel_shape[i] - 1) * dilations[i] + 1)
