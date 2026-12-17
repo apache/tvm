@@ -32,15 +32,15 @@ from tvm_tirx.script import tirx as T
 from tvm_tirx.testing import env
 
 
-def count_cp_async(stmt):
-    num_alloc = [0]
+def cp_async_widths(stmt):
+    widths = []
 
     def verify(n):
         if isinstance(n, tvm_tirx.ir.Call) and n.op.name == "tirx.s_tir.cp_async_raw":
-            num_alloc[0] += 1
+            widths.append(int(n.args[4]))
 
     tvm_ffi.structural_walk(stmt, verify)
-    return num_alloc[0]
+    return widths
 
 
 def generate_global_to_shared_vectorized_copy(dtype, vector_size):
@@ -124,6 +124,69 @@ def ptx_global_to_shared_dyn_copy_fp16x8(
                 C[tx, i] = A_shared[tx, i] + B_shared[tx, i]
 
 
+@pytest.mark.parametrize(
+    "src_stride, dst_stride, width",
+    [(16, 16, 16), (16, 17, 4), (16, 18, 8), (18, 16, 8), (16, 20, 16)],
+)
+def test_inject_async_copy_requires_aligned_rows(src_stride, dst_stride, width):
+    # A padded row can start off a 16-byte boundary even if both allocations are aligned.
+    @I.ir_module
+    class Before:
+        @Ts.function
+        def main(A: T.Tensor((80,), "float32")):
+            tx = T.launch_thread("threadIdx.x", 4)
+            shared = T.alloc_tensor(ty_args=[T.Tensor((80,), "float32", scope="shared")])
+            with Ts.async_copy_scope():
+                shared[T.Ramp(tx * dst_stride, 1, 4)] = A[T.Ramp(tx * src_stride, 1, 4)]
+
+    mod = tvm.s_tir.transform.InjectPTXAsyncCopy()(Before)
+    assert cp_async_widths(mod["main"].body) == [width] * (16 // width)
+
+
+def test_inject_async_copy_no_aligned_width():
+    # A one-half offset cannot satisfy even the minimum four-byte cp.async alignment.
+    @I.ir_module
+    class Before:
+        @Ts.function
+        def main(A: T.Tensor((16,), "float16")):
+            shared = T.alloc_tensor(ty_args=[T.Tensor((16,), "float16", scope="shared")])
+            with Ts.async_copy_scope():
+                shared[T.Ramp(1, 1, 8)] = A[T.Ramp(0, 1, 8)]
+
+    @I.ir_module
+    class Expected:
+        @Ts.function
+        def main(A: T.Tensor((16,), "float16")):
+            shared = T.alloc_tensor(ty_args=[T.Tensor((16,), "float16", scope="shared")])
+            shared[T.Ramp(1, 1, 8)] = A[T.Ramp(0, 1, 8)]
+
+    after = tvm.s_tir.transform.InjectPTXAsyncCopy()(Before)
+    tvm_tirx.ir.assert_structural_equal(after, Expected)
+
+
+def test_inject_async_copy_split_predicated():
+    @I.ir_module
+    class Before:
+        @Ts.function
+        def main(A: T.Tensor((16,), "float32", align=8), pred: T.bool):
+            shared = T.alloc_tensor(ty_args=[T.Tensor((16,), "float32", scope="shared")])
+            with Ts.async_copy_scope():
+                shared[T.Ramp(4, 1, 4)] = T.if_then_else(
+                    pred, A[T.Ramp(0, 1, 4)], T.Broadcast(T.float32(0), 4)
+                )
+
+    @I.ir_module
+    class Expected:
+        @Ts.function
+        def main(A: T.Tensor((16,), "float32", align=8), pred: T.bool):
+            shared = T.alloc_tensor(ty_args=[T.Tensor((16,), "float32", scope="shared")])
+            T.s_tir.cp_async_raw(shared.data, 4, A.data, 0, 8, pred, ty="float32")
+            T.s_tir.cp_async_raw(shared.data, 6, A.data, 2, 8, pred, ty="float32")
+
+    after = tvm.s_tir.transform.InjectPTXAsyncCopy()(Before)
+    tvm_tirx.ir.assert_structural_equal(after, Expected)
+
+
 @pytest.mark.gpu
 @pytest.mark.skipif(not env.has_cuda(), reason="need cuda")
 def test_inject_async_copy():
@@ -141,7 +204,7 @@ def test_inject_async_copy():
             mod = tvm_tirx.tirx.transform.VectorizeLoop()(mod)
         mod = tvm.s_tir.transform.InjectPTXAsyncCopy()(mod)
 
-        assert count_cp_async(mod["main"].body) == 1
+        assert len(cp_async_widths(mod["main"].body)) == 1
 
         if not tvm.s_tir.testing.is_ampere_or_newer():
             continue
@@ -175,7 +238,7 @@ def test_inject_async_copy_shared_dyn():
     mod = tvm.s_tir.transform.MergeSharedMemoryAllocations()(mod)
     mod = tvm.s_tir.transform.InjectPTXAsyncCopy()(mod)
 
-    assert count_cp_async(mod["main"].body) == 2
+    assert len(cp_async_widths(mod["main"].body)) == 2
 
     if not tvm.s_tir.testing.is_ampere_or_newer():
         return
