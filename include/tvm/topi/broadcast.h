@@ -325,7 +325,11 @@ TOPI_DEFINE_BCAST_OP(floor_mod, {
   if (a_ty.MatchesCode(DLDataTypeCode::kDLInt, DLDataTypeCode::kDLUInt)) {
     return floormod(a, b);
   } else {
-    return a - floor_divide(a, b) * b;
+    // Correct the sign of fmod(a, b) as numpy does: a - floor(a / b) * b is
+    // NaN for an infinite b (0 * inf) and loses precision when a / b is large.
+    PrimExpr r = truncmod(a, b);
+    PrimExpr zero = prim::MakeConst(a_ty, 0);
+    return PrimExpr(prim::Select(r != zero && ((r < zero) != (b < zero)), r + b, r));
   }
 });
 

@@ -805,6 +805,27 @@ def test_mod_constant_fold_negative_operands(fmod, dtype, a_vals, b_vals):
     check_correctness(model)
 
 
+def test_mod_float_floor_mod_infinite_divisor():
+    """Float Mod with fmod=0 is a floor mod (sign follows the divisor). A finite
+    dividend over an infinite divisor must not become NaN. onnxruntime has no
+    float kernel for fmod=0, so numpy.mod is the reference."""
+    a = np.array([0.0, 1.0, -1.0, 1.0, -1.0, 5.5, -5.5, 5.5, -0.0], dtype="float32")
+    b = np.array([np.inf, np.inf, -np.inf, -np.inf, np.inf, 3.0, 3.0, -3.0, 2.0], dtype="float32")
+    mod_node = helper.make_node("Mod", ["a", "b"], ["c"], fmod=0)
+    graph = helper.make_graph(
+        [mod_node],
+        "mod_float_floor_mod_test",
+        inputs=[
+            helper.make_tensor_value_info("a", TensorProto.FLOAT, [9]),
+            helper.make_tensor_value_info("b", TensorProto.FLOAT, [9]),
+        ],
+        outputs=[helper.make_tensor_value_info("c", TensorProto.FLOAT, [9])],
+    )
+    model = helper.make_model(graph, producer_name="mod_float_floor_mod_test")
+    tvm_out = run_in_tvm(model, inputs={"a": a, "b": b})
+    np.testing.assert_array_equal(tvm_out.numpy(), np.mod(a, b))
+
+
 SHAPE_PARAMS = [
     ([[32, 32], [32, 32]], [32, 32]),
     ([[32, 1], [1, 2]], [32, 2]),
