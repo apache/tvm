@@ -16,6 +16,10 @@
 # under the License.
 # ruff: noqa: E501, F841
 
+import numpy as np
+import pytest
+
+import tvm
 import tvm_tirx
 import tvm_tirx.testing
 from tvm import relax
@@ -601,6 +605,29 @@ def test_reshape_scalar():
     mod = relax.transform.LegalizeOps()(mod)
     rewritten = relax.transform.RewriteDataflowReshape()(mod)
     tvm_tirx.ir.assert_structural_equal(rewritten, Expected)
+
+
+@pytest.mark.skipif(not tvm_tirx.runtime.enabled("llvm"), reason="LLVM is required")
+def test_rewrite_reshape_with_zero_extent():
+    image = relax.Var("image", relax.TensorType((2, 2, 3, 2), "float32"))
+    grid = relax.Var("grid", relax.TensorType((2, 3, 0, 2), "float32"))
+    builder = relax.BlockBuilder()
+    with builder.function("main", [image, grid]):
+        with builder.dataflow():
+            coords = builder.emit(relax.op.permute_dims(grid, [0, 3, 1, 2]))
+            output = builder.emit_output(
+                relax.op.image.grid_sample(image, coords, align_corners=True, padding_mode="border")
+            )
+        builder.emit_func_output(output)
+
+    executable = tvm.compile(builder.get(), target="llvm")
+    vm = relax.VirtualMachine(executable, tvm_tirx.cpu())
+    result = vm["main"](
+        tvm_tirx.runtime.tensor(np.zeros((2, 2, 3, 2), dtype="float32")),
+        tvm_tirx.runtime.tensor(np.empty((2, 3, 0, 2), dtype="float32")),
+    )
+    assert result.shape == (2, 2, 3, 0)
+    assert str(result.dtype) == "float32"
 
 
 def test_rewrite_static_reshape():
