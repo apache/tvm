@@ -1819,6 +1819,111 @@ def test_cast_nan_inf_to_int8():
     np.testing.assert_array_equal(out_np, expected)
 
 
+@pytest.mark.parametrize("round_mode", [None, "up", "nearest", "down"])
+@pytest.mark.parametrize("saturate", [1, 0])
+@pytest.mark.parametrize("src_type", [TensorProto.FLOAT, TensorProto.DOUBLE, TensorProto.FLOAT16])
+def test_cast_float8e8m0_round_mode(round_mode, saturate, src_type):
+    if not hasattr(TensorProto, "FLOAT8E8M0") or onnx.defs.onnx_opset_version() < 24:
+        pytest.skip("ONNX opset 24 / FLOAT8E8M0 not available")
+    from onnx.reference import ReferenceEvaluator
+
+    if src_type == TensorProto.FLOAT:
+        vals = np.array(
+            [
+                1.1,
+                2.0,
+                0.3,
+                0.0,
+                -0.0,
+                -1.5,
+                1.5,
+                1.4999999,
+                1.9,
+                np.ldexp(1.0, -127),
+                np.ldexp(1.25, -127),
+                np.ldexp(1.5, -127),
+                np.ldexp(1.75, -127),
+                np.ldexp(1.0, -128),
+                np.ldexp(1.0, -149),
+                np.ldexp(1.0, 127),
+                np.ldexp(1.5, 127),
+                np.finfo(np.float32).max,
+                np.inf,
+                -np.inf,
+                np.nan,
+            ],
+            dtype=np.float32,
+        )
+    elif src_type == TensorProto.DOUBLE:
+        vals = np.array(
+            [
+                1.1,
+                2.0,
+                0.3,
+                0.0,
+                -1.5,
+                1.5,
+                np.ldexp(1.0, -127),
+                np.ldexp(1.25, -127),
+                np.ldexp(1.5, -127),
+                np.ldexp(1.0, -128),
+                np.ldexp(1.0, 127),
+                np.ldexp(1.0, 127) + 1.0,
+                np.ldexp(1.0, 128),
+                np.inf,
+                -np.inf,
+                np.nan,
+            ],
+            dtype=np.float64,
+        )
+    else:
+        vals = np.array(
+            [1.1, 2.0, 0.3, 0.0, -1.5, 1.5, 1.9, np.inf, -np.inf, np.nan], dtype=np.float16
+        )
+
+    attrs = {"to": TensorProto.FLOAT8E8M0, "saturate": saturate}
+    if round_mode is not None:
+        attrs["round_mode"] = round_mode
+    node = helper.make_node("Cast", inputs=["x"], outputs=["y"], **attrs)
+    graph = helper.make_graph(
+        [node],
+        "cast_e8m0_test",
+        inputs=[helper.make_tensor_value_info("x", src_type, list(vals.shape))],
+        outputs=[helper.make_tensor_value_info("y", TensorProto.FLOAT8E8M0, list(vals.shape))],
+    )
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 24)])
+    onnx.checker.check_model(model)
+
+    ref_out = ReferenceEvaluator(model).run(None, {"x": vals})[0]
+    tvm_out = run_in_tvm(model, inputs={"x": vals}, opset=24).numpy()
+    np.testing.assert_array_equal(tvm_out.view(np.uint8), ref_out.view(np.uint8))
+
+
+def test_castlike_float8e8m0_round_mode():
+    if not hasattr(TensorProto, "FLOAT8E8M0") or onnx.defs.onnx_opset_version() < 24:
+        pytest.skip("ONNX opset 24 / FLOAT8E8M0 not available")
+    import ml_dtypes
+
+    vals = np.array([1.1, 2.0, 0.3, 1.9], dtype=np.float32)
+    target = np.array([1.0], dtype=ml_dtypes.float8_e8m0fnu)
+    for round_mode in ("up", "nearest", "down"):
+        node = helper.make_node("CastLike", inputs=["x", "t"], outputs=["y"], round_mode=round_mode)
+        graph = helper.make_graph(
+            [node],
+            f"castlike_e8m0_{round_mode}",
+            inputs=[
+                helper.make_tensor_value_info("x", TensorProto.FLOAT, list(vals.shape)),
+                helper.make_tensor_value_info("t", TensorProto.FLOAT8E8M0, list(target.shape)),
+            ],
+            outputs=[helper.make_tensor_value_info("y", TensorProto.FLOAT8E8M0, list(vals.shape))],
+        )
+        model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 24)])
+        onnx.checker.check_model(model)
+        ref_out = onnx.numpy_helper.to_float8e8m0(vals, saturate=True, round_mode=round_mode)
+        tvm_out = run_in_tvm(model, inputs={"x": vals, "t": target}, opset=24).numpy()
+        np.testing.assert_array_equal(tvm_out.view(np.uint8), ref_out.view(np.uint8))
+
+
 def test_castlike_ir():
     castlike_node = helper.make_node("CastLike", ["a", "b"], ["c"])
     graph = helper.make_graph(
