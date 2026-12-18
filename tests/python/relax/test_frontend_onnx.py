@@ -10210,239 +10210,187 @@ def test_resize_5d_emits_relax_resize3d():
     assert seen_resize3d
 
 
+def _make_resize_scales_model(in_shape, scales, dynamic_roi=False, **attrs):
+    """Build a Resize model driven by constant `scales` (output = floor(in * scales)).
+
+    With `dynamic_roi`, the ROI is a graph input rather than an initializer, which makes
+    the importer lower through the TOPI dynamic-ROI path.
+    """
+    inputs = [helper.make_tensor_value_info("X", TensorProto.FLOAT, in_shape)]
+    if dynamic_roi:
+        inputs.append(helper.make_tensor_value_info("roi", TensorProto.FLOAT, [2 * len(in_shape)]))
+    node = helper.make_node("Resize", ["X", "roi" if dynamic_roi else "", "scales"], ["Y"], **attrs)
+    out_shape = [int(d * s) for d, s in zip(in_shape, scales)]
+    graph = helper.make_graph(
+        [node],
+        "resize_scales",
+        inputs=inputs,
+        initializer=[helper.make_tensor("scales", TensorProto.FLOAT, [len(scales)], scales)],
+        outputs=[helper.make_tensor_value_info("Y", TensorProto.FLOAT, out_shape)],
+    )
+    return helper.make_model(graph, producer_name="resize_scales")
+
+
+def _resize_op_names_with_scales(in_shape, scales):
+    """Import a Resize driven by constant `scales` and return the set of emitted op names."""
+    model = _make_resize_scales_model(
+        in_shape,
+        scales,
+        mode="nearest",
+        coordinate_transformation_mode="asymmetric",
+        nearest_mode="floor",
+    )
+    tvm_model = from_onnx(model, opset=18, keep_params_in_input=True)
+
+    names = set()
+
+    def _visit(expr):
+        if isinstance(expr, relax.Call) and isinstance(expr.op, tvm_tirx.ir.Op):
+            names.add(expr.op.name)
+
+    relax.analysis.post_order_visit(tvm_model["main"].body, _visit)
+    return names
+
+
 @pytest.mark.parametrize(
-    "coord_mode, method",
+    "in_shape,scales,relax_op",
     [
-        ("half_pixel", "nearest"),
-        ("pytorch_half_pixel", "nearest"),
-        ("asymmetric", "nearest"),
-        ("half_pixel", "linear"),
+        ([1, 1, 3, 3], [1.0, 1.0, 2.0, 2.0], "relax.image.resize2d"),
+        ([1, 1, 3, 4, 5], [1.0, 1.0, 2.0, 2.0, 2.0], "relax.image.resize3d"),
     ],
 )
-def test_resize_noninteger_scales_2d(coord_mode, method):
-    """Non-integer scales must use the original scale in coordinate transformation.
+def test_resize_integer_scales_keep_relax_op(in_shape, scales, relax_op):
+    """Scales equal to out/in are exact already, so the Relax image op must be kept."""
+    names = _resize_op_names_with_scales(in_shape, scales)
+    assert relax_op in names
+    assert "relax.call_tir" not in names
 
-    floor(3 * 2.5) = 7, so the recomputed ratio 3/7 = 0.4286 differs from 1/2.5 = 0.4,
+
+@pytest.mark.parametrize(
+    "in_shape,scales",
+    [
+        ([1, 1, 3, 3], [1.0, 1.0, 2.5, 2.5]),
+        ([1, 1, 3, 4, 5], [1.0, 1.0, 1.5, 2.5, 3.5]),
+        # Close to, but not exactly, the integer ratio 2: the scale must not be dropped.
+        ([1, 1, 1000, 1000], [1.0, 1.0, 2.0000019, 2.0000019]),
+    ],
+)
+def test_resize_noninteger_scales_use_topi(in_shape, scales):
+    """Scales that differ from out/in must take the TOPI path to keep the exact scale."""
+    names = _resize_op_names_with_scales(in_shape, scales)
+    assert "relax.call_tir" in names
+    assert not any(n.startswith("relax.image.resize") for n in names)
+
+
+@pytest.mark.parametrize(
+    "spatial,scale,coord_mode,method,nearest_mode",
+    [
+        (3, 2.5, "half_pixel", "nearest", "round_prefer_floor"),
+        (3, 2.5, "pytorch_half_pixel", "nearest", "round_prefer_floor"),
+        (3, 2.5, "asymmetric", "nearest", "round_prefer_floor"),
+        (3, 2.5, "half_pixel", "linear", None),
+        # The size ratio (4/2 = 2.0) is a whole number but disagrees with the real scale
+        # (2.4), so the integer-division fast path must not be used: it would give a
+        # different (wrong) pixel mapping.
+        (2, 2.4, "asymmetric", "nearest", "floor"),
+    ],
+)
+def test_resize_noninteger_scales_2d(spatial, scale, coord_mode, method, nearest_mode):
+    """Non-integer scales must use the original scale in coordinate transformation
+
+    E.g. floor(3 * 2.5) = 7, so the recomputed ratio 3/7 ≈ 0.4286 differs from 1/2.5 = 0.4,
     causing wrong pixel mapping at boundary positions before the fix.
     """
-    nearest_mode_kwargs = {}
-    if method == "nearest":
-        nearest_mode_kwargs["nearest_mode"] = "round_prefer_floor"
-    resize_node = helper.make_node(
-        "Resize",
-        ["X", "", "scales"],
-        ["Y"],
+    attrs = {"nearest_mode": nearest_mode} if nearest_mode else {}
+    model = _make_resize_scales_model(
+        [1, 1, spatial, spatial],
+        [1.0, 1.0, scale, scale],
         mode=method,
         coordinate_transformation_mode=coord_mode,
-        **nearest_mode_kwargs,
+        **attrs,
     )
-    graph = helper.make_graph(
-        [resize_node],
-        "resize_noninteger_2d",
-        inputs=[helper.make_tensor_value_info("X", TensorProto.FLOAT, [1, 1, 3, 3])],
-        initializer=[helper.make_tensor("scales", TensorProto.FLOAT, [4], [1.0, 1.0, 2.5, 2.5])],
-        outputs=[helper.make_tensor_value_info("Y", TensorProto.FLOAT, [1, 1, 7, 7])],
-    )
-    check_correctness(helper.make_model(graph), opset=18)
-
-
-def test_resize_noninteger_scales_1d():
-    resize_node = helper.make_node(
-        "Resize",
-        ["X", "", "scales"],
-        ["Y"],
-        mode="nearest",
-        coordinate_transformation_mode="half_pixel",
-        nearest_mode="round_prefer_floor",
-    )
-    graph = helper.make_graph(
-        [resize_node],
-        "resize_noninteger_1d",
-        inputs=[helper.make_tensor_value_info("X", TensorProto.FLOAT, [1, 1, 5])],
-        initializer=[helper.make_tensor("scales", TensorProto.FLOAT, [3], [1.0, 1.0, 1.5])],
-        outputs=[helper.make_tensor_value_info("Y", TensorProto.FLOAT, [1, 1, 7])],
-    )
-    check_correctness(helper.make_model(graph), opset=18)
-
-
-def test_resize_noninteger_scales_3d():
-    resize_node = helper.make_node(
-        "Resize",
-        ["X", "", "scales"],
-        ["Y"],
-        mode="nearest",
-        coordinate_transformation_mode="asymmetric",
-        nearest_mode="floor",
-    )
-    graph = helper.make_graph(
-        [resize_node],
-        "resize_noninteger_3d",
-        inputs=[helper.make_tensor_value_info("X", TensorProto.FLOAT, [1, 1, 3, 3, 3])],
-        initializer=[
-            helper.make_tensor("scales", TensorProto.FLOAT, [5], [1.0, 1.0, 1.5, 1.5, 1.5])
-        ],
-        outputs=[helper.make_tensor_value_info("Y", TensorProto.FLOAT, [1, 1, 4, 4, 4])],
-    )
-    check_correctness(helper.make_model(graph), opset=18)
-
-
-def test_resize_dynamic_roi_noninteger_scales_1d():
-    resize_node = helper.make_node(
-        "Resize",
-        ["X", "roi", "scales"],
-        ["Y"],
-        mode="linear",
-        coordinate_transformation_mode="half_pixel",
-    )
-    graph = helper.make_graph(
-        [resize_node],
-        "resize_dynamic_roi_noninteger_1d",
-        inputs=[
-            helper.make_tensor_value_info("X", TensorProto.FLOAT, [1, 1, 3]),
-            helper.make_tensor_value_info("roi", TensorProto.FLOAT, [6]),
-        ],
-        initializer=[helper.make_tensor("scales", TensorProto.FLOAT, [3], [1.0, 1.0, 2.5])],
-        outputs=[helper.make_tensor_value_info("Y", TensorProto.FLOAT, [1, 1, 7])],
-    )
-    check_correctness(helper.make_model(graph), opset=18)
-
-
-def test_resize_dynamic_roi_noninteger_scales_2d():
-    resize_node = helper.make_node(
-        "Resize",
-        ["X", "roi", "scales"],
-        ["Y"],
-        mode="linear",
-        coordinate_transformation_mode="half_pixel",
-    )
-    graph = helper.make_graph(
-        [resize_node],
-        "resize_dynamic_roi_noninteger_2d",
-        inputs=[
-            helper.make_tensor_value_info("X", TensorProto.FLOAT, [1, 1, 3, 3]),
-            helper.make_tensor_value_info("roi", TensorProto.FLOAT, [8]),
-        ],
-        initializer=[helper.make_tensor("scales", TensorProto.FLOAT, [4], [1.0, 1.0, 2.5, 2.5])],
-        outputs=[helper.make_tensor_value_info("Y", TensorProto.FLOAT, [1, 1, 7, 7])],
-    )
-    check_correctness(helper.make_model(graph), opset=18)
-
-
-def test_resize_dynamic_roi_noninteger_scales_3d_anisotropic():
-    resize_node = helper.make_node(
-        "Resize",
-        ["X", "roi", "scales"],
-        ["Y"],
-        mode="linear",
-        coordinate_transformation_mode="asymmetric",
-    )
-    graph = helper.make_graph(
-        [resize_node],
-        "resize_dynamic_roi_noninteger_3d_anisotropic",
-        inputs=[
-            helper.make_tensor_value_info("X", TensorProto.FLOAT, [1, 1, 3, 5, 7]),
-            helper.make_tensor_value_info("roi", TensorProto.FLOAT, [10]),
-        ],
-        initializer=[
-            helper.make_tensor("scales", TensorProto.FLOAT, [5], [1.0, 1.0, 1.5, 2.5, 3.5])
-        ],
-        outputs=[helper.make_tensor_value_info("Y", TensorProto.FLOAT, [1, 1, 4, 12, 24])],
-    )
-    check_correctness(helper.make_model(graph), opset=18)
-
-
-def test_resize_asymmetric_nearest_noninteger_scales_2d():
-    """asymmetric + nearest_neighbor + floor must honor a non-integer scale override.
-
-    Input 2x2, scale 2.4 -> output 4x4. The size-derived ratio (4/2 = 2.0) is a whole
-    number, but it disagrees with the actual scale, so the integer-division fast path
-    must not be used here -- it would give a different (wrong) pixel mapping.
-    """
-    resize_node = helper.make_node(
-        "Resize",
-        ["X", "", "scales"],
-        ["Y"],
-        mode="nearest",
-        coordinate_transformation_mode="asymmetric",
-        nearest_mode="floor",
-    )
-    graph = helper.make_graph(
-        [resize_node],
-        "resize_asymmetric_nearest_noninteger_scales_2d",
-        inputs=[helper.make_tensor_value_info("X", TensorProto.FLOAT, [1, 1, 2, 2])],
-        initializer=[helper.make_tensor("scales", TensorProto.FLOAT, [4], [1.0, 1.0, 2.4, 2.4])],
-        outputs=[helper.make_tensor_value_info("Y", TensorProto.FLOAT, [1, 1, 4, 4])],
-    )
-    check_correctness(helper.make_model(graph), opset=18)
-
-
-def test_resize_asymmetric_nearest_integer_scales_baseline():
-    """Baseline: asymmetric+nearest+floor with an integer scale should work correctly.
-
-    Which code path handles this (fast integer division vs. floating-point fallback)
-    is covered separately by the TOPI-level tests below; this only checks the result.
-    """
-    resize_node = helper.make_node(
-        "Resize",
-        ["X", "", "scales"],
-        ["Y"],
-        mode="nearest",
-        coordinate_transformation_mode="asymmetric",
-        nearest_mode="floor",
-    )
-    graph = helper.make_graph(
-        [resize_node],
-        "resize_asymmetric_nearest_integer_scales_2d",
-        inputs=[helper.make_tensor_value_info("X", TensorProto.FLOAT, [1, 1, 2, 2])],
-        initializer=[helper.make_tensor("scales", TensorProto.FLOAT, [4], [1.0, 1.0, 2.0, 2.0])],
-        outputs=[helper.make_tensor_value_info("Y", TensorProto.FLOAT, [1, 1, 4, 4])],
-    )
-    check_correctness(helper.make_model(graph), opset=18)
+    check_correctness(model, opset=18)
 
 
 @pytest.mark.parametrize(
-    "input_shape,scales,output_shape",
+    "in_shape,scales,coord_mode",
     [
-        ([1, 1, 4, 4], [1.0, 1.0, 2.0, 2.0], [1, 1, 8, 8]),
-        ([1, 1, 3, 3], [1.0, 1.0, 3.0, 3.0], [1, 1, 9, 9]),
+        pytest.param([1, 1, 5], [1.0, 1.0, 1.5], "half_pixel", id="1d"),
+        pytest.param([1, 1, 3, 3, 3], [1.0, 1.0, 1.5, 1.5, 1.5], "asymmetric", id="3d"),
     ],
 )
-def test_resize_integer_scales_regression(input_shape, scales, output_shape):
-    resize_node = helper.make_node(
-        "Resize",
-        ["X", "", "scales"],
-        ["Y"],
+def test_resize_noninteger_scales_1d_3d(in_shape, scales, coord_mode):
+    """Non-integer scale on resize1d / resize3d uses the original scale in coordinate mapping."""
+    model = _make_resize_scales_model(
+        in_shape,
+        scales,
         mode="nearest",
-        coordinate_transformation_mode="half_pixel",
-        nearest_mode="round_prefer_floor",
+        coordinate_transformation_mode=coord_mode,
+        nearest_mode="round_prefer_floor" if coord_mode == "half_pixel" else "floor",
     )
-    graph = helper.make_graph(
-        [resize_node],
-        "resize_integer_scales",
-        inputs=[helper.make_tensor_value_info("X", TensorProto.FLOAT, input_shape)],
-        initializer=[helper.make_tensor("scales", TensorProto.FLOAT, [len(scales)], scales)],
-        outputs=[helper.make_tensor_value_info("Y", TensorProto.FLOAT, output_shape)],
-    )
-    check_correctness(helper.make_model(graph), opset=18)
+    check_correctness(model, opset=18)
 
 
-def test_resize_asymmetric_nearest_floor_exact_integer_scale():
-    resize_node = helper.make_node(
-        "Resize",
-        ["X", "", "scales"],
-        ["Y"],
+@pytest.mark.parametrize(
+    "in_shape,scales,coord_mode",
+    [
+        pytest.param([1, 1, 3], [1.0, 1.0, 2.5], "half_pixel", id="1d"),
+        pytest.param([1, 1, 3, 3], [1.0, 1.0, 2.5, 2.5], "half_pixel", id="2d"),
+        pytest.param([1, 1, 3, 5, 7], [1.0, 1.0, 1.5, 2.5, 3.5], "asymmetric", id="3d_anisotropic"),
+        pytest.param([1, 1, 3, 3], [1.0, 1.0, 2.0, 2.0], "half_pixel", id="2d_integer"),
+    ],
+)
+def test_resize_dynamic_roi_noninteger_scales(in_shape, scales, coord_mode):
+    """Dynamic ROI + non-integer scale must still forward the ONNX scale.
+
+    ROI is a graph input (not an initializer), so the importer lowers this through the
+    TOPI dynamic-ROI path. Each scale disagrees with the ratio implied by the sizes alone
+    (e.g. floor(3 * 2.5) = 7, but 7 / 3 ≈ 2.333): if the scale were not forwarded, the
+    result would diverge from onnxruntime. The 3D case uses distinct per-axis scales
+    (D=1.5, H=2.5, W=3.5), so it also checks axis order: the ROI is reordered to TOPI's
+    (W, H, D) convention, but ``scales`` must stay in ONNX's (D, H, W) order.
+
+    ``half_pixel`` ignores the ROI values, so only its length (2 * ndims) matters here.
+    """
+    model = _make_resize_scales_model(
+        in_shape,
+        scales,
+        dynamic_roi=True,
+        mode="linear",
+        coordinate_transformation_mode=coord_mode,
+    )
+    check_correctness(model, opset=18)
+
+
+@pytest.mark.parametrize(
+    "input_shape,scales,coord_mode,nearest_mode",
+    [
+        pytest.param([1, 1, 2, 2], [1, 1, 2, 2], "asymmetric", "floor", id="asymmetric_2x"),
+        pytest.param(
+            [1, 1, 4, 4], [1, 1, 2, 2], "half_pixel", "round_prefer_floor", id="half_pixel_2x"
+        ),
+        pytest.param(
+            [1, 1, 3, 3], [1, 1, 3, 3], "half_pixel", "round_prefer_floor", id="half_pixel_3x"
+        ),
+        pytest.param(
+            [1, 1, 1, 411], [1, 1, 1, 41], "asymmetric", "floor", id="asymmetric_exact_411x41"
+        ),
+    ],
+)
+def test_resize_integer_scales(input_shape, scales, coord_mode, nearest_mode):
+    """Integer scales must match onnxruntime end to end (from_onnx -> legalize -> compile).
+
+    Which code path handles them (integer division vs. floating point) is covered
+    separately by the TOPI-level tests below; this only checks the result.
+    """
+    model = _make_resize_scales_model(
+        input_shape,
+        [float(s) for s in scales],
         mode="nearest",
-        coordinate_transformation_mode="asymmetric",
-        nearest_mode="floor",
+        coordinate_transformation_mode=coord_mode,
+        nearest_mode=nearest_mode,
     )
-    graph = helper.make_graph(
-        [resize_node],
-        "resize_asymmetric_nearest_floor_exact_integer_scale",
-        inputs=[helper.make_tensor_value_info("X", TensorProto.FLOAT, [1, 1, 1, 411])],
-        initializer=[helper.make_tensor("scales", TensorProto.FLOAT, [4], [1.0, 1.0, 1.0, 41.0])],
-        outputs=[helper.make_tensor_value_info("Y", TensorProto.FLOAT, [1, 1, 1, 16851])],
-    )
-    check_correctness(helper.make_model(graph), opset=18)
+    check_correctness(model, opset=18)
 
 
 def _build_topi_resize2d_nearest_asymmetric_prim_func(input_shape, size, scales=None):
@@ -10484,25 +10432,25 @@ def _build_topi_resize2d_nearest_asymmetric_prim_func(input_shape, size, scales=
     return resized, prim_func
 
 
-def _run_prim_func(prim_func, input_np, output_shape, target="llvm"):
+def _run_prim_func(prim_func, input_np, resized, target="llvm"):
     """Compile a 1-input/1-output PrimFunc for `target` and run it on `input_np`.
 
     The numerical fallout of the floating-point fallback path is target-dependent:
     some backends contract `a * b + c` into a single fused multiply-add, which can
-    round a borderline case back to tbe exact integer result and hide a rounding
+    round a borderline case back to the exact integer result and hide a rounding
     error that a non-fused backend (e.g. `target="c"`) would expose. Pass
     `target="c"` when the numeric result itself, not just which branch fired,
     is what's being checked.
     """
     built = tvm.compile(prim_func, target=target)
     data_nd = tvm_tirx.runtime.tensor(input_np.astype("float32"))
-    out_nd = tvm_tirx.runtime.tensor(np.zeros(output_shape, dtype="float32"))
+    out_nd = tvm_tirx.runtime.tensor(np.zeros([int(d) for d in resized.shape], dtype="float32"))
     built(data_nd, out_nd)
     return out_nd.numpy()
 
 
 def _fast_path_used(prim_func):
-    """Return True if the lowered TIR took the integer-division fast path.
+    """Return True iff the lowered TIR took the integer-division fast path.
 
     The fast path computes the source index purely with integer division
     (`T.Div`, no rounding needed) and never calls `T.floor`. The float
@@ -10543,7 +10491,7 @@ def test_topi_resize2d_int_div_optimization_fires_without_scale_override(input_h
     )
 
     input_np = np.arange(np.prod(input_shape), dtype="float32").reshape(input_shape)
-    actual = _run_prim_func(prim_func, input_np, tuple(int(s) for s in resized.shape))
+    actual = _run_prim_func(prim_func, input_np, resized)
 
     # Reference: ONNX asymmetric + nearest_neighbor + floor rounding is
     # `in_idx = floor(out_idx * in_size / out_size)`, clamped to
@@ -10566,6 +10514,7 @@ def test_topi_resize2d_int_div_optimization_fires_without_scale_override(input_h
     [
         ((2, 2), (4, 4), (2.4, 2.4)),
         ((3, 3), (6, 6), (2.5, 2.5)),
+        ((10, 10), (20, 20), (2.00001, 2.00001)),
     ],
 )
 def test_topi_resize2d_int_div_optimization_disabled_by_scale_override(
@@ -10586,7 +10535,7 @@ def test_topi_resize2d_int_div_optimization_disabled_by_scale_override(
     )
 
     input_np = np.arange(np.prod(input_shape), dtype="float32").reshape(input_shape)
-    actual = _run_prim_func(prim_func, input_np, tuple(int(s) for s in resized.shape))
+    actual = _run_prim_func(prim_func, input_np, resized)
 
     epsilon = 1e-5
 
@@ -10603,7 +10552,7 @@ def test_topi_resize2d_int_div_optimization_disabled_by_scale_override(
     ratio = out_h // in_h
     naive_idx = np.clip(np.arange(out_h) // ratio, 0, in_h - 1)
     assert not np.array_equal(naive_idx, y_idx), (
-        "test setup issue: chosen scale_override does not actually  differ "
+        "test setup issue: chosen scale_override does not actually differ "
         "from the naive integer-ratio index mapping"
     )
 
@@ -10619,8 +10568,7 @@ def test_topi_resize2d_int_div_fast_path_matches_integer_scale_override():
         input_shape, output_hw, scales=None
     )
     assert _fast_path_used(fast_prim_func)
-    fast_out_shape = tuple(int(s) for s in fast_resized.shape)
-    fast_actual = _run_prim_func(fast_prim_func, input_np, fast_out_shape)
+    fast_actual = _run_prim_func(fast_prim_func, input_np, fast_resized)
 
     override_resized, override_prim_func = _build_topi_resize2d_nearest_asymmetric_prim_func(
         input_shape, output_hw, scales=(2.0, 2.0)
@@ -10629,8 +10577,7 @@ def test_topi_resize2d_int_div_fast_path_matches_integer_scale_override():
         "expected the integer-division fast path to still fire when the "
         "explicit scale_override agrees with the integer size ratio"
     )
-    override_out_shape = tuple(int(s) for s in override_resized.shape)
-    override_actual = _run_prim_func(override_prim_func, input_np, override_out_shape)
+    override_actual = _run_prim_func(override_prim_func, input_np, override_resized)
 
     np.testing.assert_array_equal(fast_actual, override_actual)
 
@@ -10648,8 +10595,7 @@ def test_topi_resize2d_int_div_fast_path_exact_index_with_integer_scale():
     )
 
     input_np = np.arange(in_w, dtype="float32").reshape(input_shape)
-    out_shape = tuple(int(s) for s in resized.shape)
-    actual = _run_prim_func(prim_func, input_np, out_shape, target="c")
+    actual = _run_prim_func(prim_func, input_np, resized, target="c")
 
     assert actual[0, 0, 0, 16810] == input_np[0, 0, 0, 410], (
         f"expected exact index 410, got value {actual[0, 0, 0, 16810]} "

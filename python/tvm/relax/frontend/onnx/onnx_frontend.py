@@ -4057,7 +4057,7 @@ def _emit_resize_topi_dynamic_roi(
     cubic_coeff_a: float,
     exclude_outside: int,
     extrapolation_value: float,
-    scales: list | None,
+    scales: list | None = None,
 ) -> relax.Expr:
     """Lower Resize with runtime ROI via TOPI, which supports Expr ROI."""
     if rank == 3:
@@ -4123,6 +4123,25 @@ def _emit_resize_topi_dynamic_roi(
         sizes_spatial[1],
         sizes_spatial[2],
     )
+
+
+def _spatial_scales_match_size_ratio(in_dims, out_sizes, scales) -> bool:
+    """Return True if every ONNX spatial scale equals out_size / in_size.
+
+    Only decidable for static shapes; with any symbolic dim this returns False so the
+    explicit scale is preserved. The tolerance (about one float32 ulp) matches `_use_int_div`
+    in topi/image/resize.py: a scale that is merely close to the ratio must not be dropped.
+    """
+    if not len(in_dims) == len(out_sizes) == len(scales):
+        return False
+    for in_dim, out_size, scale in zip(in_dims, out_sizes, scales):
+        try:
+            in_val, out_val = int(in_dim), int(out_size)
+        except (TypeError, ValueError):
+            return False
+        if in_val <= 0 or abs(out_val / in_val - scale) > 1e-7 * max(abs(scale), 1.0):
+            return False
+    return True
 
 
 class Resize(OnnxOpConverter):
@@ -4196,6 +4215,13 @@ class Resize(OnnxOpConverter):
             for i, dim in enumerate(x.ty.shape):
                 sizes.append((scales[i] * dim).astype("int64"))
             sizes = sizes[2:]
+            # When every spatial scale already equals out_size / in_size (e.g. integer
+            # scales), the size-derived ratio is exact, so keep the plain relax.image.resize*
+            # lowering and only take the TOPI path when an explicit scale is needed.
+            if _spatial_scales_match_size_ratio(
+                list(x.ty.shape)[2:], sizes, original_spatial_scales
+            ):
+                original_spatial_scales = None
         else:
             if isinstance(sizes, tvm_tirx.ir.GenericConst):
                 sizes = sizes.value.numpy().astype("int64").tolist()[2:]

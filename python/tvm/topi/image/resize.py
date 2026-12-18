@@ -42,19 +42,28 @@ def can_convert_multiply_to_intdiv(origin_size, scaled_size):
     return True
 
 
-def _explicit_scale_matches_intdiv(origin_size, scaled_size, scale_override):
-    """Check whether an explicit scale (image_size / target_size) agrees with the exact
-    integer ratio the sizes alone would imply.
+def _use_int_div(origin_size, scaled_size, scale_override=None):
+    """Whether the integer-division fast path applies to one axis.
 
-    When it does, integer division stays numerically exact and should still be used;
-    falling back to floating-point reciproal multiplication in that case only adds
-    rounding error for no benefit.
+    Without an explicit scale this is just `can_convert_multiply_to_intdiv`. With one
+    (image_size / target_size), integer division is only used when the scale agrees with
+    the exact integer ratio implied by the sizes; otherwise it would ignore the override.
     """
     if not can_convert_multiply_to_intdiv(origin_size, scaled_size):
         return False
+    if scale_override is None:
+        return True
     int_ratio = (scaled_size / origin_size.astype("float")).value
-    epsilon = 1e-5
-    return abs(scale_override * int_ratio - 1.0) < epsilon
+    return abs(scale_override * int_ratio - 1.0) < 1e-7
+
+
+def _invert_scales(scales, ndim):
+    """Convert ONNX-style scales (out/in) to the in/out scales used by `get_inx`."""
+    if scales is None:
+        return (None,) * ndim
+    if len(scales) != ndim:
+        raise ValueError(f"scales must have {ndim} spatial entries, got {len(scales)}")
+    return tuple(1.0 / s for s in scales)
 
 
 def get_1d_indices(indices, layout="NCW"):
@@ -508,7 +517,7 @@ def resize1d(
         if isinstance(size[i], int):
             size[i] = tvm_tirx.ir.IntImm("int32", size[i])
 
-    scale_x = (1.0 / scales[0]) if scales is not None else None
+    (scale_x,) = _invert_scales(scales, 1)
 
     def compute_func(*indices):
         return _resize_1d(
@@ -634,18 +643,8 @@ def _resize_2d(
     width_use_int_div = False
     if method == "nearest_neighbor" and coordinate_transformation_mode == "asymmetric":
         if rounding_method == "floor" or rounding_method == "":
-            if scale_h is None:
-                height_use_int_div = can_convert_multiply_to_intdiv(image_height, target_height)
-            else:
-                height_use_int_div = _explicit_scale_matches_intdiv(
-                    image_height, target_height, scale_h
-                )
-            if scale_w is None:
-                width_use_int_div = can_convert_multiply_to_intdiv(image_width, target_width)
-            else:
-                width_use_int_div = _explicit_scale_matches_intdiv(
-                    image_width, target_width, scale_w
-                )
+            height_use_int_div = _use_int_div(image_height, target_height, scale_h)
+            width_use_int_div = _use_int_div(image_width, target_width, scale_w)
 
     n, c, y, x, cc, inum, ic = get_2d_indices(indices, layout)
     box_idx = box_indices(n) if box_indices is not None else n
@@ -899,8 +898,7 @@ def resize2d(
         if isinstance(size[i], int):
             size[i] = tvm_tirx.ir.IntImm("int32", size[i])
 
-    scale_h = (1.0 / scales[0]) if scales is not None else None
-    scale_w = (1.0 / scales[1]) if scales is not None else None
+    scale_h, scale_w = _invert_scales(scales, 2)
 
     def compute_func(*indices):
         return _resize_2d(
@@ -1395,9 +1393,7 @@ def resize3d(
         if isinstance(size[i], int):
             size[i] = tvm_tirx.ir.IntImm("int32", size[i])
 
-    scale_d = (1.0 / scales[0]) if scales is not None else None
-    scale_h = (1.0 / scales[1]) if scales is not None else None
-    scale_w = (1.0 / scales[2]) if scales is not None else None
+    scale_d, scale_h, scale_w = _invert_scales(scales, 3)
 
     def compute_func(*indices):
         return _resize_3d(
