@@ -9362,5 +9362,23 @@ def test_scatter_add():
     verify_model(ScatterAdd(), example_args, {}, expected)
 
 
+@pytest.mark.parametrize(
+    "dim, x_shape, index_shape, src_shape",
+    [
+        (0, (5, 3), (2, 3), (4, 3)),
+        (1, (4, 6), (4, 3), (4, 5)),
+    ],
+)
+def test_scatter_add_src_larger_than_index(dim, x_shape, index_shape, src_shape):
+    class ScatterAdd(Module):
+        def forward(self, x, index, src):
+            return torch.scatter_add(x, dim, index, src)
+
+    x = torch.randn(*x_shape)
+    index = torch.randint(0, x_shape[dim], index_shape, dtype=torch.int64)
+    src = torch.randn(*src_shape)
+    verify_model_numerically(ScatterAdd(), (x, index, src))
+
+
 if __name__ == "__main__":
     tvm_tirx.testing.main()

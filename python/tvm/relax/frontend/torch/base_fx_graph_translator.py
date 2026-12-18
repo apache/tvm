@@ -2136,19 +2136,21 @@ class BaseFXGraphImporter(metaclass=abc.ABCMeta):
 
         # PyTorch only reads the leading index.shape region of src, but
         # scatter_elements requires src.shape == index.shape, so trim src if larger.
-        idx_shape = list(node.args[2].meta["val"].shape)
-        src_shape = list(node.args[3].meta["val"].shape)
-        static = all(isinstance(s, int) for s in idx_shape + src_shape)
-        if static and idx_shape != src_shape:
-            ndim = len(idx_shape)
-            src = self.block_builder.emit(
-                relax.op.strided_slice(
-                    src,
-                    axes=list(range(ndim)),
-                    begin=[0] * ndim,
-                    end=[int(s) for s in idx_shape],
+        idx_shape = index.ty.shape
+        src_shape = src.ty.shape
+        if idx_shape is not None and src_shape is not None:
+            idx_dims = list(idx_shape.values)
+            src_dims = list(src_shape.values)
+            if any(not tvm_ffi.structural_equal(i, s) for i, s in zip(idx_dims, src_dims)):
+                ndim = len(idx_dims)
+                src = self.block_builder.emit(
+                    relax.op.strided_slice(
+                        src,
+                        axes=list(range(ndim)),
+                        begin=[0] * ndim,
+                        end=idx_dims,
+                    )
                 )
-            )
 
         return self.block_builder.emit(
             relax.op.scatter_elements(x, index, src, axis=dim, reduction="add")
