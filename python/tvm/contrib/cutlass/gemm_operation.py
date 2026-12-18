@@ -124,21 +124,21 @@ class GemmOperation:
         elif self.A.layout == LayoutType.ColumnMajor:
             lda = "M"
         else:
-            ValueError("The layout of A is not implemented.")
+            raise ValueError("The layout of A is not implemented.")
 
         if self.B.layout == LayoutType.RowMajor:
             ldb = "N"
         elif self.B.layout == LayoutType.ColumnMajor:
             ldb = "K"
         else:
-            ValueError("The layout of B is not implemented.")
+            raise ValueError("The layout of B is not implemented.")
 
         if self.C.layout == LayoutType.RowMajor:
             ldc = "N"
         elif self.C.layout == LayoutType.ColumnMajor:
             ldc = "M"
         else:
-            ValueError("The layout of B is not implemented.")
+            raise ValueError("The layout of C is not implemented.")
 
         return substitute_template(
             "int lda = ${lda_val};\n\tint ldb = ${ldb_val};\n\tint ldc = ${ldc_val};\n",
