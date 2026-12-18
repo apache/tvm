@@ -10050,6 +10050,28 @@ def test_resize(with_roi, roi_list, with_constant):
     check_correctness(model)
 
 
+@pytest.mark.parametrize("height, width", [(1, 3), (3, 1), (1, 1), (3, 3)])
+def test_resize_align_corners_unit_extent(height, width):
+    x = np.arange(4, dtype="float32").reshape(1, 1, 2, 2)
+    sizes = [1, 1, height, width]
+    graph = helper.make_graph(
+        [
+            helper.make_node(
+                "Resize",
+                ["X", "", "", "sizes"],
+                ["Y"],
+                mode="linear",
+                coordinate_transformation_mode="align_corners",
+            )
+        ],
+        "resize_align_corners",
+        [helper.make_tensor_value_info("X", TensorProto.FLOAT, list(x.shape))],
+        [helper.make_tensor_value_info("Y", TensorProto.FLOAT, sizes)],
+        [helper.make_tensor("sizes", TensorProto.INT64, [4], sizes)],
+    )
+    check_correctness(helper.make_model(graph), inputs={"X": x}, opset=13)
+
+
 def test_resize_dynamic_roi_tf_crop_and_resize():
     """ROI is a graph input (not initializer), lowered through TOPI dynamic-ROI path."""
     resize_node = helper.make_node(
