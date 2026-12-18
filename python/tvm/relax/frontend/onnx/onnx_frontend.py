@@ -7244,18 +7244,13 @@ class ONNXGraphImporter:
             attr["tvm_custom"]["num_outputs"] = len(outputs)
 
             if op_name == "If":
-                cond = inputs[0]
-                then_expr = self._convert_subgraph(self.bb, attr["then_branch"])
-                else_expr = self._convert_subgraph(self.bb, attr["else_branch"])
-                then_seq = relax.SeqExpr(blocks=[], body=then_expr)
-                else_seq = relax.SeqExpr(blocks=[], body=else_expr)
-                if_result = self.bb.emit(relax.IfExpr(cond, then_seq, else_seq))
-                if len(outputs) == 1:
-                    self._nodes[outputs[0]] = if_result
-                else:
-                    for i, k in enumerate(outputs):
-                        if k:
-                            self._nodes[k] = self.bb.emit(relax.TupleGetItem(if_result, i))
+                self._convert_if(
+                    self.bb,
+                    inputs[0],
+                    attr["then_branch"],
+                    attr["else_branch"],
+                    outputs,
+                )
                 continue
 
             # Perform special handling for shape expressions. If an input is a
@@ -7276,16 +7271,6 @@ class ONNXGraphImporter:
                 "CastLike",
                 "Squeeze",
             ]
-            return_tuple_ops = [
-                "Optional",
-                "OptionalGetElement",
-                "SequenceConstruct",
-                "SequenceEmpty",
-                "SequenceErase",
-                "SequenceInsert",
-                "ConcatFromSequence",
-                "SplitToSequence",
-            ]
             for i, inp in enumerate(inputs):
                 if (
                     inp is not None
@@ -7300,7 +7285,7 @@ class ONNXGraphImporter:
                 print(f"Error converting operator {op_name}, with inputs: {inputs}")
                 raise err
 
-            if op_name in return_tuple_ops:
+            if op_name in self._RETURN_TUPLE_OPS or not isinstance(op, relax.Expr):
                 outputs_num = 1
             elif not isinstance(op, relax.Tuple):
                 if isinstance(op.ty, relax.TupleType):
@@ -7401,9 +7386,64 @@ class ONNXGraphImporter:
             sym = self.bb.normalize(sym)
         return sym
 
-    def _convert_subgraph(self, bb, graph):
+    _RETURN_TUPLE_OPS = (
+        "Optional",
+        "OptionalGetElement",
+        "SequenceConstruct",
+        "SequenceEmpty",
+        "SequenceErase",
+        "SequenceInsert",
+        "ConcatFromSequence",
+        "SplitToSequence",
+    )
+
+    def _convert_if(self, bb, cond, then_branch, else_branch, outputs):
+        """Convert an ONNX If node, handling empty-optional branch sentinels."""
+        then_outputs = self._convert_subgraph_outputs(bb, then_branch)
+        else_outputs = self._convert_subgraph_outputs(bb, else_branch)
+        if len(then_outputs) != len(else_outputs):
+            raise ValueError(
+                f"ONNX If branch output count mismatch: then_branch has {len(then_outputs)} "
+                f"outputs while else_branch has {len(else_outputs)}."
+            )
+
+        expr_indices = []
+        then_exprs = []
+        else_exprs = []
+        for idx, (then_val, else_val) in enumerate(zip(then_outputs, else_outputs)):
+            then_empty = _is_empty_optional(then_val)
+            else_empty = _is_empty_optional(else_val)
+            if then_empty and else_empty:
+                if idx < len(outputs) and outputs[idx]:
+                    self._nodes[outputs[idx]] = then_val
+            elif then_empty != else_empty:
+                raise ValueError(
+                    "ONNX If with an empty optional in only one branch is not supported "
+                    "by the Relax ONNX frontend."
+                )
+            else:
+                expr_indices.append(idx)
+                then_exprs.append(then_val)
+                else_exprs.append(else_val)
+
+        if expr_indices:
+            then_body = then_exprs[0] if len(then_exprs) == 1 else relax.Tuple(then_exprs)
+            else_body = else_exprs[0] if len(else_exprs) == 1 else relax.Tuple(else_exprs)
+            then_seq = relax.SeqExpr(blocks=[], body=then_body)
+            else_seq = relax.SeqExpr(blocks=[], body=else_body)
+            if_result = bb.emit(relax.IfExpr(cond, then_seq, else_seq))
+            if len(expr_indices) == 1:
+                out_idx = expr_indices[0]
+                if out_idx < len(outputs) and outputs[out_idx]:
+                    self._nodes[outputs[out_idx]] = if_result
+            else:
+                for slot, out_idx in enumerate(expr_indices):
+                    if out_idx < len(outputs) and outputs[out_idx]:
+                        self._nodes[outputs[out_idx]] = bb.emit(relax.TupleGetItem(if_result, slot))
+
+    def _convert_subgraph_outputs(self, bb, graph):
         """
-        Walk an ONNX GraphProto (a branch body) and return a Relax SeqExpr.
+        Walk an ONNX GraphProto (a branch body) and return its list of branch output values.
         Outer-scope nodes are visible because we copy self._nodes into the
         local lookup table before processing.
         """
@@ -7432,26 +7472,25 @@ class ONNXGraphImporter:
 
                 # Handle nested If recursively.
                 if op_name == "If":
-                    cond = inputs[0]
-                    then_expr = self._convert_subgraph(bb, attr["then_branch"])
-                    else_expr = self._convert_subgraph(bb, attr["else_branch"])
-                    then_seq = relax.SeqExpr(blocks=[], body=then_expr)
-                    else_seq = relax.SeqExpr(blocks=[], body=else_expr)
-                    op = bb.emit(relax.IfExpr(cond, then_seq, else_seq))
-                    if len(outputs) == 1:
-                        self._nodes[outputs[0]] = op
-                    else:
-                        for i, k in enumerate(outputs):
-                            if k:
-                                self._nodes[k] = bb.emit(relax.TupleGetItem(op, i))
+                    self._convert_if(
+                        bb,
+                        inputs[0],
+                        attr["then_branch"],
+                        attr["else_branch"],
+                        outputs,
+                    )
                     continue
 
                 op = self._convert_operator(op_name, inputs, attr, self.opset)
 
-                if not isinstance(op, relax.Tuple):
-                    if isinstance(op.ty, relax.TupleType):
-                        tuple_items = [relax.TupleGetItem(op, i) for i in range(len(op.ty.fields))]
-                        op = relax.Tuple(tuple_items)
+                if (
+                    op_name not in self._RETURN_TUPLE_OPS
+                    and isinstance(op, relax.Expr)
+                    and not isinstance(op, relax.Tuple)
+                    and isinstance(op.ty, relax.TupleType)
+                ):
+                    tuple_items = [relax.TupleGetItem(op, i) for i in range(len(op.ty.fields))]
+                    op = relax.Tuple(tuple_items)
 
                 if len(outputs) == 1:
                     self._nodes[outputs[0]] = op
@@ -7460,13 +7499,16 @@ class ONNXGraphImporter:
                         if k:
                             self._nodes[k] = op[i]
 
-            branch_outputs = [self._nodes[o.name] for o in graph.output]
-            result = branch_outputs[0] if len(branch_outputs) == 1 else relax.Tuple(branch_outputs)
-
-            self._nodes = outer_nodes
-            return result
+            return [self._nodes[o.name] for o in graph.output]
         finally:
             self._nodes = outer_nodes
+
+    def _convert_subgraph(self, bb, graph):
+        """
+        Walk an ONNX GraphProto (a branch body) and return a Relax expression.
+        """
+        branch_outputs = self._convert_subgraph_outputs(bb, graph)
+        return branch_outputs[0] if len(branch_outputs) == 1 else relax.Tuple(branch_outputs)
 
 
 def from_onnx(
