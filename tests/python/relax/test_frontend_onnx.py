@@ -10267,6 +10267,20 @@ def test_resize_integer_scales_keep_relax_op(in_shape, scales, relax_op):
 
 
 @pytest.mark.parametrize(
+    "scales,relax_op",
+    [
+        ([1.0, 1.0, 2.0, 2.0], "relax.image.resize2d"),
+        ([1.0, 1.0, 2.5, 2.5], "relax.call_tir"),
+    ],
+)
+def test_resize_scales_with_dynamic_spatial_dims(scales, relax_op):
+    """Whole-number scales equal out/in for any dim, so they keep the Relax op even with
+    symbolic H/W; a non-integer scale cannot be checked and must stay on the TOPI path."""
+    names = _resize_op_names_with_scales([1, 1, "h", "w"], scales)
+    assert relax_op in names
+
+
+@pytest.mark.parametrize(
     "in_shape,scales",
     [
         ([1, 1, 3, 3], [1.0, 1.0, 2.5, 2.5]),

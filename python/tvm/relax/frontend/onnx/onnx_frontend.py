@@ -4128,13 +4128,16 @@ def _emit_resize_topi_dynamic_roi(
 def _spatial_scales_match_size_ratio(in_dims, out_sizes, scales) -> bool:
     """Return True if every ONNX spatial scale equals out_size / in_size.
 
-    Only decidable for static shapes; with any symbolic dim this returns False so the
-    explicit scale is preserved. The tolerance (about one float32 ulp) matches `_use_int_div`
-    in topi/image/resize.py: a scale that is merely close to the ratio must not be dropped.
+    Whole-number scales always match. Other scales are only decidable for static shapes;
+    with a symbolic dim this returns False so the explicit scale is preserved. The tolerance
+    (about one float32 ulp) matches `_use_int_div` in topi/image/resize.py: a scale that is
+    merely close to the ratio must not be dropped.
     """
     if not len(in_dims) == len(out_sizes) == len(scales):
         return False
     for in_dim, out_size, scale in zip(in_dims, out_sizes, scales):
+        if scale >= 1 and float(scale).is_integer():
+            continue
         try:
             in_val, out_val = int(in_dim), int(out_size)
         except (TypeError, ValueError):
