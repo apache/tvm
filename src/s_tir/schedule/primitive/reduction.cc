@@ -1361,6 +1361,53 @@ class BlockReplacer : public StmtExprMutator {
   std::unordered_map<const VarObj*, For> loop_vars2loop_;
 };
 
+/*!
+ * \brief Derive the predicate of the write-back block created by rfactor.
+ *
+ * The rfactor block keeps the predicate of the original block, and its init only runs at the
+ * first iteration of its reduction loops. An element of the rfactor tensor is therefore only
+ * initialized if the predicate holds when every reduction loop except the rfactor loop is at its
+ * first iteration. For example, when a reduction of extent 3 is split by 4 and the inner loop is
+ * rfactored, `k_0 * 4 + k_1 < 3` never holds for `k_1 = 3`, so that element is never written.
+ * The write-back block must not read such elements.
+ *
+ * \param rf_predicate The predicate of the rfactor block
+ * \param loops The loops of the original reduction block
+ * \param rf_loop The rfactor loop
+ * \param reduce_loop_vars The loop vars touched by reduction block iters
+ * \return The predicate of the write-back block
+ */
+PrimExpr DeriveWriteBackPredicate(const PrimExpr& rf_predicate, const ffi::Array<For>& loops,
+                                  const ForObj* rf_loop,
+                                  const std::unordered_set<const VarObj*>& reduce_loop_vars) {
+  if (IsOne(rf_predicate)) {
+    return rf_predicate;
+  }
+  sym::Analyzer analyzer;
+  auto context = analyzer->GetConstraintContext();
+  std::unordered_map<const VarObj*, PrimExpr> first_iteration;
+  for (const For& loop : loops) {
+    if (loop.get() != rf_loop && reduce_loop_vars.count(loop->var.get())) {
+      first_iteration.emplace(loop->var.get(), loop->begin);
+    } else {
+      context->Append(sym::RangeConstraint(loop->var, Range(loop->begin, loop->end)));
+    }
+  }
+  analyzer->SyncConstraintContext(context);
+  auto f_substitute =
+      [&first_iteration](const Var& var) -> ffi::Expected<ffi::UnchangedOr<ffi::Any>> {
+    auto it = first_iteration.find(var.get());
+    if (it != first_iteration.end()) {
+      return ffi::Any(it->second);
+    }
+    return ffi::Unchanged();
+  };
+  PrimExpr predicate = ffi::StructuralMap<ffi::WalkOrder::kPreOrder>(rf_predicate, f_substitute)
+                           .as_or_throw<PrimExpr>();
+  predicate = analyzer->Simplify(predicate);
+  return IsOne(predicate) ? IntImm::Bool(true) : predicate;
+}
+
 StmtSRef RFactor(ScheduleState self, const StmtSRef& rf_loop_sref, int factor_axis) {
   // *****************************************************
   // *    Condition Checks and Information Collection    *
@@ -1442,6 +1489,13 @@ StmtSRef RFactor(ScheduleState self, const StmtSRef& rf_loop_sref, int factor_ax
                                          std::move(combiner_lhs),
                                          std::move(rf_block_creator.rf_tensor_access_indices_));
   wb_block_creator.CreateBlock();
+  {
+    PrimExpr wb_predicate =
+        DeriveWriteBackPredicate(block_realize->predicate, loops, rf_loop, reduce_loop_vars);
+    if (!IsOne(wb_predicate)) {
+      wb_block_creator.new_block_realize_.CopyOnWrite()->predicate = std::move(wb_predicate);
+    }
+  }
 
   // Step 4. Wrap the rfactor block with loops.
   Stmt rf_body = CreateLoopOutsideRfactorBlock(rf_block_creator.new_block_realize_, loops);
