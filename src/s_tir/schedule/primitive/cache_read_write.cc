@@ -254,10 +254,15 @@ SBlock MakeReindexCacheStage(const TensorRegion& cache_region, ReindexCacheStage
  * \param storage_scope The storage scope of the cached tensor (only used in naming here)
  * \param cache_full_region A boolean indicating if the cache tensor is allocated with
  *        full region or compact region.
+ * \param bound_analyzer If given, an analyzer that knows the ranges of the loops enclosing
+ *        the cache stage. The copy is then guarded so that it only touches elements inside the
+ *        source tensor; the relaxed region can go past it when the consumer only reads under a
+ *        condition.
  * \returns A block indicating the body of the loop nesting.
  */
 SBlock MakeCacheStage(const TensorRegion& cache_region, CacheStageInfo* info,
-                      const ffi::String& storage_scope, bool cache_full_region = true) {
+                      const ffi::String& storage_scope, bool cache_full_region = true,
+                      sym::AnalyzerObj* bound_analyzer = nullptr) {
   // loop variables
   std::vector<PrimVar> loop_vars;
   // bindings in block realize
@@ -331,9 +336,34 @@ SBlock MakeCacheStage(const TensorRegion& cache_region, CacheStageInfo* info,
       /*alloc_tensors=*/{},
       /*match_tensors=*/{},
       /*annotations=*/{});
+  // Only copy the elements that exist in the source tensor.
+  PrimExpr predicate = IntImm::Bool(true);
+  if (bound_analyzer != nullptr) {
+    auto context = bound_analyzer->GetConstraintContext();
+    for (size_t i = 0; i < loop_vars.size(); ++i) {
+      const Range& axis_range = cache_region->region[i];
+      context->Append(sym::RangeConstraint(
+          loop_vars[i],
+          Range::FromMinExtent(IntImm(axis_range->extent.ty(), 0), axis_range->extent)));
+    }
+    bound_analyzer->SyncConstraintContext(context);
+    const ffi::Array<PrimExpr>& shape = info->read_tensor.shape();
+    for (size_t i = 0; i < loop_vars.size(); ++i) {
+      PrimExpr index = cache_region->region[i]->begin + loop_vars[i];
+      PrimExpr lower_bound = index >= IntImm(index.ty(), 0);
+      PrimExpr upper_bound = index < shape[i];
+      if (!bound_analyzer->CanProve(lower_bound, sym::ProofStrength::kSymbolicBound)) {
+        predicate = predicate && lower_bound;
+      }
+      if (!bound_analyzer->CanProve(upper_bound, sym::ProofStrength::kSymbolicBound)) {
+        predicate = predicate && upper_bound;
+      }
+    }
+    predicate = bound_analyzer->Simplify(predicate);
+  }
   // Create the block realize node
   Stmt body = SBlockRealize(/*values=*/iter_values,
-                            /*predicate=*/IntImm::Bool(true),
+                            /*predicate=*/predicate,
                             /*block=*/block);
   // Create surrounding loops
   for (size_t i = loop_vars.size(); i >= 1; --i) {
@@ -2051,9 +2081,27 @@ StmtSRef CacheRead(ScheduleState self, const StmtSRef& block_sref, int read_tens
   }
   info.alloc = info.write_tensor;
 
+  // The relaxed region can go past the tensor when the consumer reads it under a condition,
+  // e.g. `T.if_then_else(4 <= i, B[i - 4], ...)`, so guard the copy with the tensor bounds.
+  sym::Analyzer bound_analyzer;
+  {
+    auto context = bound_analyzer->GetConstraintContext();
+    for (const StmtSRefObj* sref = info.loc_sref.value().get(); sref != nullptr;
+         sref = sref->parent) {
+      if (const ForObj* loop = sref->StmtAs<ForObj>()) {
+        context->Append(sym::RangeConstraint(loop->var, Range(loop->begin, loop->end)));
+      } else if (const SBlockObj* block = sref->StmtAs<SBlockObj>()) {
+        for (const IterVar& iter_var : block->iter_vars) {
+          context->Append(sym::RangeConstraint(iter_var->var, iter_var->dom.value()));
+        }
+      }
+    }
+    bound_analyzer->SyncConstraintContext(context);
+  }
   SBlock cache_read_stage =
       MakeCacheStage(/*cache_region=*/cache_region, /*info=*/&info,
-                     /*storage_scope=*/storage_scope, /*cache_full_region=*/cache_full_region);
+                     /*storage_scope=*/storage_scope, /*cache_full_region=*/cache_full_region,
+                     /*bound_analyzer=*/bound_analyzer.get());
   Stmt new_scope = CacheReadRewriter::Rewrite(/*scope_sref=*/scope_sref, /*info=*/&info,
                                               /*cache_full_region=*/cache_full_region);
 

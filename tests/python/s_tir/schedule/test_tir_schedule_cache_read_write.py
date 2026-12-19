@@ -1819,5 +1819,61 @@ def test_cache_read_sibling_nested_block_predicates_use_union():
     )
 
 
+def test_cache_read_guards_conditionally_read_rows():
+    """The consumer reads B[vi - 4] only when 4 <= vi, so the cache copy must not
+    copy row vi - 4 for vi < 4 either."""
+
+    @Ts.function
+    def before(
+        X: T.Tensor((5, 8), "float32"),
+        A: T.Tensor((4, 8), "float32"),
+        C: T.Tensor((6, 8), "float32"),
+    ):
+        B = Ts.sblock_alloc_tensor((2, 8), "float32")
+        for i, j in T.grid(2, 8):
+            with Ts.sblock("slice"):
+                vi, vj = Ts.axis.remap("SS", [i, j])
+                B[vi, vj] = X[vi + 3, vj]
+        for i, j in T.grid(6, 8):
+            with Ts.sblock("concat"):
+                vi, vj = Ts.axis.remap("SS", [i, j])
+                C[vi, vj] = T.if_then_else(4 <= vi, B[vi - 4, vj], A[vi, vj])
+
+    @Ts.function
+    def expected(
+        X: T.Tensor((5, 8), "float32"),
+        A: T.Tensor((4, 8), "float32"),
+        C: T.Tensor((6, 8), "float32"),
+    ):
+        B = Ts.sblock_alloc_tensor((2, 8), "float32")
+        B_local = Ts.sblock_alloc_tensor((2, 8), "float32", scope="local")
+        for i, j_0 in T.grid(6, 2):
+            for ax0 in range(4):
+                with Ts.sblock("slice"):
+                    vi = Ts.axis.spatial(2, i - 4)
+                    vj = Ts.axis.spatial(8, j_0 * 4 + ax0)
+                    Ts.where(4 <= i)
+                    B[vi, vj] = X[vi + 3, vj]
+            for ax0, ax1 in T.grid(1, 4):
+                with Ts.sblock("B_local"):
+                    v0 = Ts.axis.spatial(2, i - 4 + ax0)
+                    v1 = Ts.axis.spatial(8, j_0 * 4 + ax1)
+                    Ts.where(4 <= i)
+                    B_local[v0, v1] = B[v0, v1]
+            for j_1 in range(4):
+                with Ts.sblock("concat"):
+                    vi = Ts.axis.spatial(6, i)
+                    vj = Ts.axis.spatial(8, j_0 * 4 + j_1)
+                    C[vi, vj] = T.if_then_else(4 <= vi, B_local[vi - 4, vj], A[vi, vj])
+
+    sch = tvm.s_tir.Schedule(before, debug_mask="all")
+    _, j = sch.get_loops("concat")
+    j_0, _ = sch.split(j, factors=[None, 4])
+    sch.compute_at(sch.get_sblock("slice"), j_0)
+    sch.cache_read("concat", 0, "local")
+    assert_structural_equal_ignore_global_symbol(expected, sch.mod["main"])
+    verify_trace_roundtrip(sch=sch, mod=before)
+
+
 if __name__ == "__main__":
     tvm_tirx.testing.main()
