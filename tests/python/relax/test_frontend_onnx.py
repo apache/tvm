@@ -3909,6 +3909,39 @@ def test_clip_v13(input, min, max):
     )
 
 
+@pytest.mark.parametrize(
+    "min,max",
+    [(0.0, 6.0), (0.0, np.nan), (np.nan, 6.0), (np.nan, np.nan)],
+    ids=["finite", "nan_max", "nan_min", "nan_both"],
+)
+def test_clip_bfloat16(min, max):
+    # Regression for apache/tvm#21255: the NaN-bound check (relax.isnan) failed to
+    # legalize for bfloat16. ONNX Runtime's CPU provider has no bfloat16 Clip, so the
+    # expected values follow its float semantics: a NaN bound leaves that side unbounded.
+    dtype = helper.tensor_dtype_to_np_dtype(TensorProto.BFLOAT16)
+    clip_node = helper.make_node("Clip", ["input", "min", "max"], ["output"])
+    graph = helper.make_graph(
+        [clip_node],
+        "clip_bfloat16",
+        inputs=[helper.make_tensor_value_info("input", TensorProto.BFLOAT16, [5])],
+        outputs=[helper.make_tensor_value_info("output", TensorProto.BFLOAT16, [5])],
+        initializer=[
+            numpy_helper.from_array(np.array(min, dtype=dtype), "min"),
+            numpy_helper.from_array(np.array(max, dtype=dtype), "max"),
+        ],
+    )
+    model = helper.make_model(graph, producer_name="clip_bfloat16")
+    values = np.array([0.5, -3.0, 4.5, 11.0, 7.0], dtype=dtype)
+    expected = np.clip(
+        values.astype("float32"),
+        -np.inf if np.isnan(min) else min,
+        np.inf if np.isnan(max) else max,
+    ).astype(dtype)
+    actual = run_in_tvm(model, inputs={"input": values}, opset=13).numpy()
+    assert actual.dtype == values.dtype
+    np.testing.assert_array_equal(actual.astype("float32"), expected.astype("float32"))
+
+
 def test_equal():
     equal_node = helper.make_node("Equal", ["a", "b"], ["output"])
 
