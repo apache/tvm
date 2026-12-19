@@ -10220,7 +10220,7 @@ def _make_resize_scales_model(in_shape, scales, dynamic_roi=False, **attrs):
     if dynamic_roi:
         inputs.append(helper.make_tensor_value_info("roi", TensorProto.FLOAT, [2 * len(in_shape)]))
     node = helper.make_node("Resize", ["X", "roi" if dynamic_roi else "", "scales"], ["Y"], **attrs)
-    out_shape = [int(d * s) for d, s in zip(in_shape, scales)]
+    out_shape = [f"{d}_out" if isinstance(d, str) else int(d * s) for d, s in zip(in_shape, scales)]
     graph = helper.make_graph(
         [node],
         "resize_scales",
