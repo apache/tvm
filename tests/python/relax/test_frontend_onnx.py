@@ -10257,9 +10257,10 @@ def _resize_op_names_with_scales(in_shape, scales):
     [
         ([1, 1, 3, 3], [1.0, 1.0, 2.0, 2.0], "relax.image.resize2d"),
         ([1, 1, 3, 4, 5], [1.0, 1.0, 2.0, 2.0, 2.0], "relax.image.resize3d"),
+        ([1, 1, 4, 4], [1.0, 1.0, 1.5, 1.5], "relax.image.resize2d"),
     ],
 )
-def test_resize_integer_scales_keep_relax_op(in_shape, scales, relax_op):
+def test_resize_matching_scales_keep_relax_op(in_shape, scales, relax_op):
     """Scales equal to out/in are exact already, so the Relax image op must be kept."""
     names = _resize_op_names_with_scales(in_shape, scales)
     assert relax_op in names
