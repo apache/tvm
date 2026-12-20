@@ -277,17 +277,28 @@ def test_topi_tan_requires_float_dtype():
         topi.tan(x)
 
 
-@pytest.mark.skipif(not tvm_tirx.runtime.enabled("llvm"), reason="LLVM is not enabled")
 @pytest.mark.parametrize(
     "dtype", ["uint8", "uint16", "uint32", "uint64", "int8", "int16", "int32", "int64"]
 )
 def test_topi_rsqrt_integer_dtype_promotion(dtype):
-    """Regression test for unsigned integer promotion in rsqrt (#21111)."""
+    """Regression test for unsigned integer promotion in rsqrt (#21111).
+
+    The output dtype is fixed when the operator is built, so this needs no
+    target: before the fix a uint input kept its own dtype here.
+    """
+    x = te.placeholder((4,), dtype=dtype, name="x")
+    assert topi.rsqrt(x).dtype == "float32"
+
+
+@pytest.mark.skipif(not tvm_tirx.runtime.enabled("llvm"), reason="LLVM is not enabled")
+@pytest.mark.parametrize(
+    "dtype", ["uint8", "uint16", "uint32", "uint64", "int8", "int16", "int32", "int64"]
+)
+def test_topi_rsqrt_integer_codegen(dtype):
+    """The promoted path compiles and gives the exact reciprocals."""
     values = np.array([1, 4, 16, 64], dtype=dtype)
     x = te.placeholder(values.shape, dtype=dtype, name="x")
     y = topi.rsqrt(x)
-    assert y.dtype == "float32"
-
     executable = tvm_tirx.tirx.compile(te.create_function([x, y]), target="llvm")
     actual = tvm_tirx.runtime.empty(values.shape, "float32")
     executable(tvm_tirx.runtime.tensor(values), actual)
