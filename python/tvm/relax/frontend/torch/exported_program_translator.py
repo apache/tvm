@@ -299,9 +299,17 @@ class ExportedProgramImporter(BaseFXGraphImporter):
         size,
         scale_factor,
         method: str,
-        align_corners: bool,
+        align_corners: bool = False,
     ) -> relax.Var:
-        coord_trans = "align_corners" if align_corners else "half_pixel"
+        rounding = {}
+        if method == "nearest_neighbor":
+            # PyTorch picks floor(dst * scale)
+            coord_trans = "asymmetric"
+            rounding = {"rounding_method": "floor"}
+        elif align_corners:
+            coord_trans = "align_corners"
+        else:
+            coord_trans = "half_pixel"
 
         if size is None:
             shape = self.shape_of(x)
@@ -316,7 +324,12 @@ class ExportedProgramImporter(BaseFXGraphImporter):
 
         return self.block_builder.emit(
             relax.op.image.resize2d(
-                x, size, layout="NCHW", method=method, coordinate_transformation_mode=coord_trans
+                x,
+                size,
+                layout="NCHW",
+                method=method,
+                coordinate_transformation_mode=coord_trans,
+                **rounding,
             )
         )
 
@@ -347,25 +360,24 @@ class ExportedProgramImporter(BaseFXGraphImporter):
             x, size=size, scale_factor=scale_factor, method="linear", align_corners=align_corners
         )
 
-    def _upsample_nearest2d(self, node: fx.node) -> relax.Var:
+    def _upsample_nearest2d(self, node: fx.Node) -> relax.Var:
         x = self.env[node.args[0]]
-        size = node.args[1] if len(node.args) > 1 else node.kwargs.get("size", None)
+        size = (
+            node.args[1]
+            if len(node.args) > 1
+            else node.kwargs.get("output_size", node.kwargs.get("size", None))
+        )
 
-        if size:
+        if size is not None:
             scale_factor = None  # Can only define size or scale_factor, not both
-            align_corners = (
-                node.args[2] if len(node.args) > 2 else node.kwargs.get("align_corners", None)
-            )
-
         else:
             # PyTorch export passes scale_factor as either a scalar or a list/tuple
             # (e.g., [2.0, 3.0] for different H and W scaling).
             # Pass it as-is to _upsample_impl which handles both cases correctly.
             scale_factor = (
-                node.args[2] if len(node.args) > 2 else node.kwargs.get("scale_factor", 1)
-            )
-            align_corners = (
-                node.args[3] if len(node.args) > 3 else node.kwargs.get("align_corners", None)
+                node.args[2]
+                if len(node.args) > 2
+                else node.kwargs.get("scale_factors", node.kwargs.get("scale_factor", 1))
             )
 
         return self._upsample_impl(
@@ -373,7 +385,7 @@ class ExportedProgramImporter(BaseFXGraphImporter):
             size=size,
             scale_factor=scale_factor,
             method="nearest_neighbor",
-            align_corners=align_corners,
+            align_corners=False,
         )
 
     def _upsample_bicubic2d(self, node: fx.node) -> relax.Var:

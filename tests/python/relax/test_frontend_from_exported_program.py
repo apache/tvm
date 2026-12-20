@@ -4247,8 +4247,8 @@ def test_interpolate():
                     roi=[T.float32(0.0), T.float32(0.0), T.float32(0.0), T.float32(0.0)],
                     layout="NCHW",
                     method="nearest_neighbor",
-                    coordinate_transformation_mode="half_pixel",
-                    rounding_method="round",
+                    coordinate_transformation_mode="asymmetric",
+                    rounding_method="floor",
                     cubic_alpha=-0.75,
                     cubic_exclude=0,
                     extrapolation_value=0.0,
@@ -4720,6 +4720,38 @@ def test_interpolate_antialiased():
 
     example_args = (torch.randn(1, 3, 32, 32, dtype=torch.float32),)
     verify_model(InterpolateBilinearAA(), example_args, {}, expected_bilinear_aa)
+
+
+def test_interpolate_nearest_scale_factor():
+    class InterpolateNearestScaleFactor(Module):
+        def forward(self, input):
+            return torch.nn.functional.interpolate(input, scale_factor=(0.75, 1.25), mode="nearest")
+
+    @tvm_tirx.script.ir_module
+    class expected_nearest_scale_factor:
+        @R.function
+        def main(input: R.Tensor((1, 3, 4, 4), dtype="float32")) -> R.Tuple(
+            R.Tensor((1, 3, 3, 5), dtype="float32")
+        ):
+            with R.dataflow():
+                lv: R.Tensor((1, 3, 3, 5), dtype="float32") = R.image.resize2d(
+                    input,
+                    R.shape([3, 5]),
+                    roi=[T.float32(0.0), T.float32(0.0), T.float32(0.0), T.float32(0.0)],
+                    layout="NCHW",
+                    method="nearest_neighbor",
+                    coordinate_transformation_mode="asymmetric",
+                    rounding_method="floor",
+                    cubic_alpha=-0.75,
+                    cubic_exclude=0,
+                    extrapolation_value=0.0,
+                )
+                gv: R.Tuple(R.Tensor((1, 3, 3, 5), dtype="float32")) = (lv,)
+                R.output(gv)
+            return gv
+
+    example_args = (torch.randn(1, 3, 4, 4, dtype=torch.float32),)
+    verify_model(InterpolateNearestScaleFactor(), example_args, {}, expected_nearest_scale_factor)
 
 
 def test_mean():
