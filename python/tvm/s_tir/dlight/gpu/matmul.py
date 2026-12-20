@@ -546,6 +546,9 @@ class Matmul(GPUScheduleRule):
 
         main_block_info = get_sblock_info(sch, main_block)
         iter_infos = main_block_info.iters
+        # Tiling and moving cache blocks require a nonempty output domain.
+        if any(it.kind == "S" and isinstance(it.dom, int) and it.dom == 0 for it in iter_infos):
+            return None
         if not get_index_map(block_stmt):
             return None
 
