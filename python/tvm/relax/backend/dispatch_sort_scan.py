@@ -153,6 +153,18 @@ class SortScanDispatcher(BackendDispatcher):
             # TODO(tvm-team): Support fully dynamic case with `shape=None`
             if shape is None:
                 raise ValueError("non-symbolic shape is not supported for now")
+            if len(shape) == 0:
+                # A scalar scan has one element but no axis for a scan kernel to index.
+                if axis not in (0, -1):
+                    raise ValueError(f"Invalid axis {axis} for a scalar scan")
+                x = call.args[0]
+                if call.attrs.exclusive:
+                    if call.op.name == "relax.cumsum":
+                        return relax.op.zeros_like(x, dtype=call.attrs.dtype)
+                    return relax.op.ones_like(x, dtype=call.attrs.dtype)
+                if call.ty.dtype != x.ty.dtype:
+                    return relax.op.astype(x, call.ty.dtype)
+                return x
             shape_values = [shape[i] for i in range(len(shape))]
             kwargs = {"target": tgt} if self.is_gpu_target(tgt) else {}
             normalized_axis = axis
