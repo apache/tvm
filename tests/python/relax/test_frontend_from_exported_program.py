@@ -9380,5 +9380,19 @@ def test_scatter_add_src_larger_than_index(dim, x_shape, index_shape, src_shape)
     verify_model_numerically(ScatterAdd(), (x, index, src))
 
 
+def test_scatter_add_dynamic_batch():
+    class ScatterAdd(Module):
+        def forward(self, x, index, src):
+            return torch.scatter_add(x, 1, index, src)
+
+    x = torch.randn(4, 6, dtype=torch.float32)
+    index = torch.randint(0, 6, (4, 2), dtype=torch.int64)
+    src = torch.randn(4, 5, dtype=torch.float32)
+
+    batch = torch.export.Dim("batch", min=1, max=64)
+    dynamic_shapes = {"x": {0: batch}, "index": {0: batch}, "src": {0: batch}}
+    verify_model_numerically(ScatterAdd(), (x, index, src), dynamic_shapes=dynamic_shapes)
+
+
 if __name__ == "__main__":
     tvm_tirx.testing.main()
