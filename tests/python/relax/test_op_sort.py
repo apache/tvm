@@ -251,6 +251,17 @@ def test_topk_infer_ty():
     )
 
 
+def test_topk_scalar():
+    bb = relax.BlockBuilder()
+    vdev = VDevice("llvm")
+    x = relax.Var("x", R.Tensor((), "float32", vdev))
+    index_ty = relax.TensorType((), "int32", vdev)
+    for k in (1, -1, 2):
+        _check_inference(bb, relax.op.topk(x, k=k), relax.TupleType([x.ty, index_ty]))
+    with pytest.raises(ValueError, match="axis"):
+        relax.op.topk(x, axis=1)
+
+
 def test_topk_infer_ty_shape_symbolic():
     bb = relax.BlockBuilder()
     a = tirx.Var("a", "int64")
