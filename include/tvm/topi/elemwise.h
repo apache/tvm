@@ -209,12 +209,18 @@ inline Tensor bitwise_not(const Tensor& x, std::string name = "T_bitwise_not",
  */
 inline Tensor sign(const Tensor& x, std::string name = "T_sign", std::string tag = kElementWise) {
   using namespace tvm::prim;
+  if (x->GetDataType().MatchesCode(DLDataTypeCode::kDLBool)) {
+    return identity(x, name, tag);
+  }
   return compute(
       x->shape,
       [&](const ffi::Array<PrimVar>& i) {
         PrimType x_type(x->GetDataType());
         PrimExpr zero = MakeConst(x_type, 0);
         PrimExpr one = MakeConst(x_type, 1);
+        if (x_type.MatchesCode(DLDataTypeCode::kDLUInt)) {
+          return tvm::prim::Select(x(i) > zero, one, zero);
+        }
         PrimExpr minus_one = MakeConst(x_type, -1);
         auto s1 = tvm::prim::Select((x(i) < zero), minus_one, zero);
         auto s2 = tvm::prim::Select((x(i) > zero), one, s1);
