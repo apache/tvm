@@ -14,7 +14,6 @@
 # KIND, either express or implied.  See the License for the
 # specific language governing permissions and limitations
 # under the License.
-# ruff: noqa: F401
 import numpy
 import pytest
 import tvm_ffi
@@ -900,6 +899,340 @@ def test_ignore_loop_partition_hint():
         before.with_attr({"global_symbol": "main"}), {}, do_flatten=False
     )
     tvm_tirx.ir.assert_structural_equal(after["main"], expected)
+
+
+def _assert_index_types_consistent(stmt, expected_dtype):
+    def check_node(node):
+        if isinstance(node, (prim.Add, prim.Sub, prim.Min, prim.Max)):
+            assert node.a.ty == node.b.ty, (
+                f"Mismatched {type(node).__name__} operand types: {node.a.ty} and {node.b.ty}"
+            )
+        elif isinstance(node, tvm_tirx.ir.For):
+            assert node.begin.ty == node.end.ty == node.var.ty, (
+                f"Mismatched For types: begin={node.begin.ty}, end={node.end.ty}, var={node.var.ty}"
+            )
+            assert str(node.var.ty) == expected_dtype, (
+                f"Expected loop var type {expected_dtype}, got {node.var.ty}"
+            )
+
+    tvm_ffi.structural_walk(stmt, check_node)
+
+
+@pytest.mark.skipif(not tvm_tirx.testing.env.has_llvm(), reason="need llvm")
+def test_dynamic_pre_loop_upper_bound_clamp():
+    @Ts.function
+    def pre_const_hint(A: T.Tensor((16,), "float32"), C: T.Tensor((16,), "float32"), N: T.int32):
+        for i in T.serial(N, annotations={"loop_partition_hint": 1}):
+            if i >= 8:
+                C[i] = A[i] + 1.0
+            else:
+                C[i] = A[i] + 2.0
+
+    @Ts.function
+    def pre_const_likely(A: T.Tensor((16,), "float32"), C: T.Tensor((16,), "float32"), N: T.int32):
+        for i in T.serial(N):
+            if T.likely(i >= 8):
+                C[i] = A[i] + 1.0
+            else:
+                C[i] = A[i] + 2.0
+
+    @Ts.function
+    def pre_sym(
+        A: T.Tensor((16,), "float32"), C: T.Tensor((16,), "float32"), N: T.int32, K: T.int32
+    ):
+        for i in T.serial(N, annotations={"loop_partition_hint": 1}):
+            if i >= K:
+                C[i] = A[i] + 1.0
+            else:
+                C[i] = A[i] + 2.0
+
+    dev = tvm_tirx.cpu(0)
+    a_np = numpy.arange(16, dtype="float32")
+    a_nd = tvm_tirx.runtime.tensor(a_np, dev)
+
+    for func in (pre_const_hint, pre_const_likely):
+        lib = tvm.compile(
+            IRModule.from_expr(func.with_attr("global_symbol", "main")), target="llvm"
+        )
+        for n in (12, 8, 5, 0, -3):
+            c_nd = tvm_tirx.runtime.tensor(numpy.full(16, -1.0, dtype="float32"), dev)
+            lib(a_nd, c_nd, n)
+            expected = numpy.full(16, -1.0, dtype="float32")
+            for i in range(max(n, 0)):
+                expected[i] = a_np[i] + (1.0 if i >= 8 else 2.0)
+            numpy.testing.assert_allclose(c_nd.numpy(), expected)
+
+    lib_sym = tvm.compile(
+        IRModule.from_expr(pre_sym.with_attr("global_symbol", "main")), target="llvm"
+    )
+    for n, k in ((12, 8), (5, 8), (5, -2), (0, 8), (-3, 2)):
+        c_nd = tvm_tirx.runtime.tensor(numpy.full(16, -1.0, dtype="float32"), dev)
+        lib_sym(a_nd, c_nd, n, k)
+        expected = numpy.full(16, -1.0, dtype="float32")
+        for i in range(max(n, 0)):
+            expected[i] = a_np[i] + (1.0 if i >= k else 2.0)
+        numpy.testing.assert_allclose(c_nd.numpy(), expected)
+
+
+@pytest.mark.skipif(not tvm_tirx.testing.env.has_llvm(), reason="need llvm")
+def test_dynamic_post_loop_lower_bound_clamp():
+    @Ts.function
+    def post_offset(C: T.Tensor((20,), "float32"), N: T.int32, pad: T.int32):
+        for i in T.serial(N):
+            if T.likely(i < N - pad):
+                C[i + 4] = 1.0
+            else:
+                C[i + 4] = 2.0
+
+    @Ts.function
+    def post_direct(C: T.Tensor((16,), "float32"), N: T.int32, pad: T.int32):
+        for i in T.serial(N):
+            if T.likely(i < N - pad):
+                C[i] = 1.0
+            else:
+                C[i] = 2.0
+
+    dev = tvm_tirx.cpu(0)
+    lib_offset = tvm.compile(
+        IRModule.from_expr(post_offset.with_attr("global_symbol", "main")), target="llvm"
+    )
+    lib_direct = tvm.compile(
+        IRModule.from_expr(post_direct.with_attr("global_symbol", "main")), target="llvm"
+    )
+
+    for n, pad in ((10, 2), (5, 7), (5, -3), (0, 3), (-3, 2)):
+        c_off = tvm_tirx.runtime.tensor(numpy.full(20, -1.0, dtype="float32"), dev)
+        lib_offset(c_off, n, pad)
+        expected_off = numpy.full(20, -1.0, dtype="float32")
+        for i in range(max(n, 0)):
+            expected_off[i + 4] = 1.0 if i < n - pad else 2.0
+        numpy.testing.assert_allclose(c_off.numpy(), expected_off)
+
+        c_dir = tvm_tirx.runtime.tensor(numpy.full(16, -1.0, dtype="float32"), dev)
+        lib_direct(c_dir, n, pad)
+        expected_dir = numpy.full(16, -1.0, dtype="float32")
+        for i in range(max(n, 0)):
+            expected_dir[i] = 1.0 if i < n - pad else 2.0
+        numpy.testing.assert_allclose(c_dir.numpy(), expected_dir)
+
+
+@pytest.mark.skipif(not tvm_tirx.testing.env.has_llvm(), reason="need llvm")
+def test_dynamic_crossed_bounds_no_overlap():
+    @Ts.function
+    def accum(C: T.Tensor((16,), "float32"), N: T.int32, K: T.int32, M: T.int32):
+        for i in T.serial(N, annotations={"loop_partition_hint": 1}):
+            if i >= K and i < M:
+                C[i] = C[i] + 1.0
+            else:
+                C[i] = C[i] + 10.0
+
+    dev = tvm_tirx.cpu(0)
+    lib = tvm.compile(IRModule.from_expr(accum.with_attr("global_symbol", "main")), target="llvm")
+    for n, k, m in (
+        (8, 2, 6),
+        (8, 6, 3),
+        (8, 12, 15),
+        (8, -4, -1),
+        (8, 4, 4),
+        (0, 2, 6),
+        (-3, 2, 6),
+    ):
+        c_nd = tvm_tirx.runtime.tensor(numpy.zeros(16, dtype="float32"), dev)
+        lib(c_nd, n, k, m)
+        expected = numpy.zeros(16, dtype="float32")
+        for i in range(max(n, 0)):
+            expected[i] += 1.0 if (k <= i < m) else 10.0
+        numpy.testing.assert_allclose(c_nd.numpy(), expected)
+
+
+def test_dynamic_nonzero_min_standalone_loop_partition():
+    @Ts.function
+    def before(C: T.Tensor((24,), "float32"), begin: T.int32, end: T.int32, K: T.int32, M: T.int32):
+        for i in T.serial(begin, end, annotations={"loop_partition_hint": 1}):
+            if i >= K and i < M:
+                C[i] = C[i] + 1.0
+            else:
+                C[i] = C[i] + 10.0
+
+    @Ts.function
+    def expected(
+        C: T.Tensor((24,), "float32"), begin: T.int32, end: T.int32, K: T.int32, M: T.int32
+    ):
+        for i in T.serial(T.max(T.min(K, end) - begin, 0)):
+            if i + begin >= K and i + begin < M:
+                C[i + begin] = C[i + begin] + 1.0
+            else:
+                C[i + begin] = C[i + begin] + 10.0
+        for i_1 in T.serial(T.max(T.min(M, end) - T.max(T.min(K, end), begin), 0)):
+            if T.And(T.bool(True), T.bool(True)):
+                C[i_1 + T.max(T.min(K, end), begin)] = C[i_1 + T.max(T.min(K, end), begin)] + 1.0
+            else:
+                C[i_1 + T.max(T.min(K, end), begin)] = C[i_1 + T.max(T.min(K, end), begin)] + 10.0
+        for i_2 in T.serial(end - T.max(T.min(M, end), T.max(T.min(K, end), begin))):
+            if (
+                i_2 + T.max(T.min(M, end), T.max(T.min(K, end), begin)) >= K
+                and i_2 + T.max(T.min(M, end), T.max(T.min(K, end), begin)) < M
+            ):
+                C[i_2 + T.max(T.min(M, end), T.max(T.min(K, end), begin))] = (
+                    C[i_2 + T.max(T.min(M, end), T.max(T.min(K, end), begin))] + 1.0
+                )
+            else:
+                C[i_2 + T.max(T.min(M, end), T.max(T.min(K, end), begin))] = (
+                    C[i_2 + T.max(T.min(M, end), T.max(T.min(K, end), begin))] + 10.0
+                )
+
+    mod = IRModule.from_expr(before.with_attr("global_symbol", "main"))
+    after = tvm.s_tir.transform.LoopPartition()(mod)
+    tvm_tirx.ir.assert_structural_equal(after["main"], expected.with_attr("global_symbol", "main"))
+
+    if tvm_tirx.testing.env.has_llvm():
+        dev = tvm_tirx.cpu(0)
+        lib = tvm.compile(after, target="llvm")
+        for begin, end, k, m in (
+            (4, 12, 6, 9),
+            (4, 12, 15, 18),
+            (4, 12, 1, 2),
+            (4, 12, 9, 6),
+            (8, 8, 4, 10),
+            (10, 4, 6, 8),
+        ):
+            c_nd = tvm_tirx.runtime.tensor(numpy.zeros(24, dtype="float32"), dev)
+            lib(c_nd, begin, end, k, m)
+            ref = numpy.zeros(24, dtype="float32")
+            for i in range(begin, end):
+                ref[i] += 1.0 if (k <= i < m) else 10.0
+            numpy.testing.assert_allclose(c_nd.numpy(), ref)
+
+
+@pytest.mark.parametrize("index_dtype", ["int32", "int64"])
+def test_dynamic_partition_preserves_index_type(index_dtype):
+    if index_dtype == "int32":
+
+        @Ts.function
+        def pre_fn(C: T.Tensor((16,), "float32"), N: T.int32, K: T.int32):
+            for i in T.serial(N, annotations={"loop_partition_hint": 1}):
+                if i >= K:
+                    C[i] = 1.0
+                else:
+                    C[i] = 2.0
+
+        @Ts.function
+        def post_fn(C: T.Tensor((16,), "float32"), N: T.int32, pad: T.int32):
+            for i in T.serial(N):
+                if T.likely(i < N - pad):
+                    C[i] = 1.0
+                else:
+                    C[i] = 2.0
+
+        @Ts.function
+        def doubly_fn(C: T.Tensor((16,), "float32"), N: T.int32, K: T.int32, M: T.int32):
+            for i in T.serial(N, annotations={"loop_partition_hint": 1}):
+                if i >= K and i < M:
+                    C[i] = C[i] + 1.0
+                else:
+                    C[i] = C[i] + 10.0
+
+    else:
+
+        @Ts.function
+        def pre_fn(C: T.Tensor((16,), "float32"), N: T.int64, K: T.int64):
+            for i in T.serial(N, annotations={"loop_partition_hint": 1}):
+                if i >= K:
+                    C[i] = 1.0
+                else:
+                    C[i] = 2.0
+
+        @Ts.function
+        def post_fn(C: T.Tensor((16,), "float32"), N: T.int64, pad: T.int64):
+            for i in T.serial(N):
+                if T.likely(i < N - pad):
+                    C[i] = 1.0
+                else:
+                    C[i] = 2.0
+
+        @Ts.function
+        def doubly_fn(C: T.Tensor((16,), "float32"), N: T.int64, K: T.int64, M: T.int64):
+            for i in T.serial(N, annotations={"loop_partition_hint": 1}):
+                if i >= K and i < M:
+                    C[i] = C[i] + 1.0
+                else:
+                    C[i] = C[i] + 10.0
+
+    for fn in (pre_fn, post_fn, doubly_fn):
+        mod = IRModule({"main": fn})
+        after = tvm.s_tir.transform.LoopPartition()(mod)
+        _assert_index_types_consistent(after["main"].body, index_dtype)
+
+    if tvm_tirx.testing.env.has_llvm():
+        dev = tvm_tirx.cpu(0)
+        lib = tvm.compile(
+            IRModule.from_expr(doubly_fn.with_attr("global_symbol", "main")), target="llvm"
+        )
+        for n, k, m in ((8, 2, 6), (8, 6, 3), (-2, 1, 5)):
+            c_nd = tvm_tirx.runtime.tensor(numpy.zeros(16, dtype="float32"), dev)
+            lib(c_nd, n, k, m)
+            ref = numpy.zeros(16, dtype="float32")
+            for i in range(max(n, 0)):
+                ref[i] += 1.0 if (k <= i < m) else 10.0
+            numpy.testing.assert_allclose(c_nd.numpy(), ref)
+
+
+@pytest.mark.parametrize("index_dtype", ["int32", "int64"])
+def test_thread_scope_dynamic_clamped_guard(index_dtype):
+    if index_dtype == "int32":
+
+        @Ts.function
+        def before(C: T.Tensor((16,), "float32"), N: T.int32, K: T.int32, M: T.int32):
+            for bx in T.parallel(N, annotations={"thread_binding": "blockIdx.x"}):
+                if T.likely(bx >= K) and T.likely(bx < M):
+                    C[bx] = 1.0
+                else:
+                    C[bx] = 2.0
+
+        @Ts.function
+        def expected(C: T.Tensor((16,), "float32"), N: T.int32, K: T.int32, M: T.int32):
+            for bx in T.parallel(0, N, annotations={"thread_binding": "blockIdx.x"}):
+                if bx >= T.max(T.min(K, N), 0) and bx < T.max(T.min(M, N), T.max(T.min(K, N), 0)):
+                    if T.And(T.bool(True), T.bool(True)):
+                        C[bx] = 1.0
+                    else:
+                        C[bx] = 2.0
+                else:
+                    if bx >= K and bx < M:
+                        C[bx] = 1.0
+                    else:
+                        C[bx] = 2.0
+
+    else:
+
+        @Ts.function
+        def before(C: T.Tensor((16,), "float32"), N: T.int64, K: T.int64, M: T.int64):
+            for bx in T.parallel(N, annotations={"thread_binding": "blockIdx.x"}):
+                if T.likely(bx >= K) and T.likely(bx < M):
+                    C[bx] = 1.0
+                else:
+                    C[bx] = 2.0
+
+        @Ts.function
+        def expected(C: T.Tensor((16,), "float32"), N: T.int64, K: T.int64, M: T.int64):
+            for bx in T.parallel(T.int64(0), N, annotations={"thread_binding": "blockIdx.x"}):
+                if bx >= T.max(T.min(K, N), T.int64(0)) and bx < T.max(
+                    T.min(M, N), T.max(T.min(K, N), T.int64(0))
+                ):
+                    if T.And(T.bool(True), T.bool(True)):
+                        C[bx] = 1.0
+                    else:
+                        C[bx] = 2.0
+                else:
+                    if bx >= K and bx < M:
+                        C[bx] = 1.0
+                    else:
+                        C[bx] = 2.0
+
+    mod = IRModule.from_expr(before.with_attr("global_symbol", "main"))
+    after = tvm.s_tir.transform.LoopPartition()(mod)
+    _assert_index_types_consistent(after["main"].body, index_dtype)
+    tvm_tirx.ir.assert_structural_equal(after["main"], expected.with_attr("global_symbol", "main"))
 
 
 if __name__ == "__main__":
