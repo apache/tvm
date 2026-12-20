@@ -483,7 +483,7 @@ def log(x):
     y : tvm.te.Tensor
         The result.
     """
-    if x.dtype.matches_code(DataTypeCode.INT):
+    if x.dtype.matches_code(DataTypeCode.INT, DataTypeCode.UINT):
         x = te.compute(x.shape, lambda *i: x(*i).astype("float32"))
     return te.compute(x.shape, lambda *i: te.log(x(*i)), tag=tag.ELEMWISE)
 
@@ -501,7 +501,7 @@ def log2(x):
     y : tvm.te.Tensor
         The result.
     """
-    if x.dtype.matches_code(DataTypeCode.INT):
+    if x.dtype.matches_code(DataTypeCode.INT, DataTypeCode.UINT):
         x = te.compute(x.shape, lambda *i: x(*i).astype("float32"))
     return te.compute(x.shape, lambda *i: te.log2(x(*i)), tag=tag.ELEMWISE)
 
@@ -519,7 +519,7 @@ def log10(x):
     y : tvm.te.Tensor
         The result.
     """
-    if x.dtype.matches_code(DataTypeCode.INT):
+    if x.dtype.matches_code(DataTypeCode.INT, DataTypeCode.UINT):
         x = te.compute(x.shape, lambda *i: x(*i).astype("float32"))
     return te.compute(x.shape, lambda *i: te.log10(x(*i)), tag=tag.ELEMWISE)
 
@@ -538,7 +538,7 @@ def sqrt(x):
     y : tvm.te.Tensor
         The result.
     """
-    if x.dtype.matches_code(DataTypeCode.INT):
+    if x.dtype.matches_code(DataTypeCode.INT, DataTypeCode.UINT):
         x = te.compute(x.shape, lambda *i: x(*i).astype("float32"))
     return te.compute(x.shape, lambda *i: te.sqrt(x(*i)))
 

@@ -277,17 +277,19 @@ def test_topi_tan_requires_float_dtype():
         topi.tan(x)
 
 
+@pytest.mark.parametrize("op", ["sqrt", "rsqrt", "log", "log2", "log10"])
 @pytest.mark.parametrize(
     "dtype", ["uint8", "uint16", "uint32", "uint64", "int8", "int16", "int32", "int64"]
 )
-def test_topi_rsqrt_integer_dtype_promotion(dtype):
-    """Regression test for unsigned integer promotion in rsqrt (#21111).
+def test_topi_integer_dtype_promotion(op, dtype):
+    """Regression test for unsigned integer promotion in the unary float ops (#21111).
 
     The output dtype is fixed when the operator is built, so this needs no
-    target: before the fix a uint input kept its own dtype here.
+    target: before the fix a uint input kept its own dtype here, and every
+    backend then rejected the integer rsqrt/sqrt/log intrinsic.
     """
     x = te.placeholder((4,), dtype=dtype, name="x")
-    assert topi.rsqrt(x).dtype == "float32"
+    assert getattr(topi, op)(x).dtype == "float32"
 
 
 @pytest.mark.skipif(not tvm_tirx.runtime.enabled("llvm"), reason="LLVM is not enabled")
