@@ -676,7 +676,6 @@ def _make_pow_model(base, exponent, exponent_mode):
         initializer=initializers,
     )
     model = helper.make_model(graph, producer_name="pow_test")
-    model.ir_version = 8
     return model
 
 
@@ -742,7 +741,7 @@ def test_pow_float_base_integer_exponent(np_dtype, exponent_mode):
     _check_pow(base, np.full((2, 2), 2, dtype=np_dtype), exponent_mode)
 
 
-@pytest.make.parametrize(
+@pytest.mark.parametrize(
     "exponent_dtype", [TensorProto.INT64, TensorProto.INT32, TensorProto.DOUBLE]
 )
 def test_pow_float_constant_with_different_dtype_exponent_is_folded(exponent_dtype):
