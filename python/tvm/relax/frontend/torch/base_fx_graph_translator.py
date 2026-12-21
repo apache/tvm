@@ -382,7 +382,6 @@ class BaseFXGraphImporter(metaclass=abc.ABCMeta):
                 f"Unexpected argument type "
                 f"passed to torch.clamp/clip: {a_min} with type {type(a_min)}"
             )
-            a_min = self.block_builder.emit(relax.op.broadcast_to(a_min, self.shape_of(x)))
             x = self.block_builder.emit(relax.op.maximum(x, a_min))
             a_min = -math.inf
 
@@ -397,7 +396,6 @@ class BaseFXGraphImporter(metaclass=abc.ABCMeta):
                 f"Unexpected argument type "
                 f"passed to torch.clamp/clip: {a_max} with type {type(a_max)}"
             )
-            a_max = self.block_builder.emit(relax.op.broadcast_to(a_max, self.shape_of(x)))
             x = self.block_builder.emit(relax.op.minimum(x, a_max))
             a_max = math.inf
 
@@ -422,7 +420,6 @@ class BaseFXGraphImporter(metaclass=abc.ABCMeta):
                 f"Unexpected argument type "
                 f"passed to torch.clamp/clip: {a_min} with type {type(a_min)}"
             )
-            a_min = self.block_builder.emit(relax.op.broadcast_to(a_min, self.shape_of(x)))
             x = self.block_builder.emit(relax.op.maximum(x, a_min))
             a_min = -math.inf
 
@@ -447,7 +444,6 @@ class BaseFXGraphImporter(metaclass=abc.ABCMeta):
                 f"Unexpected argument type "
                 f"passed to torch.clamp/clip: {a_max} with type {type(a_max)}"
             )
-            a_max = self.block_builder.emit(relax.op.broadcast_to(a_max, self.shape_of(x)))
             x = self.block_builder.emit(relax.op.minimum(x, a_max))
             a_max = math.inf
 
