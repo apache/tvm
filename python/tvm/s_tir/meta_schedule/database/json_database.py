@@ -28,6 +28,17 @@ from .database import Database
 class JSONDatabase(Database):
     """Database class backed by JSON.
 
+    .. warning::
+        Use workload and tuning record files from trusted writers. Opening an
+        existing database loads its records. For a matching workload,
+        ``get_top_k`` ranks valid records by their mean ``run_secs``, and
+        ``query_tuning_record`` returns the first one. Neither method remeasures
+        the schedules or verifies who recorded the timings.
+
+        For example, a timing recorded on a faster device can change which
+        schedule is selected on another device. Use separate directories for
+        different targets and restrict write access to both files.
+
     Parameters
     ----------
     path_workload : str
