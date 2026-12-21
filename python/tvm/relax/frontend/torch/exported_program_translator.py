@@ -306,13 +306,20 @@ class ExportedProgramImporter(BaseFXGraphImporter):
         if size is None:
             shape = self.shape_of(x)
             assert isinstance(shape, relax.ShapeExpr)
-            if isinstance(scale_factor, tuple | list):
-                assert len(scale_factor) == len(shape) - 2
-                size = tuple(
-                    int(shape[i].value * scale_factor[i - 2]) for i in range(2, len(shape))
-                )
-            else:
-                size = tuple(int(shape[i].value * scale_factor) for i in range(2, len(shape)))
+            if not isinstance(scale_factor, tuple | list):
+                scale_factor = (scale_factor,) * (len(shape) - 2)
+            assert len(scale_factor) == len(shape) - 2
+            size = []
+            for axis, scale in enumerate(scale_factor, start=2):
+                dim = shape[axis]
+                if isinstance(dim, tvm_tirx.ir.IntImm):
+                    size.append(int(dim.value * scale))
+                elif scale == int(scale):
+                    size.append(dim * int(scale))
+                else:
+                    raise NotImplementedError(
+                        "Fractional scale factors require a static input dimension"
+                    )
 
         return self.block_builder.emit(
             relax.op.image.resize2d(

@@ -4686,6 +4686,26 @@ def test_interpolate():
     verify_model(InterpolateBicubic(), example_args, {}, expected_bicubic)
 
 
+@pytest.mark.skipif(not env.has_llvm(), reason="need llvm")
+@pytest.mark.parametrize("scale_factor", [2.0, (2.0, 3.0)])
+def test_interpolate_symbolic_size(scale_factor):
+    class Interpolate(Module):
+        def forward(self, x):
+            return torch.nn.functional.interpolate(
+                x, scale_factor=scale_factor, mode="bilinear", align_corners=False
+            )
+
+    height = torch.export.Dim("height")
+    width = torch.export.Dim("width")
+    verify_model_numerically(
+        Interpolate(),
+        (torch.randn(2, 4, 12, 17),),
+        dynamic_shapes={"x": {2: height, 3: width}},
+        rtol=1e-5,
+        atol=1e-5,
+    )
+
+
 def test_interpolate_antialiased():
     """Test bilinear interpolation with antialiasing enabled."""
 
