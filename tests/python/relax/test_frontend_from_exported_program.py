@@ -3466,6 +3466,31 @@ def test_groupnorm():
     verify_model(model, example_args, binding, expected1)
 
 
+@pytest.mark.skipif(not env.has_llvm(), reason="need llvm")
+@pytest.mark.parametrize("decompose", [True, False])
+def test_groupnorm_optional_affine(decompose):
+    class GroupNorm(Module):
+        def forward(self, x, weight, bias):
+            return (
+                nn.functional.group_norm(x, 2),
+                nn.functional.group_norm(x, 2, weight=weight),
+                nn.functional.group_norm(x, 2, bias=bias),
+            )
+
+    args = (
+        torch.arange(24, dtype=torch.float32).reshape(2, 4, 3),
+        torch.tensor([2.0, -1.0, 0.5, 3.0]),
+        torch.tensor([1.0, 2.0, -3.0, 4.0]),
+    )
+    model = GroupNorm()
+    mod = from_exported_program(export(model, args), run_ep_decomposition=decompose)
+    executable = relax.build(mod, tvm_tirx.target.Target("llvm"))
+    vm = relax.VirtualMachine(executable, tvm_tirx.cpu())
+    actual = vm["main"](*(tvm_tirx.runtime.tensor(arg.numpy()) for arg in args))
+    for result, expected in zip(actual, model(*args), strict=True):
+        np.testing.assert_allclose(result.numpy(), expected.numpy(), rtol=1e-5, atol=1e-5)
+
+
 def test_instancenorm2d():
     class InstanceNorm2d(Module):
         def __init__(self):
