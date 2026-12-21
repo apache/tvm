@@ -1610,36 +1610,6 @@ def test_gelu_symbolic():
     tvm_tirx.ir.assert_structural_equal(mod, Expected)
 
 
-def test_gelu_float16_precision():
-    """float16 gelu must keep nonzero results for small inputs.
-
-    Regression test for https://github.com/apache/tvm/issues/21106.
-    The legalization used to round the erf result back to float16
-    before the final multiply, which flushed small outputs to zero.
-    The whole expression is now computed in float32 and cast once.
-    """
-
-    @tvm_tirx.script.ir_module
-    class GeluFp16:
-        @R.function
-        def main(x: R.Tensor((7,), "float16")) -> R.Tensor((7,), "float16"):
-            gv: R.Tensor((7,), "float16") = R.nn.gelu(x)
-            return gv
-
-    mod = LegalizeOps()(GeluFp16)
-
-    x = np.array([-5.0, -4.0, -3.0, -1.0, 0.0, 1.0, 3.0], dtype="float16")
-    expected = np.array(
-        [v * 0.5 * (1.0 + math.erf(v / math.sqrt(2.0))) for v in x.astype("float64")],
-        dtype="float64",
-    )
-
-    vm = relax.VirtualMachine(tvm.compile(mod, target="llvm"), tvm_tirx.cpu())
-    actual = vm["main"](tvm_tirx.runtime.tensor(x)).numpy()
-    assert actual.dtype == np.float16
-    np.testing.assert_allclose(actual.astype("float64"), expected, rtol=1e-2, atol=1e-5)
-
-
 def test_gelu_tanh():
     # fmt: off
     @tvm_tirx.script.ir_module
@@ -4258,6 +4228,86 @@ def test_pad():
 
     mod = LegalizeOps()(Pad)
     tvm_tirx.ir.assert_structural_equal(mod, Expected)
+
+
+def test_pixel_shuffle():
+    # fmt: off
+    @tvm_tirx.script.ir_module
+    class PixelShuffle:
+        @R.function
+        def main(x: R.Tensor((1, 8, 3, 3), "float32")) -> R.Tensor((1, 2, 6, 6), "float32"):
+            gv: R.Tensor((1, 2, 6, 6), "float32") = R.nn.pixel_shuffle(x, upscale_factor=2)
+            return gv
+
+    @tvm_tirx.script.ir_module
+    class Expected:
+        @R.function
+        def main(x: R.Tensor((1, 8, 3, 3), dtype="float32")) -> R.Tensor((1, 2, 6, 6), dtype="float32"):
+            gv = R.call_tir(Expected.pixel_shuffle, (x,), ty_args=[R.Tensor((1, 2, 6, 6), dtype="float32")])
+            return gv
+
+        @Ts.function(private=True)
+        def pixel_shuffle(x: T.Tensor((T.int64(1), T.int64(8), T.int64(3), T.int64(3)), "float32"), PixelShuffle: T.Tensor((T.int64(1), T.int64(2), T.int64(6), T.int64(6)), "float32")):
+            T.func_attr({"tirx.noalias": True})
+            for i0, i1, i2, i3 in T.grid(T.int64(1), T.int64(2), T.int64(6), T.int64(6)):
+                with Ts.sblock("PixelShuffle"):
+                    v_i0, v_i1, v_i2, v_i3 = Ts.axis.remap("SSSS", [i0, i1, i2, i3])
+                    Ts.reads(x[v_i0, v_i1 * T.int64(4) + v_i2 % T.int64(2) * T.int64(2) + v_i3 % T.int64(2), v_i2 // T.int64(2), v_i3 // T.int64(2)])
+                    Ts.writes(PixelShuffle[v_i0, v_i1, v_i2, v_i3])
+                    PixelShuffle[v_i0, v_i1, v_i2, v_i3] = x[v_i0, v_i1 * T.int64(4) + v_i2 % T.int64(2) * T.int64(2) + v_i3 % T.int64(2), v_i2 // T.int64(2), v_i3 // T.int64(2)]
+    # fmt: on
+
+    mod = LegalizeOps()(PixelShuffle)
+    tvm_tirx.ir.assert_structural_equal(mod, Expected)
+
+
+@pytest.mark.skipif(not tvm_tirx.runtime.enabled("llvm"), reason="LLVM is required")
+def test_pixel_shuffle_compile_and_run():
+    @tvm_tirx.script.ir_module
+    class PixelShuffle:
+        @R.function
+        def main(x: R.Tensor((1, 8, 3, 3), "float32")) -> R.Tensor((1, 2, 6, 6), "float32"):
+            gv: R.Tensor((1, 2, 6, 6), "float32") = R.nn.pixel_shuffle(x, upscale_factor=2)
+            return gv
+
+    x = np.arange(1 * 8 * 3 * 3, dtype="float32").reshape(1, 8, 3, 3)
+    # (N, C * r^2, H, W) -> (N, C, H * r, W * r), as documented for relax.op.nn.pixel_shuffle.
+    expected = x.reshape(1, 2, 2, 2, 3, 3).transpose(0, 1, 4, 2, 5, 3).reshape(1, 2, 6, 6)
+    ex = tvm.compile(PixelShuffle, target="llvm")
+    vm = relax.VirtualMachine(ex, tvm_tirx.cpu())
+    out = vm["main"](tvm_tirx.runtime.tensor(x))
+    tvm_tirx.testing.assert_allclose(out.numpy(), expected)
+
+
+def test_gelu_float16_precision():
+    """float16 gelu must keep nonzero results for small inputs.
+
+    Regression test for https://github.com/apache/tvm/issues/21106.
+    The legalization used to round the erf result back to float16
+    before the final multiply, which flushed small outputs to zero.
+    The whole expression is now computed in float32 and cast once.
+    """
+
+    @tvm_tirx.script.ir_module
+    class GeluFp16:
+        @R.function
+        def main(x: R.Tensor((7,), "float16")) -> R.Tensor((7,), "float16"):
+            gv: R.Tensor((7,), "float16") = R.nn.gelu(x)
+            return gv
+
+    mod = LegalizeOps()(GeluFp16)
+
+    x = np.array([-5.0, -4.0, -3.0, -1.0, 0.0, 1.0, 3.0], dtype="float16")
+    expected = np.array(
+        [v * 0.5 * (1.0 + math.erf(v / math.sqrt(2.0))) for v in x.astype("float64")],
+        dtype="float64",
+    )
+
+    vm = relax.VirtualMachine(tvm.compile(mod, target="llvm"), tvm_tirx.cpu())
+    actual = vm["main"](tvm_tirx.runtime.tensor(x)).numpy()
+    assert actual.dtype == np.float16
+    np.testing.assert_allclose(actual.astype("float64"), expected, rtol=1e-2, atol=1e-5)
+
 
 
 def test_batch_flatten():

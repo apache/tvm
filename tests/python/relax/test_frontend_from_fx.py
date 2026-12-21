@@ -3645,7 +3645,7 @@ def test_interpolate():
                     layout="NCHW",
                     method="nearest_neighbor",
                     coordinate_transformation_mode="asymmetric",
-                    rounding_method="round",
+                    rounding_method="floor",
                     cubic_alpha=-0.75,
                     cubic_exclude=0,
                     extrapolation_value=0,
@@ -3846,6 +3846,36 @@ def test_interpolate():
 
     verify_model(Interpolate8(), input_info_5d, {}, expected8)
 
+    class Interpolate9(Module):
+        def forward(self, input):
+            return torch.nn.functional.interpolate(input, (5, 5), mode="nearest-exact")
+
+    @tvm_tirx.script.ir_module
+    class expected9:
+        @R.function
+        def main(input_1: R.Tensor((1, 3, 10, 10), dtype="float32")) -> R.Tensor(
+            (1, 3, 5, 5), dtype="float32"
+        ):
+            # block 0
+            with R.dataflow():
+                lv: R.Tensor((1, 3, 5, 5), dtype="float32") = R.image.resize2d(
+                    input_1,
+                    (5, 5),
+                    roi=[0.000000, 0.000000, 0.000000, 0.000000],
+                    layout="NCHW",
+                    method="nearest_neighbor",
+                    coordinate_transformation_mode="half_pixel",
+                    rounding_method="round_prefer_ceil",
+                    cubic_alpha=-0.75,
+                    cubic_exclude=0,
+                    extrapolation_value=0,
+                )
+                gv: R.Tensor((1, 3, 5, 5), dtype="float32") = lv
+                R.output(gv)
+            return gv
+
+    verify_model(Interpolate9(), input_info, {}, expected9)
+
 
 def test_interpolate_nhwc_layout():
     input_info = [([1, 10, 10, 3], "float32")]
@@ -3869,7 +3899,7 @@ def test_interpolate_nhwc_layout():
                     layout="NHWC",
                     method="nearest_neighbor",
                     coordinate_transformation_mode="asymmetric",
-                    rounding_method="round",
+                    rounding_method="floor",
                     cubic_alpha=-0.75,
                     cubic_exclude=0,
                     extrapolation_value=0,
@@ -5104,6 +5134,16 @@ def test_cat():
         def forward(self, x, y):
             return torch.concat((x, y), dim=0)
 
+    class CatMutate(Module):
+        def forward(self, x, indices, values):
+            y = torch.cat((x,), dim=0)
+            y.index_put_((indices,), values)
+            return x
+
+    class CatAllEmptyNegDim(Module):
+        def forward(self, x, y):
+            return torch.cat((x, y), dim=-2)
+
     @I.ir_module
     class Expected1:
         @R.function
@@ -5130,10 +5170,83 @@ def test_cat():
                 R.output(gv)
             return gv
 
+    # Expected IR: Concatenate a 1D empty tensor with any tensor
+    @I.ir_module
+    class Expected3:
+        @R.function
+        def main(
+            inp_0: R.Tensor((0,), dtype="float32"),
+            inp_1: R.Tensor((2, 3), dtype="float32"),
+        ) -> R.Tensor((2, 3), dtype="float32"):
+            with R.dataflow():
+                lv: R.Tensor((2, 3), dtype="float32") = R.concat((inp_1,), axis=0)
+                gv: R.Tensor((2, 3), dtype="float32") = lv
+                R.output(gv)
+            return gv
+
+    @I.ir_module
+    class Expected4:
+        @R.function
+        def main(
+            inp_0: R.Tensor((3,), dtype="float32"),
+            inp_1: R.Tensor((1,), dtype="int64"),
+            inp_2: R.Tensor((1,), dtype="float32"),
+        ) -> R.Tensor((3,), dtype="float32"):
+            with R.dataflow():
+                lv: R.Tensor((3,), dtype="float32") = R.concat((inp_0,), axis=0)
+                lv1: R.Tensor((3,), dtype="float32") = R.index_put(  # noqa: F841
+                    lv, R.tuple(inp_1), inp_2, accumulate=False
+                )
+                gv: R.Tensor((3,), dtype="float32") = inp_0
+                R.output(gv)
+            return gv
+
+    @I.ir_module
+    class Expected5:
+        @R.function
+        def main(
+            inp_0: R.Tensor((4, 3), dtype="float32"),
+        ) -> R.Tensor((4, 3), dtype="float32"):
+            with R.dataflow():
+                lv: R.Tuple(
+                    R.Tensor((2, 3), dtype="float32"), R.Tensor((2, 3), dtype="float32")
+                ) = R.split(inp_0, indices_or_sections=[2], axis=0)
+                lv1: R.Tensor((4, 3), dtype="float32") = R.concat(lv, axis=0)
+                gv: R.Tensor((4, 3), dtype="float32") = lv1
+                R.output(gv)
+            return gv
+
+    @I.ir_module
+    class ExpectedAllEmpty:
+        @R.function
+        def main(
+            inp_0: R.Tensor((0,), dtype="float32"),
+            inp_1: R.Tensor((0,), dtype="float32"),
+        ) -> R.Tensor((0,), dtype="float32"):
+            with R.dataflow():
+                lv: R.Tensor((0,), dtype="float32") = R.concat((inp_0, inp_1), axis=0)
+                gv: R.Tensor((0,), dtype="float32") = lv
+                R.output(gv)
+            return gv
+
     verify_model(Cat0(), [([2, 3], "float32"), ([2, 3], "float32")], {}, Expected1)
     verify_model(Cat1(), [([2, 3], "float32"), ([2, 3], "float32")], {}, Expected2)
     verify_model(Cat2(), [([2, 3], "float32"), ([2, 3], "float32")], {}, Expected2)
     verify_model(Cat3(), [([2, 3], "float32"), ([2, 3], "float32")], {}, Expected1)
+    verify_model(Cat3(), [([0], "float32"), ([2, 3], "float32")], {}, Expected3)
+    verify_model(CatMutate(), [([3], "float32"), ([1], "int64"), ([1], "float32")], {}, Expected4)
+    verify_model(CatAllEmptyNegDim(), [([0], "float32"), ([0], "float32")], {}, ExpectedAllEmpty)
+
+    # Build FX graph explicitly to test cat on an un-unpacked tuple-valued split node
+    graph = fx.Graph()
+    x = graph.placeholder("x")
+    split = graph.call_function(torch.split, args=(x, 2), kwargs={"dim": 0})
+    cat = graph.call_function(torch.cat, args=(split,), kwargs={"dim": 0})
+    graph.output(cat)
+    graph_model = fx.GraphModule(Module(), graph)
+    with torch.no_grad():
+        mod = from_fx(graph_model, [([4, 3], "float32")])
+    tvm_tirx.ir.assert_structural_equal(mod, Expected5)
 
 
 def test_max():
@@ -5487,7 +5600,7 @@ def test_masked_scatter():
                     inp_1, axis=0, dtype="int32", exclusive=False
                 )
                 lv1: R.Tensor((5,), dtype="int32") = R.subtract(lv, R.const(1, "int32"))
-                lv2: R.Tensor((5,), dtype="float32") = R.take(inp_2, lv1, axis=0)
+                lv2: R.Tensor((5,), dtype="float32") = R.take(inp_2, lv1, axis=0, mode="clip")
                 lv3: R.Tensor((5,), dtype="float32") = R.where(inp_1, lv2, inp_0)
                 gv: R.Tensor((5,), dtype="float32") = lv3
                 R.output(gv)
@@ -5508,7 +5621,7 @@ def test_masked_scatter():
                 )
                 lv2: R.Tensor((10,), dtype="int32") = R.subtract(lv1, R.const(1, "int32"))
                 lv3: R.Tensor((15,), dtype="float32") = R.reshape(inp_2, R.shape([15]))
-                lv4: R.Tensor((10,), dtype="float32") = R.take(lv3, lv2, axis=0)
+                lv4: R.Tensor((10,), dtype="float32") = R.take(lv3, lv2, axis=0, mode="clip")
                 lv5: R.Tensor((2, 5), dtype="float32") = R.reshape(lv4, R.shape([2, 5]))
                 lv6: R.Tensor((2, 5), dtype="float32") = R.where(inp_1, lv5, inp_0)
                 gv: R.Tensor((2, 5), dtype="float32") = lv6

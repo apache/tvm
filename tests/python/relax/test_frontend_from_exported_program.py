@@ -4986,6 +4986,20 @@ def test_cat():
         def forward(self, x, y):
             return torch.cat((x, y), dim=1)
 
+    class Cat2(Module):
+        def forward(self, x, y):
+            return torch.cat((x, y), dim=0)
+
+    class CatMutate(Module):
+        def forward(self, x, indices, values):
+            y = torch.cat((x,), dim=0)
+            y.index_put_((indices,), values)
+            return x
+
+    class CatAllEmptyNegDim(Module):
+        def forward(self, x, y):
+            return torch.cat((x, y), dim=-2)
+
     @I.ir_module
     class Expected1:
         @R.function
@@ -5012,9 +5026,65 @@ def test_cat():
                 R.output(gv)
             return gv
 
+    # Expected IR: Concatenate a 1D empty tensor with any tensor
+    @I.ir_module
+    class Expected3:
+        @R.function
+        def main(
+            inp_0: R.Tensor((0,), dtype="float32"),
+            inp_1: R.Tensor((2, 3), dtype="float32"),
+        ) -> R.Tuple(R.Tensor((2, 3), dtype="float32")):
+            with R.dataflow():
+                lv: R.Tensor((2, 3), dtype="float32") = R.concat((inp_1,), axis=0)
+                gv: R.Tuple(R.Tensor((2, 3), dtype="float32")) = (lv,)
+                R.output(gv)
+            return gv
+
+    @I.ir_module
+    class Expected4:
+        @R.function
+        def main(
+            x: R.Tensor((3,), dtype="float32"),
+            indices: R.Tensor((1,), dtype="int64"),
+            values: R.Tensor((1,), dtype="float32"),
+        ) -> R.Tuple(R.Tensor((3,), dtype="float32")):
+            with R.dataflow():
+                gv: R.Tuple(R.Tensor((3,), dtype="float32")) = (x,)
+                R.output(gv)
+            return gv
+
+    @I.ir_module
+    class ExpectedAllEmpty:
+        @R.function
+        def main(
+            inp_0: R.Tensor((0,), dtype="float32"),
+            inp_1: R.Tensor((0,), dtype="float32"),
+        ) -> R.Tuple(R.Tensor((0,), dtype="float32")):
+            with R.dataflow():
+                lv: R.Tensor((0,), dtype="float32") = R.concat((inp_0, inp_1), axis=0)
+                gv: R.Tuple(R.Tensor((0,), dtype="float32")) = (lv,)
+                R.output(gv)
+            return gv
+
     example_args = (torch.randn(2, 3, dtype=torch.float32), torch.randn(2, 3, dtype=torch.float32))
+    example_args_empty = (
+        torch.tensor([], dtype=torch.float32),
+        torch.randn(2, 3, dtype=torch.float32),
+    )
+    example_args_mutate = (
+        torch.randn(3, dtype=torch.float32),
+        torch.tensor([0], dtype=torch.int64),
+        torch.randn(1, dtype=torch.float32),
+    )
+    example_all_empty = (
+        torch.tensor([], dtype=torch.float32),
+        torch.tensor([], dtype=torch.float32),
+    )
     verify_model(Cat0(), example_args, {}, Expected1)
     verify_model(Cat1(), example_args, {}, Expected2)
+    verify_model(Cat2(), example_args_empty, {}, Expected3)
+    verify_model(CatMutate(), example_args_mutate, {}, Expected4)
+    verify_model(CatAllEmptyNegDim(), example_all_empty, {}, ExpectedAllEmpty)
 
 
 def test_cumsum():
@@ -9206,6 +9276,61 @@ def test_affine_grid_numerically():
     tvm_output_np = tvm_output[0].numpy()
 
     tvm_tirx.testing.assert_allclose(tvm_output_np, pytorch_output.numpy(), rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.skipif(not device_enabled("llvm"), reason="llvm not enabled")
+@pytest.mark.parametrize(
+    "x_shape, mask_shape, source_shape",
+    [
+        ((8,), (8,), (8,)),  # 1-D mask
+        ((2, 5), (2, 5), (3, 5)),  # source has more rows than the mask selects
+        ((2, 3, 4), (2, 3, 4), (24,)),  # flat source, 3-D mask
+        ((2, 3, 4), (2, 3, 4), (2, 3, 4)),  # source shaped like x
+        ((2, 3), (3,), (6,)),  # mask broadcast along rows
+        ((3,), (2, 3), (6,)),  # x broadcast up to the mask shape
+        ((2, 2), (2, 2), (2, 2, 2)),  # ranked source, consumed in flattened order
+        ((4,), (4,), (2, 3)),  # 1-D mask with a 2-D source
+    ],
+)
+@pytest.mark.parametrize("leading_false", [False, True])
+def test_masked_scatter(x_shape, mask_shape, source_shape, leading_false):
+    class MaskedScatter(Module):
+        def forward(self, x, mask, source):
+            return x.masked_scatter(mask, source)
+
+    torch.manual_seed(0)
+    x = torch.randn(*x_shape)
+    mask = torch.rand(*mask_shape) > 0.5
+    # Pin both ends so the mask always selects something (an all-False mask would make the
+    # test vacuous). With leading_false the first position is False, so its cumsum index is
+    # -1 and must be clamped: take(mode="fast") does not bounds-check.
+    mask.view(-1)[0] = not leading_false
+    mask.view(-1)[-1] = True
+    source = torch.randn(*source_shape)
+
+    verify_model_numerically(MaskedScatter(), (x, mask, source))
+
+
+@pytest.mark.skipif(not device_enabled("llvm"), reason="llvm not enabled")
+@pytest.mark.parametrize(
+    "x_shape, source_shape",
+    [
+        ((0,), (0,)),  # empty input
+        ((2, 0), (3,)),  # empty N-D input
+        ((4,), (0,)),  # all-False mask, empty source
+        ((2, 2), (0,)),  # all-False mask, empty source, N-D
+    ],
+)
+def test_masked_scatter_empty(x_shape, source_shape):
+    class MaskedScatter(Module):
+        def forward(self, x, mask, source):
+            return x.masked_scatter(mask, source)
+
+    x = torch.randn(*x_shape)
+    # All-False, so torch accepts an empty source and nothing is scattered.
+    mask = torch.zeros(*x_shape, dtype=torch.bool)
+    source = torch.randn(*source_shape)
+    verify_model_numerically(MaskedScatter(), (x, mask, source))
 
 
 if __name__ == "__main__":
