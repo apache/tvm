@@ -2131,8 +2131,10 @@ class BaseFXGraphImporter(metaclass=abc.ABCMeta):
     def _scatter_add(self, node: fx.Node) -> relax.Var:
         x = self.env[node.args[0]]
         dim = node.args[1] if len(node.args) > 1 else node.kwargs.get("dim", 0)
-        index = self.env[node.args[2]]
-        src = self.env[node.args[3]]
+        index_node = node.args[2] if len(node.args) > 2 else node.kwargs["index"]
+        src_node = node.args[3] if len(node.args) > 3 else node.kwargs["src"]
+        index = self.env[index_node]
+        src = self.env[src_node]
 
         # PyTorch only reads the leading index.shape region of src, but
         # scatter_elements requires src.shape == index.shape, so trim src if larger.

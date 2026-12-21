@@ -5509,6 +5509,12 @@ def test_scatter_add():
 
     verify_model(ScatterAdd(), input_info, {}, expected)
 
+    class ScatterAddKwargs(Module):
+        def forward(self, data, index, src):
+            return data.scatter_add(dim=0, index=index, src=src)
+
+    verify_model(ScatterAddKwargs(), input_info, {}, expected)
+
 
 def test_slice_scatter():
     class SliceScatter1(Module):
