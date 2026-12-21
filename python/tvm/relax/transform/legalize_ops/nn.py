@@ -706,9 +706,23 @@ def _te_attention(
             offset = tirx.abs(seq_len - seq_len_kv).astype("int32")
         else:
             raise NotImplementedError()
-        p_masked = topi.trilu(p, k=offset, upper=False)
-        p_masked_exp = topi.trilu(
-            topi.exp(p_masked - topi.max(p_masked, axis=-1, keepdims=True)), k=offset, upper=False
+        def causal_condition(*indices):
+            return indices[-2] >= indices[-1] - offset
+
+        p_masked = te.compute(
+            p.shape,
+            lambda *indices: tirx.Select(
+                causal_condition(*indices), p(*indices), tirx.min_value(ty=p.dtype)
+            ),
+            name="trilu",
+        )
+        p_masked_exp = topi.exp(p_masked - topi.max(p_masked, axis=-1, keepdims=True))
+        p_masked_exp = te.compute(
+            p.shape,
+            lambda *indices: tirx.Select(
+                causal_condition(*indices), p_masked_exp(*indices), tirx.const(0.0, p.dtype)
+            ),
+            name="trilu_1",
         )
         p_masked_sum = topi.sum(p_masked_exp, axis=-1, keepdims=True)
         s = topi.divide(p_masked_exp, p_masked_sum)
