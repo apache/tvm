@@ -67,6 +67,11 @@ from tvm_tirx.runtime import DataTypeCode
 from ..common import autopad
 
 
+def _relax_dtype_is_integer(dtype: str) -> bool:
+    """Whether a Relax dtype string is a (signed or unsigned) integer type."""
+    return tvm_ffi.dtype(dtype).type_code in (DataTypeCode.INT, DataTypeCode.UINT)
+
+
 def _relax_dtype_is_floating_point(dtype: str) -> bool:
     """Whether a Relax dtype string is a floating point type."""
     try:
@@ -698,14 +703,12 @@ class Div(BinaryBase):
                 if tvm_tirx.ir.is_prim_expr(inputs[1])
                 else inputs[1].ty.dtype.dtype
             )
-            lhs_code = tvm_ffi.dtype(lhs_dtype).type_code
-            rhs_code = tvm_ffi.dtype(rhs_dtype).type_code
+            both_integer = _relax_dtype_is_integer(lhs_dtype) and _relax_dtype_is_integer(rhs_dtype)
+            lhs_is_signed = tvm_ffi.dtype(lhs_dtype).type_code == DataTypeCode.INT
         except (AttributeError, ValueError, TypeError, RuntimeError):
             return cls.base_impl(bb, inputs, attr, params)
 
-        lhs_is_integer = lhs_code == DataTypeCode.INT or lhs_code == DataTypeCode.UINT
-        rhs_is_integer = rhs_code == DataTypeCode.INT or rhs_code == DataTypeCode.UINT
-        if not (lhs_is_integer and rhs_is_integer):
+        if not both_integer:
             return cls.base_impl(bb, inputs, attr, params)
 
         if cls._is_zero(inputs[1]):
@@ -714,7 +717,7 @@ class Div(BinaryBase):
         if all(isinstance(inp, tvm_tirx.ir.GenericConst) for inp in inputs):
             lhs = inputs[0].value.numpy()
             rhs = inputs[1].value.numpy()
-            output = cls._numpy_integer_divide(lhs, rhs, lhs_code == DataTypeCode.INT)
+            output = cls._numpy_integer_divide(lhs, rhs, lhs_is_signed)
             return relax.const(output, lhs_dtype)
 
         has_prim_expr = any(tvm_tirx.ir.is_prim_expr(inp) for inp in inputs)
@@ -732,8 +735,56 @@ class Pow(BinaryBase):
     numpy_op = _np.power
     relax_op = relax.op.power
 
+    @staticmethod
+    def _integer_power(bb, base, exponent):
+        """ONNX Pow for an integer base. The result keeps the dtype of the base."""
+        n = None
+        if isinstance(exponent, tvm_tirx.ir.GenericConst) and _relax_dtype_is_integer(
+            str(exponent.ty.dtype.dtype)
+        ):
+            value = exponent.value.numpy()
+            if value.size == 1 and value.ndim <= base.ty.ndim and value.item() >= 0:
+                n = int(value.item())
+        if n is None:
+            fp_base = bb.emit(relax.op.astype(base, "float64"))
+            fp_exponent = relax.op.astype(exponent, "float64")
+            return relax.op.astype(relax.op.power(fp_base, fp_exponent), base.ty.dtype.dtype)
+        if n == 0:
+            return relax.op.ones_like(base)
+        result = None
+        square = base
+        while n:
+            if n & 1:
+                result = square if result is None else bb.emit(relax.op.multiply(result, square))
+            n >>= 1
+            if n:
+                square = bb.emit(relax.op.multiply(square, square))
+        return result
+
     @classmethod
     def _impl_v7(cls, bb, inputs, attr, params):
+        if all(isinstance(getattr(inp, "ty", None), relax.TensorType) for inp in inputs):
+            base_dtype = str(inputs[0].ty.dtype.dtype)
+            exponent_dtype = str(inputs[1].ty.dtype.dtype)
+            if _relax_dtype_is_integer(base_dtype):
+                if all(isinstance(inp, tvm_tirx.ir.GenericConst) for inp in inputs):
+                    base = inputs[0].value.numpy()
+                    exponent = inputs[1].value.numpy()
+                    with _np.errstate(all="ignore"):
+                        if _relax_dtype_is_integer(exponent_dtype) and (exponent >= 0).all():
+                            output = _np.power(base, exponent)
+                        else:
+                            output = _np.power(base.astype("float64"), exponent.astype("float64"))
+                        output = output.astype(base_dtype)
+                    return relax.const(output, base_dtype)
+                return cls._integer_power(bb, inputs[0], inputs[1])
+            if exponent_dtype != base_dtype:
+                exponent = inputs[1]
+                if isinstance(exponent, tvm_tirx.ir.GenericConst):
+                    exponent = relax.const(exponent.value.numpy().astype(base_dtype), base_dtype)
+                else:
+                    exponent = relax.op.astype(exponent, base_dtype)
+                inputs = [inputs[0], exponent]
         return cls.base_impl(bb, inputs, attr, params)
 
 
