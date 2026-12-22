@@ -57,7 +57,7 @@ except ImportError as err:
 import tvm_ffi
 
 import tvm_tirx
-from tvm import relax, topi
+from tvm import relax, te, topi
 from tvm_tirx import tirx
 from tvm_tirx.ir import Expr as TvmExpr
 from tvm_tirx.ir import IRModule
@@ -2225,6 +2225,78 @@ class Shrink(OnnxOpConverter):
         return relax.op.where(x > lambd, x - bias, zeros) + relax.op.where(
             x < -lambd, x + bias, zeros
         )
+
+
+class DeformConv(OnnxOpConverter):
+    """Sample each kernel point, then reduce the sampled channels with a grouped 1x1 Conv."""
+
+    @classmethod
+    def _impl_v19(cls, bb, inputs, attr, params):
+        data, weight, offset, bias, mask = inputs[:5]
+        shapes = [bb.normalize(x).ty.shape.values for x in (data, weight, offset)]
+        if any(len(s) != 4 for s in shapes):
+            raise NotImplementedError("DeformConv currently supports only 2D convolution")
+        if not all(isinstance(d, tvm_tirx.ir.IntImm) for s in shapes for d in s):
+            raise NotImplementedError("DeformConv requires static tensor shapes")
+        (n, channels, height, width), (filters, depth, kh, kw), offsets = [
+            tuple(map(int, s)) for s in shapes
+        ]
+        groups = attr.get("group", 1)
+        offset_groups = attr.get("offset_group", 1)
+        if groups <= 0 or depth <= 0 or depth * groups != channels or filters % groups:
+            raise ValueError("Invalid DeformConv convolution groups")
+        if offset_groups <= 0 or channels % offset_groups:
+            raise ValueError("DeformConv offset_group must divide the input channels")
+        sy, sx = attr.get("strides", (1, 1))
+        dy, dx = attr.get("dilations", (1, 1))
+        if min(sy, sx, dy, dx, kh, kw) <= 0:
+            raise ValueError("DeformConv requires positive strides, dilations and kernel sizes")
+        if tuple(attr.get("kernel_shape", (kh, kw))) != (kh, kw):
+            raise ValueError("DeformConv kernel_shape does not match the weights")
+        top, left, bottom, right = attr.get("pads", (0, 0, 0, 0))
+        oh = (height + top + bottom - dy * (kh - 1) - 1) // sy + 1
+        ow = (width + left + right - dx * (kw - 1) - 1) // sx + 1
+        points = kh * kw
+        if offsets != (n, 2 * offset_groups * points, oh, ow):
+            raise ValueError("Incorrect DeformConv offset shape")
+        mask_shape = (n, offset_groups * points, oh, ow)
+        if mask is not None and tuple(bb.normalize(mask).ty.shape.values) != mask_shape:
+            raise ValueError("Incorrect DeformConv mask shape")
+
+        def sample(image, delta, modulation=None):
+            def at(b, index, i, j):
+                c, k = index // points, index % points
+                # Offset groups partition input channels independently of weight groups.
+                p = c // (channels // offset_groups) * points + k
+                y = i * sy - top + (k // kw) * dy + delta[b, 2 * p, i, j]
+                x = j * sx - left + (k % kw) * dx + delta[b, 2 * p + 1, i, j]
+                y0, x0 = te.floor(y).astype("int64"), te.floor(x).astype("int64")
+                fy, fx = y - y0, x - x0
+
+                def pixel(row, col):
+                    # Check each neighbor separately for fractional samples across an edge.
+                    return tirx.if_then_else(
+                        tirx.all(row >= 0, row < height, col >= 0, col < width),
+                        image[b, c, row, col],
+                        tirx.const(0, image.dtype),
+                    )
+
+                upper = pixel(y0, x0) * (1 - fx) + pixel(y0, x0 + 1) * fx
+                lower = pixel(y0 + 1, x0) * (1 - fx) + pixel(y0 + 1, x0 + 1) * fx
+                value = upper * (1 - fy) + lower * fy
+                if modulation is not None:
+                    value = value * modulation[b, p, i, j]
+                return value.astype(image.dtype)
+
+            return te.compute((n, channels * points, oh, ow), at, name="deform_conv_sample")
+
+        args = [data, offset] if mask is None else [data, offset, mask]
+        sampled = bb.emit_te(sample, *args)
+        kernel = relax.op.reshape(weight, (filters, depth * points, 1, 1))
+        result = relax.op.nn.conv2d(sampled, kernel, groups=groups)
+        if bias is not None:
+            result = relax.op.add(result, relax.op.reshape(bias, (1, filters, 1, 1)))
+        return result
 
 
 class Conv(OnnxOpConverter):
@@ -7025,6 +7097,7 @@ def _get_convert_map():
         "GlobalLpPool": GlobalLpPool,
         "MaxUnpool": MaxUnpool,
         "Conv": Conv,
+        "DeformConv": DeformConv,
         "ConvTranspose": ConvTranspose,
         "QLinearConv": QLinearConv,
         "Flatten": Flatten,
