@@ -96,11 +96,10 @@ App and load it from sandbox.  Instead, we need to build a list of libraries,
 pack them into the app bundle, launch the RPC server and connect to test the
 bundled libraries.  For more on the approach we use to work around this
 limitation, please take a look into section
-[Building TVM runtime and custom DSO loader integration](#building-tvm-runtime-and-custom-DSO-loader-plugin).
+[Building TVM runtime and custom DSO loader plugin](#building-tvm-runtime-and-custom-dso-loader-plugin).
 
-The test script [tests/ios_rpc_test.py](tests/ios_rpc_test.py) and
-[tests/ios_rpc_mobilenet.py](tests/ios_rpc_mobilenet.py) are good templates for
-demonstrating the workflow.
+The script [tests/ios_rpc_test.py](tests/ios_rpc_test.py) demonstrates the
+workflow in standalone, proxy, and tracker modes.
 
 We have three different modes for iOS RPC server:
 - [Standalone RPC](#standalone-rpc): In this mode RPC server open port on the device and listening. Then
