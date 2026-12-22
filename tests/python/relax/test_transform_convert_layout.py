@@ -172,6 +172,20 @@ def test_conv2d_symbolic():
     verify(Input, Expected)
 
 
+def test_matchcast_call():
+    @I.ir_module
+    class Input:
+        @R.function
+        def main(x: R.Tensor((), "int64")):
+            with R.dataflow():
+                lv = R.match_cast(R.reshape(x, R.shape([1])), R.Tensor((1,), "int64"))
+                gv = R.add(lv, lv)
+                R.output(gv)
+            return gv
+
+    verify(Input, Input)
+
+
 def test_conv2d_matchcast_bias():
     N = T.dynamic("N", "int64")
     C = T.dynamic("C", "int64")
