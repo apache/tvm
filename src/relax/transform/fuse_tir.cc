@@ -537,6 +537,15 @@ class FusedTIRConstructor : public ExprVisitor {
       func_info_.output_tensors.insert(tensors[i].get());
     }
 
+    // A fused call can only describe an input mutation through an aliased output.
+    for (const auto& [tensor, idx] : tensor_to_idx) {
+      if (func_info_.inplace_tensors.count(tensor.get())) {
+        TVM_FFI_CHECK(inplace_indices_.count(idx), ValueError)
+            << "FuseTIR cannot fuse " << func_name_ << ": input " << idx
+            << " is modified in-place but not returned";
+      }
+    }
+
     // Step 4. Create tirx::Function
     fused_tir_ = ConstructFunc();
   }
@@ -776,6 +785,7 @@ class FusedTIRConstructor : public ExprVisitor {
         auto it = func_info_.tensor_subst_map.find(tensor);
         TVM_FFI_ICHECK(it != func_info_.tensor_subst_map.end())
             << "Inplace output tensor " << tensor << " must be mapped to a defined input";
+        func_info_.inplace_tensors.insert((*it).second.get());
         output_tensors.push_back((*it).second);
         continue;
       }
@@ -935,6 +945,8 @@ class FusedTIRConstructor : public ExprVisitor {
     ffi::Map<tvm::Var, tirx::TensorVar> tensor_map;
     /*! \brief The output tensors among the function parameters. */
     std::unordered_set<const tvm::VarObj*> output_tensors;
+    /*! \brief Tensors updated by in-place calls, including intermediate tensors. */
+    std::unordered_set<const tvm::VarObj*> inplace_tensors;
     /*! \brief The name of the fused function */
     std::string global_name = "fused";
 
