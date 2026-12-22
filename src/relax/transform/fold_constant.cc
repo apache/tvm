@@ -25,11 +25,15 @@
 #include <tvm/ir/prim/op.h>
 #include <tvm/relax/analysis.h>
 #include <tvm/relax/expr_functor.h>
+#include <tvm/relax/op/op.h>
 #include <tvm/relax/op_attr.h>
 #include <tvm/relax/transform.h>
 #include <tvm/relax/type.h>
 #include <tvm/runtime/logging.h>
 #include <tvm/tirx/function.h>
+
+#include <unordered_set>
+#include <vector>
 
 namespace tvm {
 namespace relax {
@@ -39,6 +43,7 @@ class ConstantFolder : public ExprMutator {
  public:
   static Function Fold(Function func, IRModule ctx_module) {
     ConstantFolder folder(std::move(ctx_module));
+    folder.CollectInplaceProducers(func);
     func = RemoveAllUnused(folder(func)).as_or_throw<Function>();
     return func;
   }
@@ -309,7 +314,7 @@ class ConstantFolder : public ExprMutator {
     Call post_call = VisitExprPostOrder_(call).as_or_throw<Call>();
 
     // Check if it is useful to fold this call
-    if (!ShouldBeFolded(post_call)) return post_call;
+    if (inplace_producers_.count(call) || !ShouldBeFolded(post_call)) return post_call;
 
     static const Op call_tir_op = Op::Get("relax.call_tir");
     static const auto& infer_type_map = Op::GetAttrMap(tvm::op_attr::kInferType);
@@ -429,6 +434,37 @@ class ConstantFolder : public ExprMutator {
     }
     return ExprMutator::VisitExpr_(op);
   }
+
+  // A buffer written by call_tir_inplace must be allocated on each invocation.
+  // Find its producer before folding any bindings, including through Var aliases.
+  void CollectInplaceProducers(const Function& func) {
+    std::vector<Expr> targets;
+    PostOrderVisit(func->body, [&](const Expr& expr) {
+      if (const auto* call = expr.as<CallObj>()) {
+        if (const auto* attrs = call->attrs.as<CallTIRInplaceAttrs>()) {
+          const auto& args = call->args[1].as_or_throw<Tuple>()->fields;
+          for (int64_t index : attrs->inplace_indices) {
+            if (index >= 0) targets.push_back(args[index]);
+          }
+        }
+      }
+    });
+    if (targets.empty()) return;
+
+    auto bindings = AnalyzeVar2Value(func);
+    for (Expr target : targets) {
+      while (auto var = target.as<Var>()) {
+        auto value = bindings.Get(var.value());
+        if (!value) break;
+        target = value.value();
+      }
+      if (const auto* call = target.as<CallObj>()) {
+        inplace_producers_.insert(call);
+      }
+    }
+  }
+
+  std::unordered_set<const CallObj*> inplace_producers_;
 
   // cache for function build, via structural equality
   std::unordered_map<tirx::Function, ffi::Optional<ffi::Function>, ffi::StructuralHash,
