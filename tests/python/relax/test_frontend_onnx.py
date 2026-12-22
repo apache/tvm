@@ -10918,6 +10918,78 @@ def test_pool():
             )
 
 
+@pytest.mark.parametrize(
+    "x, x_zp, y_zp, attrs",
+    [
+        (
+            np.array([[[-128, -128, 1, 2, 2, 3, 3, 4, 4, 5, 127, 127]]], dtype="int8"),
+            3,
+            1,
+            {"kernel_shape": [2], "strides": [2], "auto_pad": "VALID"},
+        ),
+        (
+            np.array([[[1, 2], [2, 3], [3, 4], [4, 5]]], dtype="int8"),
+            3,
+            1,
+            {"kernel_shape": [2]},
+        ),
+        (
+            np.full((1, 1, 4), 4, dtype="uint8"),
+            0,
+            0,
+            {"kernel_shape": [3], "strides": [2], "ceil_mode": 1, "count_include_pad": 1},
+        ),
+        (
+            np.arange(24, dtype="uint8").reshape(1, 2, 3, 4),
+            8,
+            17,
+            {"kernel_shape": [2, 2], "pads": [1, 0, 0, 1], "count_include_pad": 1},
+        ),
+        (
+            np.arange(30, dtype="uint8").reshape(1, 3, 5, 2),
+            7,
+            11,
+            {
+                "kernel_shape": [2, 2],
+                "strides": [2, 2],
+                "auto_pad": "SAME_UPPER",
+                "channels_last": 1,
+            },
+        ),
+        (
+            np.arange(-27, 27, dtype="int8").reshape(1, 2, 3, 3, 3),
+            -3,
+            None,
+            {"kernel_shape": [2, 2, 2], "strides": [2, 2, 2], "auto_pad": "SAME_LOWER"},
+        ),
+    ],
+)
+def test_qlinearaveragepool(x, x_zp, y_zp, attrs):
+    dtype = helper.np_dtype_to_tensor_dtype(x.dtype)
+    inputs = ["x", "x_scale", "x_zp", "y_scale"]
+    initializers = [
+        helper.make_tensor("x_scale", TensorProto.FLOAT, [], [1.5]),
+        helper.make_tensor("x_zp", dtype, [], [x_zp]),
+        helper.make_tensor("y_scale", TensorProto.FLOAT, [], [0.5]),
+    ]
+    if y_zp is not None:
+        inputs.append("y_zp")
+        initializers.append(helper.make_tensor("y_zp", dtype, [], [y_zp]))
+
+    node = helper.make_node("QLinearAveragePool", inputs, ["y"], domain="com.microsoft", **attrs)
+    graph = helper.make_graph(
+        [node],
+        "qlinearaveragepool",
+        [helper.make_tensor_value_info("x", dtype, x.shape)],
+        [helper.make_tensor_value_info("y", dtype, [None] * x.ndim)],
+        initializer=initializers,
+    )
+    model = helper.make_model(
+        graph, opset_imports=[helper.make_opsetid("", 11), helper.make_opsetid("com.microsoft", 1)]
+    )
+    check_correctness(model, {"x": x}, opset=11, rtol=0, atol=0, check_dtypes=True)
+
+
 @pytest.mark.parametrize("p", [1, 3])
 def test_lppool_negative_input(p: int):
     input_data = np.array([[[-1.0, 2.0, -3.0, 4.0]]], dtype="float32")

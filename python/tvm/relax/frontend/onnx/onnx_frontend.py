@@ -4825,6 +4825,53 @@ class AveragePool(Pool):
     name = "avg_pool"
 
 
+class QLinearAveragePool(OnnxOpConverter):
+    """Convert com.microsoft.QLinearAveragePool with per-tensor quantization."""
+
+    @classmethod
+    def _impl_v1(cls, bb, inputs, attr, params):
+        x, x_scale, x_zero_point, y_scale, y_zero_point = inputs[:5]
+        dtype = str(x.ty.dtype.dtype)
+        if x_zero_point is None:
+            x_zero_point = relax.const(0, dtype)
+
+        channels_last = attr.get("channels_last", 0)
+        ndim = x.ty.ndim
+        if channels_last:
+            x = relax.op.permute_dims(x, [0, ndim - 1, *range(1, ndim - 1)])
+        data = bb.emit(relax.op.dequantize(x, x_scale, x_zero_point))
+        pooled = AveragePool._impl_v1(bb, [data], attr, params)
+
+        pool = pooled.attrs
+        is_global = not any(pool.padding) and _shapes_equal(
+            data.ty.shape.values[2:], pool.pool_size
+        )
+        if pool.ceil_mode and pool.count_include_pad:
+            # ONNX Runtime divides partial windows by the full kernel size.
+            rank = len(pool.pool_size)
+            pads = list(pool.padding)
+            for i, (kernel, stride) in enumerate(zip(pool.pool_size, pool.strides)):
+                pads[rank + i] = min(pads[rank + i] + stride - 1, kernel - 1)
+            pool_attr = dict(attr, pads=pads, auto_pad=b"NOTSET", ceil_mode=0)
+            pooled = AveragePool._impl_v1(bb, [data], pool_attr, params)
+
+        scaled = relax.op.divide(pooled, y_scale)
+        if y_zero_point is None:
+            rounded = relax.op.round(scaled)
+        else:
+            offset = relax.op.astype(y_zero_point, "float32")
+            # Only ONNX Runtime's global pooling path rounds before adding the zero point.
+            if is_global:
+                rounded = relax.op.add(relax.op.round(scaled), offset)
+            else:
+                rounded = relax.op.round(relax.op.add(scaled, offset))
+        limits = _np.iinfo(dtype)
+        y = relax.op.astype(relax.op.clip(rounded, limits.min, limits.max), dtype)
+        if channels_last:
+            y = relax.op.permute_dims(y, [0, *range(2, ndim), 1])
+        return y
+
+
 class LpPool(OnnxOpConverter):
     """Converts an onnx LpPool node into an equivalent Relax expression."""
 
@@ -7018,6 +7065,7 @@ def _get_convert_map():
         "Tile": Tile,
         "ReverseSequence": ReverseSequence,
         "AveragePool": AveragePool,
+        "QLinearAveragePool": QLinearAveragePool,
         "MaxPool": MaxPool,
         "LpPool": LpPool,
         "GlobalAveragePool": GlobalAveragePool,
