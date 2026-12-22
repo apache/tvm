@@ -541,6 +541,29 @@ def test_insert_inplace_calls():
     assert (expected == res.numpy()).all()
 
 
+@pytest.mark.parametrize("symbolic_right", [False, True])
+def test_inplace_after_inlining_leading_scalar(symbolic_right):
+    a = T.dynamic("a", "int64")
+    b = T.dynamic("b", "int64") if symbolic_right else 3
+
+    @I.ir_module
+    class Module:
+        @R.function
+        def main(left: R.Tensor((a, 2), "float32"), right: R.Tensor((b, 2), "float32")):
+            with R.dataflow():
+                joined = R.concat((left, right), axis=0)
+                out = R.multiply(R.const(0.2, "float32"), joined)
+                R.output(out)
+            return out
+
+    mod = DataflowUseInplaceCalls()(Module)
+    block = mod["main"].body.blocks[0]
+    call = block.bindings[-1].value
+    assert call.op.name == "relax.call_tir_inplace"
+    assert list(call.attrs.inplace_indices) == [0]
+    assert call.args[1].fields[0].same_as(block.bindings[0].var)
+
+
 def test_dynamic():
     a_dim = T.dynamic("a", "int64")
     b = T.dynamic("b", "int64")
