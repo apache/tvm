@@ -305,7 +305,8 @@ class LayoutConvertMutator : public ExprMutator {
   }
 
   void VisitBinding_(const MatchCastObj* binding) final {
-    if (!binding->var->IsInstance<DataflowVarObj>()) {
+    // An inline call has no recorded layout. Visit its arguments in their original layouts.
+    if (!binding->var->IsInstance<DataflowVarObj>() || binding->value->IsInstance<CallObj>()) {
       ExprMutator::VisitBinding_(binding);
       return;
     }
