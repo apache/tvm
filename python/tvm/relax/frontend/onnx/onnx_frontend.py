@@ -3600,6 +3600,36 @@ class Slice(OnnxOpConverter):
         return relax.op.dynamic_strided_slice(data_expr, full_starts, full_ends, full_steps)
 
 
+class CenterCropPad(OnnxOpConverter):
+    """Convert ONNX CenterCropPad using signed padding widths."""
+
+    @classmethod
+    def _impl_v18(cls, bb, inputs, attr, params):
+        data = inputs[0]
+        shape = get_constant(inputs[1], params)
+        if not isinstance(shape, tvm_tirx.ir.GenericConst):
+            raise ValueError("CenterCropPad requires a constant target shape.")
+        target = shape.value.numpy()
+        rank = _get_known_tensor_rank(data)
+        if rank is None or not isinstance(data.ty.shape, relax.ShapeExpr):
+            raise ValueError("CenterCropPad requires a known input shape.")
+        axes = _normalize_constant_axes(attr.get("axes", range(rank)), rank, "CenterCropPad")
+        if target.ndim != 1 or len(target) != len(axes):
+            raise ValueError("CenterCropPad expects a 1-D shape with one entry per axis.")
+        if _np.any(target < 0):
+            raise ValueError("CenterCropPad target dimensions must be non-negative.")
+
+        # TOPI pad crops for negative widths. Truncating toward zero puts the
+        # extra element on the trailing side for both odd crops and odd pads.
+        before = [0] * rank
+        after = [0] * rank
+        for axis, size in zip(axes, target.tolist()):
+            delta = size - data.ty.shape[axis]
+            before[axis] = tirx.truncdiv(delta, 2)
+            after[axis] = delta - before[axis]
+        return bb.emit_te(topi.nn.pad, data, before, after, 0)
+
+
 class Pad(OnnxOpConverter):
     """Converts an onnx Pad node into an equivalent Relax expression."""
 
@@ -7013,6 +7043,7 @@ def _get_convert_map():
         "ConstantOfShape": ConstantOfShape,
         "Slice": Slice,
         "Attention": Attention,
+        "CenterCropPad": CenterCropPad,
         "Pad": Pad,
         "Split": Split,
         "Tile": Tile,
