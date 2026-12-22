@@ -160,7 +160,8 @@ def numpy_unique(
             result_idx += 1
 
     if bool(return_inverse):
-        inverse_indices = result[result_idx]
+        # NumPy 2 can return input-shaped inverse indices, but Relax expects a vector.
+        inverse_indices = result[result_idx].reshape(-1)
         if not sorted:
             # Need to remap inverse indices to match reordered unique values
             _, orig_indices = np.unique(x_numpy, return_index=True, axis=axis)
@@ -168,10 +169,6 @@ def numpy_unique(
             inverse_mapping = np.empty_like(sort_order)
             inverse_mapping[sort_order] = np.arange(len(sort_order))
             inverse_indices = inverse_mapping[inverse_indices]
-        # ONNX spec: inverse_indices is always 1D
-        # When axis is None, it has length X.size (flattened)
-        # When axis is specified, it has length X.shape[axis]
-        # numpy.unique already returns 1D inverse_indices, so no reshaping needed
         output_list.append(tvm_tirx.runtime.tensor(inverse_indices))
         result_idx += 1
 
