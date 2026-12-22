@@ -3754,7 +3754,7 @@ def test_attention():
                     v_i0, v_i1, v_i2 = Ts.axis.remap("SSS", [i0, i1, i2])
                     Ts.reads(T_reshape_3[v_i0, v_i1, v_i2])
                     Ts.writes(trilu[v_i0, v_i1, v_i2])
-                    trilu[v_i0, v_i1, v_i2] = T.Select(v_i2 <= v_i1, T_reshape_3[v_i0, v_i1, v_i2], T.float32(0.0))
+                    trilu[v_i0, v_i1, v_i2] = T.Select(v_i2 <= v_i1, T_reshape_3[v_i0, v_i1, v_i2], T.float32(-340282346638528859811704183484516925440.0))
             for ax0, ax1, ax2, k2 in T.grid(T.int64(128), T.int64(16), T.int64(1), T.int64(8)):
                 with Ts.sblock("trilu_red"):
                     v_ax0, v_ax1, v_ax2, v_k2 = Ts.axis.remap("SSSR", [ax0, ax1, ax2, k2])
@@ -3837,6 +3837,27 @@ def test_attention():
     # fmt: on
     mod = LegalizeOps()(Attention)
     tvm_tirx.ir.assert_structural_equal(mod, Expected)
+
+
+def test_attention_negative_logits():
+    @tvm_tirx.script.ir_module
+    class Attention:
+        @R.function
+        def main(
+            q: R.Tensor((1, 2, 1, 1), "float32"),
+            k: R.Tensor((1, 2, 1, 1), "float32"),
+            v: R.Tensor((1, 2, 1, 1), "float32"),
+        ) -> R.Tensor((1, 2, 1, 1), "float32"):
+            return R.nn.attention(q, k, v, scale=T.FloatImm("float32", 1.0), causal_mask="TopLeft")
+
+    mod = LegalizeOps()(Attention)
+    ex = tvm.compile(mod, target="llvm")
+    vm = relax.VirtualMachine(ex, tvm_tirx.cpu())
+    q = np.ones((1, 2, 1, 1), dtype="float32")
+    k = -1000.0 * np.ones((1, 2, 1, 1), dtype="float32")
+    v = np.array([[[[1.0]], [[2.0]]]], dtype="float32")
+    out = vm["main"](tvm_tirx.runtime.tensor(q), tvm_tirx.runtime.tensor(k), tvm_tirx.runtime.tensor(v))
+    tvm_tirx.testing.assert_allclose(out.numpy(), np.array([[[[1.0]], [[1.5]]]], dtype="float32"))
 
 
 def test_dynamic_attention():
