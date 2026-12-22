@@ -1679,6 +1679,21 @@ def test_div_mode():
     verify_model(DivFloorModel(), example_args, {}, expected_div_floor)
 
 
+@pytest.mark.skipif(not env.has_llvm(), reason="need llvm")
+@pytest.mark.parametrize("affine", [True, False])
+def test_batch_norm_symbolic_channels(affine):
+    class BatchNorm(Module):
+        def forward(self, x, mean, var, weight=None, bias=None):
+            return torch.nn.functional.batch_norm(x, mean, var, weight, bias, training=False)
+
+    args = (torch.randn(10, 17), torch.randn(17), torch.rand(17) + 1)
+    if affine:
+        args += (torch.randn(17), torch.randn(17))
+    channels = torch.export.Dim("channels")
+    dynamic_shapes = ({1: channels},) + ({0: channels},) * (len(args) - 1)
+    verify_model_numerically(BatchNorm(), args, rtol=1e-5, atol=1e-6, dynamic_shapes=dynamic_shapes)
+
+
 def test_batchnorm2d():
     class BatchNorm2d1(Module):
         def __init__(self):

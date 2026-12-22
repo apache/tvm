@@ -132,17 +132,20 @@ class ExportedProgramImporter(BaseFXGraphImporter):
     ########## Neural Network ##########
 
     def _batch_norm(self, node: fx.Node, training: bool, return_tuple: bool = False) -> relax.Var:
-        import numpy as np
-
         x = self.env[node.args[0]]
-        channel = int(self.shape_of(x)[1])
-        dtype = x.ty.dtype.dtype
+
+        def param_or_default(arg, initializer):
+            if arg is not None:
+                return self.env[arg]
+            shape = relax.ShapeExpr([self.shape_of(x)[1]])
+            return self.block_builder.emit(initializer(shape, x.ty.dtype.dtype))
+
         scale = node.args[1] is not None
         center = node.args[2] is not None
-        weight = self.env.get(node.args[1], relax.const(np.ones(channel), dtype=dtype))
-        bias = self.env.get(node.args[2], relax.const(np.zeros(channel), dtype=dtype))
-        running_mean = self.env.get(node.args[3], relax.const(np.zeros(channel), dtype=dtype))
-        running_var = self.env.get(node.args[4], relax.const(np.ones(channel), dtype=dtype))
+        weight = param_or_default(node.args[1], relax.op.ones)
+        bias = param_or_default(node.args[2], relax.op.zeros)
+        running_mean = param_or_default(node.args[3], relax.op.zeros)
+        running_var = param_or_default(node.args[4], relax.op.ones)
 
         # After torch.export decomposition, batch_norm shows up as
         # _native_batch_norm_legit_* with signature (x, weight, bias, mean, var, momentum, eps).
