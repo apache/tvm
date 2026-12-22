@@ -44,6 +44,7 @@
 #include <tvm/tirx/analysis.h>
 #include <tvm/tirx/function.h>
 
+#include <map>
 #include <optional>
 
 #include "../../support/arena.h"
@@ -108,6 +109,97 @@ using support::LinkNode;
 
 constexpr uint32_t kMaxFusedOps = 256;
 
+/*!
+ * \brief Tracks which `MatchCast` introduces each symbolic variable, so that FuseOps can keep a
+ * binding that uses a symbolic variable behind the `MatchCast` that defines it.
+ *
+ * Such a use may have no relax::Var linking it ot the MatchCast, e.g. when the variable only
+ * appears in a call_tir's out_ty or in a scalar argument.
+ *
+ * The symbolic variables defined so far are tracked per function, seeded with those the
+ * parameters define. A `MatchCast` is the producer only of the variables it newly defines;
+ * re-matching an already defined variable only checks it. Producers are tracked per block, and
+ * only for dataflow blocks, since bindings are never reordered across blocks or in other blocks.
+ *
+ * \tparam Producer What identifies a producer (a graph node, or a fusion group).
+ */
+template <typename Producer>
+class SymbolicVarDefTracker {
+ public:
+  /*! \brief Start a new function, whose parameters define symbolic vars. */
+  void BeginFunction(const Function& func) {
+    defined_.clear();
+    producers_.clear();
+    for (const Var& param : func->params) {
+      for (const tvm::Var& var : DefinableTIRVarsInType(GetType(param))) {
+        defined_.insert(var);
+      }
+    }
+  }
+
+  /*! \brief Start a new block, whose MatchCasts are producers only if it can be reordered. */
+  void BeginBlock(bool reorderable) {
+    producers_.clear();
+    reorderable_ = reorderable;
+  }
+
+  /*!
+   * \brief Record the symbolic vars a MatchCast newly defines, with `producer` if reorderable.
+   * \return Whether `producer` became the producer of any variable.
+   */
+  bool Define(const MatchCastObj* match_cast, Producer producer) {
+    bool registered = false;
+    for (const tvm::Var& var : DefinableTIRVarsInType(match_cast->ty)) {
+      if (defined_.insert(var).second && reorderable_) {
+        size_t seq = producers_.size();
+        producers_.emplace(var, std::make_pair(seq, producer));
+        registered = true;
+      }
+    }
+    return registered;
+  }
+
+  /*!
+   * \brief Get the producers of the symbolic variables used by a binding, either in its result
+   * type or in its value, in the order the variables were defined (not in hash order). Each
+   * producer is returned once, with the first variable it provides.
+   */
+  std::vector<std::pair<tvm::Var, Producer>> ProducersUsedBy(const Binding& binding) const {
+    std::vector<std::pair<tvm::Var, Producer>> result;
+    if (producers_.empty()) {
+      return result;
+    }
+    std::map<size_t, std::pair<tvm::Var, Producer>> found;
+    auto visit = [&](const tvm::Var& var) {
+      if (auto it = producers_.find(var); it != producers_.end()) {
+        found.emplace(it->second.first, std::make_pair(var, it->second.second));
+      }
+    };
+    for (const tvm::Var& var : TIRVarsInType(GetType(binding->var))) {
+      visit(var);
+    }
+    for (const tvm::Var& var : FreeSymbolicVars(GetBoundValue(binding))) {
+      visit(var);
+    }
+    // One MatchCast may define several of the used variables, but is a single dependency.
+    for (auto& [seq, entry] : found) {
+      bool seen = std::any_of(result.begin(), result.end(),
+                              [&](const auto& r) { return r.second == entry.second; });
+
+      if (!seen) {
+        result.push_back(std::move(entry));
+      }
+    }
+    return result;
+  }
+
+ private:
+  std::unordered_set<tvm::Var> defined_;
+  /*! \brief Map from a symbolic var to its definition order and producer in the current block. */
+  std::unordered_map<tvm::Var, std::pair<size_t, Producer>> producers_;
+  bool reorderable_{false};
+};
+
 TVM_FFI_STATIC_INIT_BLOCK() {
   ::tvm::transform::PassContext::RegisterConfigOption<int64_t>("relax.FuseOps.max_depth");
 }
@@ -154,6 +246,8 @@ class GraphCreator : public ExprVisitor {
       : mod_(std::move(mod)), arena_(arena) {}
 
   void VisitExpr_(const FunctionObj* func) final {
+    symbolic_defs_.BeginFunction(ffi::GetRef<Function>(func));
+    mc_value_sources_.clear();
     for (const Var& param : func->params) {
       IndexedForwardGraph::Node* param_node = CreateNode(param.get());
       // The parameter is passed in from the outside, and thus it's marked as an external reference,
@@ -171,9 +265,24 @@ class GraphCreator : public ExprVisitor {
     ExprVisitor::VisitExpr_(func);
   }
 
+  void VisitBindingBlock(const BindingBlock& block) final {
+    symbolic_defs_.BeginBlock(/*reorderable=*/block->IsInstance<DataflowBlockObj>());
+    ExprVisitor::VisitBindingBlock(block);
+  }
+
   void VisitBinding_(const MatchCastObj* binding) final {
     IndexedForwardGraph::Node* node = CreateNode(binding->var.get());
     SetNodePattern(node, OpPatternKind::kOpaque);
+    AddSymbolicVarDefEdges(ffi::GetRef<Binding>(binding), node);
+    if (symbolic_defs_.Define(binding, node)) {
+      // Remember what the cast reads, for AddSymbolicVarDefEdges.
+      auto& sources = mc_value_sources_[node];
+      for (const Var& var : FreeVars(binding->value)) {
+        if (auto it = graph_.node_map.find(var.get()); it != graph_.node_map.end()) {
+          sources.push_back(it->second);
+        }
+      }
+    }
     AddToPostDFSOrder(node, binding->var.get());
   }
 
@@ -196,6 +305,7 @@ class GraphCreator : public ExprVisitor {
       // Case 3. The type of the expression is not fusion-supported.
       // In this case, we skip adding edges, adding an empty node into graph.
     }
+    AddSymbolicVarDefEdges(ffi::GetRef<Binding>(binding), node);
     AddToPostDFSOrder(node, binding->var.get());
   }
 
@@ -305,6 +415,26 @@ class GraphCreator : public ExprVisitor {
   /********** Helper Functions **********/
 
   /*!
+   * \brief Make a binding that uses a symbolic variable a successor of the MatchCast defining it,
+   * so it is not fused with what the MatchCast reads. Only MatchCasts whose symbolic variables are
+   * used get edges, so other MatchCasts do not constrain fusion.
+   * \param binding The binding being visited.
+   * \param node The graph node of the binding.
+   */
+  void AddSymbolicVarDefEdges(const Binding& binding, IndexedForwardGraph::Node* node) {
+    for (const auto& [var, producer] : symbolic_defs_.ProducersUsedBy(binding)) {
+      // Link the MatchCast to what it reads, the first time one of its symbolic vars is used.
+      if (auto it = mc_value_sources_.find(producer); it != mc_value_sources_.end()) {
+        for (IndexedForwardGraph::Node* source : it->second) {
+          AddEdge(source, producer, OpPatternKind::kOpaque);
+        }
+        mc_value_sources_.erase(it);
+      }
+      AddEdge(producer, node, OpPatternKind::kOpaque);
+    }
+  }
+
+  /*!
    * \brief Create a graph node corresponding to the input key
    * \param key The object which is used to create the graph node
    * \return The created graph node
@@ -383,6 +513,11 @@ class GraphCreator : public ExprVisitor {
   support::Arena* arena_;
   /*! \brief The created indexed forward graph */
   IndexedForwardGraph graph_;
+  /*! \brief The MatchCast that introduces each symbolic variable. */
+  SymbolicVarDefTracker<IndexedForwardGraph::Node*> symbolic_defs_;
+  /*! \brief The graph nodes read by each MatchCast value, until edges from them are added. */
+  std::unordered_map<IndexedForwardGraph::Node*, std::vector<IndexedForwardGraph::Node*>>
+      mc_value_sources_;
   /*! \brief The graph nodes whose patterns are set */
   std::unordered_set<IndexedForwardGraph::Node*> initialized_nodes_;
   /*! \brief The model params in the function input */
@@ -853,6 +988,7 @@ class OperatorFusor : public ExprMutator {
           !func->HasNonzeroAttr(tvm::relax::attr::kPrimitive.name) &&
           !func->GetAttr(tvm::relax::attr::kCodegen).has_value()) {
         outer_bindings_ = AnalyzeVar2Value(func);
+        symbolic_defs_.BeginFunction(func.as_or_throw<Function>());
         auto updated_func = VisitExpr(func).as_or_throw<Function>();
         builder_->UpdateFunction(gv, updated_func);
         outer_bindings_ = {};
@@ -874,8 +1010,21 @@ class OperatorFusor : public ExprMutator {
     return obj2group;
   }
 
+  BindingBlock VisitBindingBlock_(const BindingBlockObj* block) final {
+    // Bindings outside dataflow blocks are never reordered, but their MatchCasts still define
+    // symbolic vars.
+    symbolic_defs_.BeginBlock(/*reorderable=*/false);
+    for (const Binding& binding : block->bindings) {
+      if (const auto* match_cast = binding.as<MatchCastObj>()) {
+        symbolic_defs_.Define(match_cast, nullptr);
+      }
+    }
+    return ExprMutator::VisitBindingBlock_(block);
+  }
+
   BindingBlock VisitBindingBlock_(const DataflowBlockObj* block) final {
     group2func_.clear();
+    symbolic_defs_.BeginBlock(/*reorderable=*/true);
 
     // Step 1. Collect the bindings for each grouped function.
     CollectFuncBindings(block->bindings);
@@ -1029,12 +1178,7 @@ class OperatorFusor : public ExprMutator {
           // Only check those group defined before.
           // Skip the vars from input or groups with single binding.
           if (producer_group != cur_group) {
-            for (Group* depgroup : group_deps_[producer_group]) {
-              TVM_FFI_ICHECK(depgroup != cur_group)
-                  << "A cyclic dependency detected between the groups " << binding->var->name
-                  << " and " << used_var->name << " are in.";
-            }
-            group_deps_[cur_group].push_back(producer_group);
+            AddGroupDep(cur_group, producer_group, binding->var->name, used_var->name);
           }
 
           if (auto producer = group2func_.find(producer_group);
@@ -1051,7 +1195,39 @@ class OperatorFusor : public ExprMutator {
         TVM_FFI_ICHECK_NOTNULL(match_cast);
         PostOrderVisit(match_cast->value, update_boundary);
       }
+
+      // Step 3. A symbolic var may be used without any relax::Var linking the use to the MatchCast
+      // defining it, e.g. only in a call_tir's out_ty or in a scalar argument. Depend on the group
+      // of that MatchCast, so the use is not moved before the definition.
+      for (const auto& [used_tir_var, producer_group] : symbolic_defs_.ProducersUsedBy(binding)) {
+        if (producer_group != cur_group) {
+          AddGroupDep(cur_group, producer_group, binding->var->name, used_tir_var->name);
+        }
+      }
+
+      // Step 4. Record the symbolic vars a MatchCast newly defines, so later bindings (Step 3) can
+      // depend on it. Re-matching an already defined var only checks it and defines nothing.
+      if (const auto* match_cast = binding.as<MatchCastObj>()) {
+        symbolic_defs_.Define(match_cast, cur_group);
+      }
     }
+  }
+
+  /*!
+   * \brief Record that `cur_group` depends on `producer_group`, checking for cycles.
+   * \param cur_group The group of the binding with the dependency.
+   * \param producer_group The group being depended on.
+   * \param consumer_name The name of the dependent binding's var, used for the error message.
+   * \param producer_name The name of the dependent-on var, used for the error message.
+   */
+  void AddGroupDep(Group* cur_group, Group* producer_group, const ffi::String& consumer_name,
+                   const ffi::String& producer_name) {
+    for (Group* depgroup : group_deps_[producer_group]) {
+      TVM_FFI_ICHECK(depgroup != cur_group)
+          << "A cyclic dependency detected between the groups " << consumer_name << " and "
+          << producer_name << " are in.";
+    }
+    group_deps_[cur_group].push_back(producer_group);
   }
 
   /*!
@@ -1146,6 +1322,8 @@ class OperatorFusor : public ExprMutator {
    *       linear search is OK.
    */
   std::unordered_map<Group*, std::vector<Group*>> group_deps_;
+  /*! \brief The group of the MatchCast that introduces each symbolic var. */
+  SymbolicVarDefTracker<Group*> symbolic_defs_;
   /*! \brief Whether or not to lift bound constants to parameters of the grouped function. */
   bool lift_constants_{true};
 };
