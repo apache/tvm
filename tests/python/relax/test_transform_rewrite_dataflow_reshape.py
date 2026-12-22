@@ -549,6 +549,165 @@ def test_reshape_detect_nop():
     tvm_tirx.ir.assert_structural_equal(rewritten, Module)
 
 
+def test_no_rewrite_when_source_mutated_inplace():
+    """R.reshape is a view, so a copy of a tensor later written in-place must stay a copy."""
+
+    @tvm_tirx.script.ir_module
+    class Module:
+        @Ts.function(private=True)
+        def copy(
+            A: T.Tensor((T.int64(4),), "float32"),
+            B: T.Tensor((T.int64(4),), "float32"),
+        ):
+            for i in range(T.int64(4)):
+                with Ts.sblock("copy"):
+                    vi = Ts.axis.remap("S", [i])
+                    Ts.reads(A[vi])
+                    Ts.writes(B[vi])
+                    B[vi] = A[vi]
+
+        @Ts.function(private=True)
+        def add_one(A: T.Tensor((T.int64(4),), "float32")):
+            for i in range(T.int64(4)):
+                with Ts.sblock("add_one"):
+                    vi = Ts.axis.remap("S", [i])
+                    Ts.reads(A[vi])
+                    Ts.writes(A[vi])
+                    A[vi] = A[vi] + T.float32(1.0)
+
+        @R.function
+        def main(x: R.Tensor((4,), "float32")):
+            cls = Module
+            with R.dataflow():
+                y = R.call_tir(cls.copy, (x,), ty_args=[R.Tensor((4,), "float32")])
+                z = R.call_tir_inplace(
+                    cls.add_one, (x,), inplace_indices=[0], ty_args=[R.Tensor((4,), "float32")]
+                )
+                result = (y, z)
+                R.output(result)
+            return result
+
+    assert relax.analysis.has_reshape_pattern(Module["copy"])
+    rewritten = relax.transform.RewriteDataflowReshape()(Module)
+    tvm_tirx.ir.assert_structural_equal(rewritten, Module)
+
+
+def test_no_rewrite_when_result_mutated_inplace():
+    """Writing into the view would also overwrite its input."""
+
+    @tvm_tirx.script.ir_module
+    class Module:
+        @Ts.function(private=True)
+        def copy(
+            A: T.Tensor((T.int64(4),), "float32"),
+            B: T.Tensor((T.int64(4),), "float32"),
+        ):
+            for i in range(T.int64(4)):
+                with Ts.sblock("copy"):
+                    vi = Ts.axis.remap("S", [i])
+                    Ts.reads(A[vi])
+                    Ts.writes(B[vi])
+                    B[vi] = A[vi]
+
+        @Ts.function(private=True)
+        def add_one(A: T.Tensor((T.int64(4),), "float32")):
+            for i in range(T.int64(4)):
+                with Ts.sblock("add_one"):
+                    vi = Ts.axis.remap("S", [i])
+                    Ts.reads(A[vi])
+                    Ts.writes(A[vi])
+                    A[vi] = A[vi] + T.float32(1.0)
+
+        @R.function
+        def main(x: R.Tensor((4,), "float32")):
+            cls = Module
+            with R.dataflow():
+                y = R.call_tir(cls.copy, (x,), ty_args=[R.Tensor((4,), "float32")])
+                z = R.call_tir_inplace(
+                    cls.add_one, (y,), inplace_indices=[0], ty_args=[R.Tensor((4,), "float32")]
+                )
+                R.output(z)
+            return z
+
+    rewritten = relax.transform.RewriteDataflowReshape()(Module)
+    tvm_tirx.ir.assert_structural_equal(rewritten, Module)
+
+
+def test_rewrite_when_other_tensor_mutated_inplace():
+    @tvm_tirx.script.ir_module
+    class Module:
+        @Ts.function(private=True)
+        def copy(
+            A: T.Tensor((T.int64(4),), "float32"),
+            B: T.Tensor((T.int64(4),), "float32"),
+        ):
+            for i in range(T.int64(4)):
+                with Ts.sblock("copy"):
+                    vi = Ts.axis.remap("S", [i])
+                    Ts.reads(A[vi])
+                    Ts.writes(B[vi])
+                    B[vi] = A[vi]
+
+        @Ts.function(private=True)
+        def add_one(A: T.Tensor((T.int64(4),), "float32")):
+            for i in range(T.int64(4)):
+                with Ts.sblock("add_one"):
+                    vi = Ts.axis.remap("S", [i])
+                    Ts.reads(A[vi])
+                    Ts.writes(A[vi])
+                    A[vi] = A[vi] + T.float32(1.0)
+
+        @R.function
+        def main(x: R.Tensor((4,), "float32"), w: R.Tensor((4,), "float32")):
+            cls = Module
+            with R.dataflow():
+                y = R.call_tir(cls.copy, (x,), ty_args=[R.Tensor((4,), "float32")])
+                z = R.call_tir_inplace(
+                    cls.add_one, (w,), inplace_indices=[0], ty_args=[R.Tensor((4,), "float32")]
+                )
+                result = (y, z)
+                R.output(result)
+            return result
+
+    @tvm_tirx.script.ir_module
+    class Expected:
+        @Ts.function(private=True)
+        def copy(
+            A: T.Tensor((T.int64(4),), "float32"),
+            B: T.Tensor((T.int64(4),), "float32"),
+        ):
+            for i in range(T.int64(4)):
+                with Ts.sblock("copy"):
+                    vi = Ts.axis.remap("S", [i])
+                    Ts.reads(A[vi])
+                    Ts.writes(B[vi])
+                    B[vi] = A[vi]
+
+        @Ts.function(private=True)
+        def add_one(A: T.Tensor((T.int64(4),), "float32")):
+            for i in range(T.int64(4)):
+                with Ts.sblock("add_one"):
+                    vi = Ts.axis.remap("S", [i])
+                    Ts.reads(A[vi])
+                    Ts.writes(A[vi])
+                    A[vi] = A[vi] + T.float32(1.0)
+
+        @R.function
+        def main(x: R.Tensor((4,), "float32"), w: R.Tensor((4,), "float32")):
+            cls = Expected
+            with R.dataflow():
+                y: R.Tensor((4,), "float32") = R.reshape(x, R.shape([4]))
+                z = R.call_tir_inplace(
+                    cls.add_one, (w,), inplace_indices=[0], ty_args=[R.Tensor((4,), "float32")]
+                )
+                result = (y, z)
+                R.output(result)
+            return result
+
+    rewritten = relax.transform.RewriteDataflowReshape()(Module)
+    tvm_tirx.ir.assert_structural_equal(rewritten, Expected)
+
+
 def test_reshape_scalar():
     @tvm_tirx.script.ir_module
     class Module:
