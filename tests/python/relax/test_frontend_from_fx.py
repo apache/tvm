@@ -5514,6 +5514,38 @@ def test_scatter():
     verify_model(Scatter(), input_info, {}, expected)
 
 
+def test_scatter_add():
+    input_info = [([20, 20], "float32"), ([2, 5], "int64"), ([2, 5], "float32")]
+
+    class ScatterAdd(Module):
+        def forward(self, data, index, src):
+            return data.scatter_add(0, index, src)
+
+    @tvm_tirx.script.ir_module
+    class expected:
+        @R.function
+        def main(
+            inp_0: R.Tensor((20, 20), dtype="float32"),
+            inp_1: R.Tensor((2, 5), dtype="int64"),
+            inp_2: R.Tensor((2, 5), dtype="float32"),
+        ) -> R.Tensor((20, 20), dtype="float32"):
+            with R.dataflow():
+                lv: R.Tensor((20, 20), dtype="float32") = R.scatter_elements(
+                    inp_0, inp_1, inp_2, axis=0, reduction="add"
+                )
+                gv: R.Tensor((20, 20), dtype="float32") = lv
+                R.output(gv)
+            return gv
+
+    verify_model(ScatterAdd(), input_info, {}, expected)
+
+    class ScatterAddKwargs(Module):
+        def forward(self, data, index, src):
+            return data.scatter_add(dim=0, index=index, src=src)
+
+    verify_model(ScatterAddKwargs(), input_info, {}, expected)
+
+
 def test_slice_scatter():
     class SliceScatter1(Module):
         def forward(self, input, src):
