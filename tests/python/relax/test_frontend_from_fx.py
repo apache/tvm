@@ -2911,22 +2911,25 @@ def test_extended_unary_ops():
         ) -> R.Tensor((1, 3, 10, 10), dtype="float32"):
             # block 0
             with R.dataflow():
-                lv: R.Tensor((1, 3, 10, 10), dtype="float32") = R.broadcast_to(
-                    inp_0, R.shape([1, 3, 10, 10])
+                lv: R.Tensor((1, 3, 10, 10), dtype="float32") = R.maximum(inp_0, inp_0)
+                lv1: R.Tensor((1, 3, 10, 10), dtype="float32") = R.minimum(lv, inp_0)
+                lv2: R.Tensor((1, 3, 10, 10), dtype="float32") = R.clip(
+                    lv1, R.prim_value(T.float64("-inf")), R.prim_value(T.float64("inf"))
                 )
-                lv1: R.Tensor((1, 3, 10, 10), dtype="float32") = R.maximum(inp_0, lv)
-                lv2: R.Tensor((1, 3, 10, 10), dtype="float32") = R.broadcast_to(
-                    inp_0, R.shape([1, 3, 10, 10])
-                )
-                lv3: R.Tensor((1, 3, 10, 10), dtype="float32") = R.minimum(lv1, lv2)
-                lv4: R.Tensor((1, 3, 10, 10), dtype="float32") = R.clip(
-                    lv3, R.prim_value(T.float64("-inf")), R.prim_value(T.float64("inf"))
-                )
-                gv: R.Tensor((1, 3, 10, 10), dtype="float32") = lv4
+                gv: R.Tensor((1, 3, 10, 10), dtype="float32") = lv2
                 R.output(gv)
             return gv
 
     verify_model(ClampTensors(), input_info, {}, expected_clamp_tensors)
+
+    class ClampTensorBounds(Module):
+        def forward(self, input, minimum, maximum):
+            return torch.clamp(input, min=minimum, max=maximum)
+
+    bounds_input_info = [([2, 3, 4], "float32"), ([3, 1], "float32"), ([], "float32")]
+
+    graph_model = fx.symbolic_trace(ClampTensorBounds())
+    from_fx(graph_model, bounds_input_info)
 
     # dropout
     class Dropout1(Module):

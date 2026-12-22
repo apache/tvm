@@ -322,22 +322,30 @@ def test_extended_unary_ops():
             input: R.Tensor((1, 3, 10, 10), dtype="float32"),
         ) -> R.Tuple(R.Tensor((1, 3, 10, 10), dtype="float32")):
             with R.dataflow():
-                lv: R.Tensor((1, 3, 10, 10), dtype="float32") = R.broadcast_to(
-                    input, R.shape([1, 3, 10, 10])
+                lv: R.Tensor((1, 3, 10, 10), dtype="float32") = R.maximum(input, input)
+                lv1: R.Tensor((1, 3, 10, 10), dtype="float32") = R.minimum(lv, input)
+                lv2: R.Tensor((1, 3, 10, 10), dtype="float32") = R.clip(
+                    lv1, R.prim_value(T.float64("-inf")), R.prim_value(T.float64("inf"))
                 )
-                lv1: R.Tensor((1, 3, 10, 10), dtype="float32") = R.maximum(input, lv)
-                lv2: R.Tensor((1, 3, 10, 10), dtype="float32") = R.broadcast_to(
-                    input, R.shape([1, 3, 10, 10])
-                )
-                lv3: R.Tensor((1, 3, 10, 10), dtype="float32") = R.minimum(lv1, lv2)
-                lv4: R.Tensor((1, 3, 10, 10), dtype="float32") = R.clip(
-                    lv3, R.prim_value(T.float64("-inf")), R.prim_value(T.float64("inf"))
-                )
-                gv: R.Tuple(R.Tensor((1, 3, 10, 10), dtype="float32")) = (lv4,)
+                gv: R.Tuple(R.Tensor((1, 3, 10, 10), dtype="float32")) = (lv2,)
                 R.output(gv)
             return gv
 
     verify_model(ClampTensors(), example_args, {}, expected_clamp_tensors)
+
+    class ClampTensorBounds(Module):
+        def forward(self, input, minimum, maximum):
+            return torch.clamp(input, min=minimum, max=maximum)
+
+    bounds_example_args = (torch.randn(2, 3, 4), torch.randn(3, 1), torch.tensor(0.5))
+
+    from_exported_program(export(ClampTensorBounds(), args=bounds_example_args))
+
+    auto_shapes = ({0: torch.export.Dim.AUTO, 1: torch.export.Dim.AUTO}, None, None)
+    exported_program = export(ClampTensorBounds(), args=bounds_example_args, dynamic_shapes=auto_shapes)
+    relax.transform.LegalizeOps(target=tvm_tirx.target.Target("llvm"))(
+        from_exported_program(exported_program)
+    )
 
     # dropout
 
