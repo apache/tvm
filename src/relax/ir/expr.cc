@@ -427,8 +427,9 @@ ShapeExpr::ShapeExpr(ffi::Array<PrimExpr> values, Location loc) : Expr(ffi::Unsa
     if (value->IsInstance<IntImmObj>()) {
       return tvm::prim::cast(value, PrimType::Int(64));
     }
-    TVM_FFI_ICHECK(value.ty().MatchesElementType(DLDataTypeCode::kDLInt, 64))
-        << "the value in ShapeType can only have dtype of int64";
+    TVM_FFI_ICHECK(value.ty().IsScalar() &&
+                   value.ty().MatchesElementType(DLDataTypeCode::kDLInt, 64))
+        << "the value in ShapeType can only have dtype of int64 and must be scalar";
     return value;
   });
   n->loc = loc;
