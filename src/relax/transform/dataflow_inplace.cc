@@ -279,7 +279,7 @@ class AliasAnalyzer {
     std::unordered_set<int> ret;
 
     // cases for value:
-    // constant: it's a fresh index
+    // constant: its storage is shared across invocations and must not be overwritten
     // var: look up in alias map (-1 if not present)
     // op call: assume it's fresh (may need to make list of exceptions)
     // tuple: fresh entry in tuple index, recurse to determine indices for values
@@ -289,7 +289,9 @@ class AliasAnalyzer {
     // function constant: give them a fresh index (TODO: we can handle in more detail if this is a
     // case we need to support) prim value: fresh index if node: should not happen inside dataflow
     // block
-    if (value.as<GenericConstObj>() || value.as<FunctionObj>()) {
+    if (value.as<GenericConstObj>()) {
+      ret.insert(-1);
+    } else if (value.as<FunctionObj>()) {
       // TODO(@slyubomirsky): We will probably want special handling for closures
       ret.insert(get_fresh_idx());
     } else if (auto* target_var_node = value.as<VarObj>()) {
