@@ -6244,17 +6244,15 @@ class NonMaxSuppression(OnnxOpConverter):
             _, param_value = params[1][iou_threshold.name]
             iou_threshold = relax.const(float(param_value.numpy().item()), dtype="float32")
 
-        if score_threshold is not None and isinstance(score_threshold, tvm_tirx.ir.GenericConst):
-            score_threshold = float(score_threshold.value.numpy().item())
-        elif score_threshold is not None and isinstance(score_threshold, relax.Var):
-            var_name = score_threshold.name
-            if var_name in params[1]:
-                _, param_value = params[1][var_name]
-                score_threshold = float(param_value.numpy().item())
-            else:
-                score_threshold = 0.0  # Default value
-        else:
-            score_threshold = 0.0  # Default value
+        if score_threshold is None:
+            score_threshold = relax.const(-_np.inf, dtype="float32")
+        elif isinstance(score_threshold, tvm_tirx.ir.GenericConst):
+            score_threshold = relax.const(
+                float(score_threshold.value.numpy().item()), dtype="float32"
+            )
+        elif isinstance(score_threshold, relax.Var) and score_threshold.name in params[1]:
+            _, param_value = params[1][score_threshold.name]
+            score_threshold = relax.const(float(param_value.numpy().item()), dtype="float32")
 
         if center_point_box != 0:
             split_result = relax.op.split(boxes, 4, axis=2)
@@ -6276,7 +6274,7 @@ class NonMaxSuppression(OnnxOpConverter):
                 scores,
                 relax.const(max_output_boxes_per_class, dtype="int64"),
                 iou_threshold,
-                relax.const(score_threshold, dtype="float32"),
+                score_threshold,
                 output_format="onnx",
             )
         )

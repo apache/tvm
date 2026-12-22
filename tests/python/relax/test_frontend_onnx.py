@@ -13016,7 +13016,7 @@ class ExpectedNMSFourBoxesDefaultParams:
                 scores,
                 R.const(0, "int64"),
                 R.const(0.0, "float32"),
-                R.const(0.0, "float32"),
+                R.const(float("-inf"), "float32"),
                 "onnx",
             )
             lv1 = lv[0]
@@ -13040,7 +13040,7 @@ class ExpectedNMSFourBoxesWithMaxParam:
                 scores,
                 R.const(0, "int64"),
                 R.const(0.0, "float32"),
-                R.const(0.0, "float32"),
+                R.const(float("-inf"), "float32"),
                 "onnx",
             )
             lv1 = lv[0]
@@ -13191,6 +13191,66 @@ def test_nms_default_iou_threshold(second_box):
         opset=11,
         check_dtypes=True,
     )
+
+
+def test_nms_default_score_threshold():
+    """Omitting score_threshold must not filter out non-positive scores."""
+    node = helper.make_node("NonMaxSuppression", ["boxes", "scores", "max_output"], ["selected"])
+    graph = helper.make_graph(
+        [node],
+        "nms_default_score_threshold",
+        inputs=[
+            helper.make_tensor_value_info("boxes", TensorProto.FLOAT, [1, 3, 4]),
+            helper.make_tensor_value_info("scores", TensorProto.FLOAT, [1, 1, 3]),
+        ],
+        outputs=[helper.make_tensor_value_info("selected", TensorProto.INT64, [None, 3])],
+        initializer=[helper.make_tensor("max_output", TensorProto.INT64, [1], [10])],
+    )
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 11)])
+    check_correctness(
+        model,
+        inputs={
+            "boxes": np.array([[[0, 0, 1, 1], [2, 0, 3, 1], [4, 0, 5, 1]]], dtype="float32"),
+            "scores": np.array([[[0.9, 0.0, -0.5]]], dtype="float32"),
+        },
+        opset=11,
+        check_dtypes=True,
+    )
+
+
+@pytest.mark.parametrize("shape", [[], [1]])
+def test_nms_runtime_score_threshold(shape):
+    node = helper.make_node(
+        "NonMaxSuppression", ["boxes", "scores", "max_output", "iou", "score"], ["selected"]
+    )
+    graph = helper.make_graph(
+        [node],
+        "nms_runtime_score_threshold",
+        inputs=[
+            helper.make_tensor_value_info("boxes", TensorProto.FLOAT, [1, 3, 4]),
+            helper.make_tensor_value_info("scores", TensorProto.FLOAT, [1, 1, 3]),
+            helper.make_tensor_value_info("score", TensorProto.FLOAT, shape),
+        ],
+        outputs=[helper.make_tensor_value_info("selected", TensorProto.INT64, [None, 3])],
+        initializer=[
+            helper.make_tensor("max_output", TensorProto.INT64, [1], [10]),
+            helper.make_tensor("iou", TensorProto.FLOAT, [1], [0.0]),
+        ],
+    )
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 11)])
+    executable = relax.build(from_onnx(model), target="llvm")
+    vm = relax.VirtualMachine(executable, tvm_tirx.cpu())
+    boxes = tvm_tirx.runtime.tensor(
+        np.array([[[0, 0, 1, 1], [2, 0, 3, 1], [4, 0, 5, 1]]], dtype="float32")
+    )
+    scores = tvm_tirx.runtime.tensor(np.array([[[0.9, 0.0, -0.5]]], dtype="float32"))
+    for threshold, expected in [
+        (0.0, [[0, 0, 0]]),
+        (0.5, [[0, 0, 0]]),
+        (-0.6, [[0, 0, 0], [0, 0, 1], [0, 0, 2]]),
+    ]:
+        score = tvm_tirx.runtime.tensor(np.array(threshold, dtype="float32").reshape(shape))
+        np.testing.assert_array_equal(vm["main"](boxes, scores, score).numpy(), expected)
 
 
 @pytest.mark.parametrize("shape", [[], [1]])
