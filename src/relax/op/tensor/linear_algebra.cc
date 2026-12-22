@@ -174,6 +174,11 @@ Type InferTypeMatmul(const Call& call, const BlockBuilder& ctx) {
 }
 
 Call InferMixedPrecisionMatmul(const Call& call, DLDataType out_dtype) {
+  // Preserve integer accumulators, including those inferred from the operands.
+  const auto* result = call->ty.as<TensorTypeObj>();
+  if (result && !result->IsUnknownDtype() && result->dtype.value().MatchesCode(kDLInt, kDLUInt)) {
+    return call;
+  }
   return matmul(call->args[0], call->args[1], out_dtype).as_or_throw<Call>();
 }
 
