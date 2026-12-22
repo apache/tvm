@@ -15749,6 +15749,55 @@ def test_qlinearmatmul_singleton_scales_output_shape():
     np.testing.assert_array_equal(tvm_val_vv, ref_vv)
 
 
+def _make_mel_weight_matrix_model(num_bins, dft_length, lower, upper, dtype=None):
+    names = ["num_mel_bins", "dft_length", "sample_rate", "lower_edge_hertz", "upper_edge_hertz"]
+    values = [num_bins, dft_length, 16000, lower, upper]
+    initializers = [
+        helper.make_tensor(name, TensorProto.INT64 if i < 3 else TensorProto.FLOAT, [], [value])
+        for i, (name, value) in enumerate(zip(names, values))
+    ]
+    attrs = {} if dtype is None else {"output_datatype": dtype}
+    graph = helper.make_graph(
+        [helper.make_node("MelWeightMatrix", names, ["y"], **attrs)],
+        "mel_weight_matrix",
+        inputs=[],
+        outputs=[
+            helper.make_tensor_value_info(
+                "y", dtype or TensorProto.FLOAT, [dft_length // 2 + 1, num_bins]
+            )
+        ],
+        initializer=initializers,
+    )
+    return helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)])
+
+
+@pytest.mark.parametrize(
+    "num_bins, dft_length, lower, upper, dtype",
+    [
+        (80, 400, 0, 8000, None),
+        (8, 255, 125, 7500, TensorProto.DOUBLE),
+        (16, 8, 0, 8000, TensorProto.FLOAT),  # Several mel points map to the same DFT bin.
+    ],
+)
+def test_mel_weight_matrix(num_bins, dft_length, lower, upper, dtype):
+    model = _make_mel_weight_matrix_model(num_bins, dft_length, lower, upper, dtype)
+    check_correctness(model, opset=17, check_dtypes=True)
+
+
+def test_mel_weight_matrix_dynamic_input():
+    model = _make_mel_weight_matrix_model(8, 256, 0, 8000)
+    del model.graph.initializer[2]
+    model.graph.input.append(helper.make_tensor_value_info("sample_rate", TensorProto.INT64, []))
+    with pytest.raises(NotImplementedError, match="MelWeightMatrix requires constant inputs"):
+        from_onnx(model)
+
+
+def test_mel_weight_matrix_invalid_edges():
+    model = _make_mel_weight_matrix_model(8, 256, 4000, 2000)
+    with pytest.raises(ValueError, match="lower_edge_hertz"):
+        from_onnx(model)
+
+
 def test_dft():
     """Verify numerical correctness of DFT against ONNX Runtime."""
 
