@@ -21,7 +21,7 @@
 import tvm
 import tvm_tirx
 from tvm import te
-from tvm.topi.utils import nchw_pack_layout, nchw_xc_layout
+from tvm.topi.utils import equal_const_int, nchw_pack_layout, nchw_xc_layout
 
 from .. import tag
 
@@ -148,7 +148,12 @@ def get_inx(
     use_int_div=False,
 ):
     """Infer input x from output x with various coordinate transformation methods"""
-    scale_x = te.div(image_width.astype("float"), target_width.astype("float"))
+    # Empty output axes have no coordinates to sample. Avoid division by zero
+    # while constructing the compute body for their zero-iteration domain.
+    if equal_const_int(target_width, 0):
+        scale_x = tvm_tirx.tirx.const(0.0, "float32")
+    else:
+        scale_x = te.div(image_width.astype("float"), target_width.astype("float"))
     if coordinate_transformation_mode == "half_pixel":
         in_x = (x + 0.5) * scale_x - 0.5
     elif coordinate_transformation_mode == "align_corners":
