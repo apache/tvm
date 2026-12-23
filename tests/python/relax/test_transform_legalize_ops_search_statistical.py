@@ -16,11 +16,16 @@
 # under the License.
 # ruff: noqa: E501, F841
 
+import numpy as np
+import pytest
+
+import tvm
 import tvm_tirx
 import tvm_tirx.testing
 from tvm.relax import script as R
 from tvm.relax.transform import LegalizeOps
 from tvm.s_tir import script as Ts
+from tvm.testing import device_enabled
 from tvm_tirx.ir import TupleType as _TupleType
 from tvm_tirx.script import ir as I
 from tvm_tirx.script import tirx as T
@@ -907,6 +912,26 @@ def test_median():
 
     mod = LegalizeOps()(Median)
     tvm_tirx.ir.assert_structural_equal(mod, Expected)
+
+
+@pytest.mark.skipif(not device_enabled("llvm"), reason="LLVM not enabled")
+@pytest.mark.parametrize("keepdims", [False, True])
+@pytest.mark.parametrize("shape", [(), (6,), (2, 3), (3, 3, 1)])
+def test_median_all_axes_shape(shape, keepdims):
+    data = np.arange(np.prod(shape, dtype=int), dtype="float32").reshape(shape)
+    builder = tvm.relax.BlockBuilder()
+    var = tvm.relax.Var("x", R.Tensor(shape, "float32"))
+    with builder.function("main", [var]):
+        median = builder.emit(tvm.relax.op.median(var, keepdims=keepdims))
+        builder.emit_func_output(median)
+
+    dev = tvm_tirx.cpu()
+    vm = tvm.relax.VirtualMachine(tvm.compile(builder.get(), target="llvm"), dev)
+    actual = vm["main"](tvm_tirx.runtime.tensor(data, dev)).numpy()
+    expected_shape = (1,) * len(shape) if keepdims else ()
+    expected = np.quantile(data, 0.5, method="lower").reshape(expected_shape)
+    assert actual.dtype == data.dtype
+    np.testing.assert_array_equal(actual, expected)
 
 
 def test_std():
