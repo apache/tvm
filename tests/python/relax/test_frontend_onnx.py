@@ -8978,6 +8978,213 @@ def test_attention(dynamic):
     )
 
 
+_ATTENTION_INPUTS = ["Q", "K", "V", "attn_mask", "past_key", "past_value", "nonpad_kv_seqlen"]
+
+
+def _make_standard_attention_model(inputs, num_outputs=1, opset=23, **attrs):
+    """Build a model with one ai.onnx Attention node fed by the given inputs."""
+    names = [name if name in inputs else "" for name in _ATTENTION_INPUTS]
+    while not names[-1]:
+        names.pop()
+    outputs = ["Y", "present_key", "present_value", "qk_matmul_output"][:num_outputs]
+    node = helper.make_node("Attention", names, outputs, **attrs)
+    graph = helper.make_graph(
+        [node],
+        "standard_attention_test",
+        inputs=[
+            helper.make_tensor_value_info(
+                name, helper.np_dtype_to_tensor_dtype(inputs[name].dtype), inputs[name].shape
+            )
+            for name in names
+            if name
+        ],
+        outputs=[helper.make_tensor_value_info(name, TensorProto.FLOAT, None) for name in outputs],
+    )
+    return helper.make_model(graph, opset_imports=[helper.make_opsetid("", opset)])
+
+
+def _attention_case(q, k, v, **inputs):
+    rng = np.random.default_rng(0)
+    shapes = {"Q": q, "K": k, "V": v, **inputs}
+    return {name: rng.standard_normal(shape).astype("float32") for name, shape in shapes.items()}
+
+
+@pytest.mark.parametrize(
+    "inputs, num_outputs, attrs",
+    [
+        pytest.param(_attention_case((2, 4, 5, 8), (2, 4, 5, 8), (2, 4, 5, 8)), 1, {}, id="mha"),
+        pytest.param(
+            _attention_case((2, 4, 3, 8), (2, 4, 6, 8), (2, 4, 6, 8)),
+            1,
+            {"is_causal": 1},
+            id="causal_cross",
+        ),
+        pytest.param(
+            _attention_case((2, 5, 32), (2, 7, 16), (2, 7, 12)),
+            1,
+            {"q_num_heads": 4, "kv_num_heads": 2},
+            id="gqa_3d",
+        ),
+        pytest.param(
+            _attention_case(
+                (2, 4, 2, 8),
+                (2, 2, 2, 8),
+                (2, 2, 2, 8),
+                past_key=(2, 2, 3, 8),
+                past_value=(2, 2, 3, 8),
+            ),
+            3,
+            {"is_causal": 1},
+            id="past_kv",
+        ),
+        pytest.param(
+            _attention_case((2, 4, 5, 8), (2, 4, 5, 8), (2, 4, 5, 8), attn_mask=(2, 4, 5, 5)),
+            1,
+            {"is_causal": 1},
+            id="float_mask",
+        ),
+        pytest.param(
+            _attention_case((2, 4, 5, 8), (2, 4, 5, 8), (2, 4, 5, 8)),
+            1,
+            {"softcap": 2.0, "scale": 0.3},
+            id="softcap_scale",
+        ),
+    ],
+)
+def test_standard_attention(inputs, num_outputs, attrs):
+    model = _make_standard_attention_model(inputs, num_outputs, **attrs)
+    check_correctness(model, inputs, opset=23, rtol=1e-5, atol=1e-5)
+
+
+def test_standard_attention_bool_mask():
+    inputs = _attention_case((2, 4, 5, 8), (2, 4, 5, 8), (2, 4, 5, 8))
+    # Keep key 0 visible so that no query row is fully masked.
+    attn_mask = np.random.default_rng(1).random((2, 1, 5, 5)) > 0.4
+    attn_mask[..., 0] = True
+    inputs["attn_mask"] = attn_mask
+    model = _make_standard_attention_model(inputs, is_causal=1)
+    check_correctness(model, inputs, opset=23, rtol=1e-5, atol=1e-5)
+
+
+def _attention_reference(
+    q, k, v, attn_mask=None, nonpad_kv_seqlen=None, is_causal=0, softcap=0.0, **window
+):
+    """NumPy ONNX Attention for 4D inputs without a past cache and with a boolean mask.
+
+    Returns Y and the four qk_matmul_output modes: raw, softcapped, biased and softmaxed.
+    """
+    q_len, kv_len = q.shape[2], k.shape[2]
+    repeats = q.shape[1] // k.shape[1]
+    k, v = np.repeat(k, repeats, axis=1), np.repeat(v, repeats, axis=1)
+    sqrt_scale = np.float32(np.sqrt(1 / np.sqrt(q.shape[3])))
+    raw = (q * sqrt_scale) @ (k * sqrt_scale).transpose(0, 1, 3, 2)
+    capped = softcap * np.tanh(raw / softcap) if softcap > 0 else raw
+
+    query_pos = np.arange(q_len)[:, None]
+    if nonpad_kv_seqlen is not None:
+        # External cache: each batch's last query sits on its last valid key.
+        query_pos = query_pos + (nonpad_kv_seqlen - q_len).reshape(-1, 1, 1, 1)
+    key_pos = np.arange(kv_len)
+    allowed = np.ones(raw.shape, dtype=bool)
+    if attn_mask is not None:
+        # A mask shorter than the key sequence leaves the remaining keys masked.
+        padding = [(0, 0)] * (attn_mask.ndim - 1) + [(0, kv_len - attn_mask.shape[-1])]
+        allowed &= np.pad(attn_mask, padding)
+    if is_causal:
+        allowed &= key_pos <= query_pos
+    if window.get("left_window_size", -1) >= 0:
+        allowed &= query_pos - key_pos <= window["left_window_size"]
+    if window.get("right_window_size", -1) >= 0:
+        allowed &= key_pos - query_pos <= window["right_window_size"]
+    if nonpad_kv_seqlen is not None:
+        allowed &= key_pos < nonpad_kv_seqlen.reshape(-1, 1, 1, 1)
+
+    biased = np.where(allowed, capped, -np.inf).astype("float32")
+    with np.errstate(invalid="ignore"):
+        exp = np.exp(biased - biased.max(axis=-1, keepdims=True))
+        probs = exp / exp.sum(axis=-1, keepdims=True)
+    # A query row with no attendable key gives zeros, not NaN.
+    probs = np.where(allowed.any(axis=-1, keepdims=True), probs, 0).astype("float32")
+    return probs @ v, [raw, capped, biased, probs]
+
+
+# ONNX Runtime 1.23.2 in TVM CI returns NaN for fully masked rows (the spec now asks for
+# zeros), has no qk_matmul_output, and does not run Attention-24 or -25, so these cases
+# are checked against the NumPy reference above.
+@pytest.mark.parametrize(
+    "opset, q_len, kv_len, extra_inputs, attrs",
+    [
+        pytest.param(
+            23,
+            2,
+            3,
+            {"attn_mask": np.array([[True, False, True], [False, False, False]])},
+            {},
+            id="fully_masked_row",
+        ),
+        # The mask covers 3 of the 5 keys, so keys 3 and 4 are masked.
+        pytest.param(
+            23,
+            2,
+            5,
+            {"attn_mask": np.array([[True, True, False], [True, False, True]])},
+            {},
+            id="short_mask",
+        ),
+        # Only the padding mask hides keys 3-5 of batch 0.
+        pytest.param(24, 4, 6, {"nonpad_kv_seqlen": np.array([3, 6], "int64")}, {}, id="nonpad"),
+        # Batch 0 has 2 valid keys for 4 queries, so its first 2 queries see no key.
+        pytest.param(
+            24,
+            4,
+            6,
+            {"nonpad_kv_seqlen": np.array([2, 6], "int64")},
+            {"is_causal": 1},
+            id="nonpad_causal",
+        ),
+        # The right window reaches key 4 of batch 0, which only the padding mask hides.
+        pytest.param(
+            25,
+            4,
+            6,
+            {"nonpad_kv_seqlen": np.array([4, 6], "int64")},
+            {"left_window_size": 1, "right_window_size": 1},
+            id="sliding_window",
+        ),
+    ],
+)
+def test_standard_attention_numpy_reference(opset, q_len, kv_len, extra_inputs, attrs):
+    inputs = _attention_case((2, 4, q_len, 8), (2, 2, kv_len, 8), (2, 2, kv_len, 8))
+    inputs.update(extra_inputs)
+    model = _make_standard_attention_model(inputs, opset=opset, **attrs)
+    actual = run_in_tvm(model, inputs, opset=opset).numpy()
+    expected, _ = _attention_reference(
+        inputs["Q"],
+        inputs["K"],
+        inputs["V"],
+        inputs.get("attn_mask"),
+        inputs.get("nonpad_kv_seqlen"),
+        **attrs,
+    )
+    assert np.isfinite(actual).all()
+    tvm_tirx.testing.assert_allclose(actual, expected, rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.parametrize("mode", [0, 1, 2, 3])
+def test_standard_attention_qk_matmul_output(mode):
+    inputs = _attention_case((2, 4, 5, 8), (2, 4, 5, 8), (2, 4, 5, 8))
+    inputs["attn_mask"] = np.tril(np.ones((5, 5), dtype=bool))
+    model = _make_standard_attention_model(
+        inputs, num_outputs=4, softcap=2.0, qk_matmul_output_mode=mode
+    )
+    outputs = run_in_tvm(model, inputs, opset=23)
+    expected_y, expected_qk = _attention_reference(
+        inputs["Q"], inputs["K"], inputs["V"], inputs["attn_mask"], softcap=2.0
+    )
+    tvm_tirx.testing.assert_allclose(outputs[0].numpy(), expected_y, rtol=1e-5, atol=1e-5)
+    tvm_tirx.testing.assert_allclose(outputs[3].numpy(), expected_qk[mode], rtol=1e-5, atol=1e-5)
+
+
 def _make_pad_expected_ir(input_shape, pads, mode="constant", value=0.0, opset=14, axes=None):
     len_dim = len(pads) // 2
     np_pads = [(pads[i], pads[i + len_dim]) for i in range(len_dim)]

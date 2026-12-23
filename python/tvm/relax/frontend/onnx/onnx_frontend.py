@@ -3919,7 +3919,12 @@ class Expand(OnnxOpConverter):
 
 
 class Attention(OnnxOpConverter):
-    """Converts an onnx.microsoft Attention node into an equivalent Relax expression."""
+    """Converts an onnx Attention node into an equivalent Relax expression.
+
+    Two operators share this op_type. The com.microsoft contrib Attention takes a fused
+    input and weight plus a ``num_heads`` attribute. The standard ai.onnx Attention, added
+    in opset 23, takes separate Q, K and V. Nodes are told apart by their domain.
+    """
 
     @classmethod
     def _impl_v1(cls, bb, inputs, attr, params):
@@ -4043,6 +4048,180 @@ class Attention(OnnxOpConverter):
         # add placeholder for optional present state supported in the future
         placeholder = relax.const(0, dtype="float32")
         return relax.Tuple([output, placeholder])
+
+    @classmethod
+    def _impl_v23(cls, bb, inputs, attr, params):
+        if attr["tvm_custom"].get("domain") == "com.microsoft":
+            return cls._impl_v1(bb, inputs, attr, params)
+        return cls._convert_standard(bb, inputs, attr)
+
+    @staticmethod
+    def _split_heads(bb, x, num_heads):
+        """Reshape (batch, seq, heads * size) to (batch, heads, seq, size)."""
+        batch, seq_len, _ = x.ty.shape.values
+        x = bb.normalize(relax.op.reshape(x, (batch, seq_len, num_heads, -1)))
+        return bb.normalize(relax.op.permute_dims(x, [0, 2, 1, 3]))
+
+    @classmethod
+    def _convert_standard(cls, bb, inputs, attr):
+        """Convert the standard ai.onnx Attention (opset 23 and later)."""
+        query, key, value = inputs[0], inputs[1], inputs[2]
+        attn_mask, past_key, past_value, nonpad_kv_seqlen = inputs[3:7]
+        if (past_key is None) != (past_value is None):
+            raise ValueError("Attention needs past_key and past_value together.")
+        if nonpad_kv_seqlen is not None and past_key is not None:
+            raise ValueError("Attention does not allow nonpad_kv_seqlen with past_key.")
+
+        dtype = query.ty.dtype
+        is_3d = query.ty.ndim == 3
+        if is_3d:
+            if "q_num_heads" not in attr or "kv_num_heads" not in attr:
+                raise ValueError("Attention with 3D inputs needs q_num_heads and kv_num_heads.")
+            query = cls._split_heads(bb, query, attr["q_num_heads"])
+            key = cls._split_heads(bb, key, attr["kv_num_heads"])
+            value = cls._split_heads(bb, value, attr["kv_num_heads"])
+
+        past_len = 0
+        if past_key is not None:
+            past_len = past_key.ty.shape.values[2]
+            key = bb.normalize(relax.op.concat([past_key, key], axis=2))
+            value = bb.normalize(relax.op.concat([past_value, value], axis=2))
+        present_key, present_value = key, value
+
+        batch, q_heads, q_len, head_size = query.ty.shape.values
+        kv_heads, kv_len = key.ty.shape.values[1:3]
+        if (
+            isinstance(q_heads, tvm_tirx.ir.IntImm)
+            and isinstance(kv_heads, tvm_tirx.ir.IntImm)
+            and q_heads.value != kv_heads.value
+        ):
+            # Grouped-query attention: each K/V head serves q_heads // kv_heads query heads.
+            if q_heads.value % kv_heads.value != 0:
+                raise ValueError("Attention needs q_num_heads to be a multiple of kv_num_heads.")
+            repeats = q_heads.value // kv_heads.value
+            key = bb.normalize(relax.op.repeat(key, repeats, axis=1))
+            value = bb.normalize(relax.op.repeat(value, repeats, axis=1))
+
+        scale = attr.get("scale")
+        if scale is None:
+            if not isinstance(head_size, tvm_tirx.ir.IntImm):
+                raise ValueError("Attention needs a static head size when scale is not given.")
+            scale = 1.0 / math.sqrt(head_size.value)
+        # As in the spec, Q and K are each scaled by sqrt(scale) to keep the product in range.
+        sqrt_scale = relax.const(math.sqrt(scale), dtype)
+        key_t = relax.op.permute_dims(relax.op.multiply(key, sqrt_scale), [0, 1, 3, 2])
+        raw_qk = bb.normalize(relax.op.matmul(relax.op.multiply(query, sqrt_scale), key_t))
+        capped_qk = raw_qk
+        softcap = attr.get("softcap", 0.0)
+        if softcap > 0:
+            cap = relax.const(softcap, dtype)
+            capped_qk = bb.normalize(
+                relax.op.multiply(relax.op.tanh(relax.op.divide(raw_qk, cap)), cap)
+            )
+
+        bias = cls._attention_bias(
+            bb, attr, attn_mask, nonpad_kv_seqlen, q_len, kv_len, past_len, dtype
+        )
+        scores = capped_qk if bias is None else bb.normalize(relax.op.add(capped_qk, bias))
+
+        softmax_dtype = str(dtype)
+        if attr.get("softmax_precision") is not None:
+            softmax_dtype = get_type(attr["softmax_precision"])
+        probs = scores
+        if softmax_dtype != str(dtype):
+            probs = relax.op.astype(probs, softmax_dtype)
+        probs = relax.op.nn.softmax(probs, axis=-1)
+        if bias is not None:
+            # A query row with no attendable key gives a zero output row, not NaN.
+            # Count attendable keys rather than taking max(bias): the max reduction starts
+            # from the lowest finite value, so it never returns -inf.
+            attendable = relax.op.not_equal(bias, relax.const(float("-inf"), dtype))
+            attendable = relax.op.sum(relax.op.astype(attendable, "int32"), axis=-1, keepdims=True)
+            row_masked = relax.op.equal(attendable, relax.const(0, "int32"))
+            probs = relax.op.where(row_masked, relax.const(0, softmax_dtype), probs)
+        if softmax_dtype != str(dtype):
+            probs = relax.op.astype(probs, dtype)
+        probs = bb.normalize(probs)
+
+        output = bb.normalize(relax.op.matmul(probs, value))
+        if is_3d:
+            output = bb.normalize(relax.op.permute_dims(output, [0, 2, 1, 3]))
+            output = bb.normalize(relax.op.reshape(output, (batch, q_len, -1)))
+
+        num_outputs = attr["tvm_custom"]["num_outputs"]
+        if num_outputs == 1:
+            return output
+        results = [output, present_key, present_value]
+        if num_outputs == 4:
+            qk_outputs = [raw_qk, capped_qk, scores, probs]
+            results.append(qk_outputs[attr.get("qk_matmul_output_mode", 0)])
+        return relax.Tuple(results)
+
+    @staticmethod
+    def _attention_bias(bb, attr, attn_mask, nonpad_kv_seqlen, q_len, kv_len, past_len, dtype):
+        """Build the additive attention bias, or None when nothing is masked."""
+        zero = relax.const(0, dtype)
+        neg_inf = relax.const(float("-inf"), dtype)
+        key_pos = relax.op.reshape(relax.op.arange(0, kv_len, dtype="int64"), (1, kv_len))
+        allowed = []
+
+        bias = None
+        if attn_mask is not None:
+            if attn_mask.ty.dtype == "bool":
+                bias = relax.op.where(attn_mask, zero, neg_inf)
+            else:
+                bias = relax.op.astype(attn_mask, dtype)
+            bias = bb.normalize(bias)
+            # The mask may stop short of the total sequence; the keys after it are masked.
+            # A mask whose last axis is 1 is padded too, not broadcast over the keys.
+            mask_shape = attn_mask.ty.shape.values
+            mask_len = mask_shape[-1]
+            if isinstance(mask_len, tvm_tirx.ir.IntImm) and isinstance(kv_len, tvm_tirx.ir.IntImm):
+                needs_padding = mask_len.value < kv_len.value
+            else:
+                needs_padding = not mask_len.same_as(kv_len)
+            if needs_padding:
+                padding = relax.op.zeros([*mask_shape[:-1], kv_len - mask_len], str(dtype))
+                bias = bb.normalize(relax.op.concat([bias, padding], axis=-1))
+                mask_end = relax.op.shape_to_tensor(relax.ShapeExpr([mask_len]))
+                allowed.append(relax.op.less(key_pos, mask_end))
+
+        is_causal = attr.get("is_causal", 0) == 1
+        left_window = attr.get("left_window_size", -1)
+        right_window = attr.get("right_window_size", -1)
+        if is_causal or left_window >= 0 or right_window >= 0:
+            # Absolute position of each query. Masks are aligned to the end of the cache:
+            # past_key holds past_len earlier keys, and with nonpad_kv_seqlen each batch's
+            # last query sits on its last valid key.
+            if nonpad_kv_seqlen is not None:
+                offset = relax.op.reshape(nonpad_kv_seqlen, (-1, 1, 1, 1))
+                query_pos = relax.op.reshape(
+                    relax.op.arange(0 - q_len, 0, dtype="int64"), (1, 1, q_len, 1)
+                )
+                query_pos = relax.op.add(query_pos, offset)
+            else:
+                query_pos = relax.op.arange(past_len, past_len + q_len, dtype="int64")
+                query_pos = relax.op.reshape(query_pos, (q_len, 1))
+            query_pos = bb.normalize(query_pos)
+            if is_causal:
+                allowed.append(relax.op.less_equal(key_pos, query_pos))
+            if left_window >= 0:
+                distance = relax.op.subtract(query_pos, key_pos)
+                allowed.append(relax.op.less_equal(distance, relax.const(left_window, "int64")))
+            if right_window >= 0:
+                distance = relax.op.subtract(key_pos, query_pos)
+                allowed.append(relax.op.less_equal(distance, relax.const(right_window, "int64")))
+        if nonpad_kv_seqlen is not None:
+            valid_len = relax.op.reshape(nonpad_kv_seqlen, (-1, 1, 1, 1))
+            allowed.append(relax.op.less(key_pos, valid_len))
+        if not allowed:
+            return bias
+
+        allowed = functools.reduce(relax.op.logical_and, allowed)
+        structural_bias = bb.normalize(relax.op.where(allowed, zero, neg_inf))
+        if bias is None:
+            return structural_bias
+        return bb.normalize(relax.op.add(bias, structural_bias))
 
 
 class Identity(OnnxOpConverter):
@@ -7293,6 +7472,7 @@ class ONNXGraphImporter:
             attr["tvm_custom"] = {}
             attr["tvm_custom"]["name"] = i_name
             attr["tvm_custom"]["num_outputs"] = len(outputs)
+            attr["tvm_custom"]["domain"] = node.domain
 
             if op_name == "If":
                 cond = inputs[0]
@@ -7478,6 +7658,7 @@ class ONNXGraphImporter:
 
                 attr["tvm_custom"] = {}
                 attr["tvm_custom"]["name"] = node.name
+                attr["tvm_custom"]["domain"] = node.domain
                 outputs = self._get_node_outputs(node)
                 attr["tvm_custom"]["num_outputs"] = len(outputs)
 
