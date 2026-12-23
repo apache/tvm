@@ -10918,6 +10918,26 @@ def test_pool():
             )
 
 
+@pytest.mark.parametrize("padding", [0, 1])
+def test_max_pool_negative_infinity(padding):
+    input_shape = (1, 1, 2, 2)
+    output_shape = (1, 1, 1 + 2 * padding, 1 + 2 * padding)
+    node = helper.make_node("MaxPool", ["x"], ["y"], kernel_shape=[2, 2], pads=[padding] * 4)
+    graph = helper.make_graph(
+        [node],
+        "max_pool_negative_infinity",
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT, input_shape)],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT, output_shape)],
+    )
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 14)])
+    mod = from_onnx(model, keep_params_in_input=False)
+    vm = relax.VirtualMachine(relax.build(mod, target="llvm"), tvm_tirx.cpu())
+    data = tvm_tirx.runtime.tensor(np.full(input_shape, -np.inf, dtype="float32"))
+    np.testing.assert_array_equal(
+        vm["main"](data).numpy(), np.full(output_shape, -np.inf, dtype="float32")
+    )
+
+
 @pytest.mark.parametrize("p", [1, 3])
 def test_lppool_negative_input(p: int):
     input_data = np.array([[[-1.0, 2.0, -3.0, 4.0]]], dtype="float32")

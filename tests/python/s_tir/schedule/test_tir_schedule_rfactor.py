@@ -1809,6 +1809,18 @@ def test_reduction_rfactor_argmax_init_tensor_not_match():
         s.rfactor(ki, 1)
 
 
+def test_reduction_rfactor_max_pool():
+    data = te.placeholder((1, 1, 4), dtype="float32")
+    pool = topi.nn.pool1d(data, (4,), (1,), (1,), (0, 0), "max")
+    func = te.create_function([data, pool])
+    sch = tvm.s_tir.Schedule(func, debug_mask="all")
+    block = sch.get_sblock("pool_max")
+    _, _, _, reduction = sch.get_loops(block)
+    _, inner = sch.split(reduction, [None, 2])
+    sch.rfactor(inner, 0)
+    verify_trace_roundtrip(sch, mod=func)
+
+
 def test_reduction_rfactor_topi_argmax():
     A = te.placeholder((1, 32), dtype="int32")
     B = topi.argmax(A, axis=1)
