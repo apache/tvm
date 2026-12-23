@@ -3877,6 +3877,36 @@ def test_interpolate():
     verify_model(Interpolate9(), input_info, {}, expected9)
 
 
+@pytest.mark.parametrize(
+    "mode, scale, recompute, indices",
+    [
+        ("nearest", 1.6, None, [0, 0, 1, 1, 2, 3]),
+        ("nearest-exact", 1.6, None, [0, 0, 1, 2, 2, 3]),
+        # Only legacy nearest2d uses the 2x shortcut when the output width truncates to 8.
+        ("nearest", 2.24, False, [0, 0, 1, 1, 2, 2, 3, 3]),
+        ("nearest-exact", 2.24, False, [0, 0, 1, 1, 2, 2, 2, 3]),
+    ],
+)
+def test_interpolate_fractional_scale(mode, scale, recompute, indices):
+    class Interpolate(Module):
+        def forward(self, x):
+            return F.interpolate(
+                x, scale_factor=(1.0, scale), mode=mode, recompute_scale_factor=recompute
+            )
+
+    @tvm_tirx.script.ir_module
+    class Expected:
+        @R.function
+        def main(x: R.Tensor((1, 1, 2, 4), "float32")):
+            with R.dataflow():
+                lv = R.take(x, R.const(indices, "int32"), axis=3, mode="clip")
+                gv = lv
+                R.output(gv)
+            return gv
+
+    verify_model(Interpolate(), [([1, 1, 2, 4], "float32")], {}, Expected)
+
+
 def test_interpolate_nhwc_layout():
     input_info = [([1, 10, 10, 3], "float32")]
 
