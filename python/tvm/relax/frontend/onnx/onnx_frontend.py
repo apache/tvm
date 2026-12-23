@@ -6798,8 +6798,13 @@ class DFT(OnnxOpConverter):
         is_complex = int(data.ty.shape[-1]) == 2
 
         if is_complex:
-            x_re = bb.normalize(relax.op.strided_slice(data, axes=[-1], begin=[0], end=[1]))
-            x_im = bb.normalize(relax.op.strided_slice(data, axes=[-1], begin=[1], end=[2]))
+            component_axis = ndim - 1
+            x_re = bb.normalize(
+                relax.op.strided_slice(data, axes=[component_axis], begin=[0], end=[1])
+            )
+            x_im = bb.normalize(
+                relax.op.strided_slice(data, axes=[component_axis], begin=[1], end=[2])
+            )
             x_re = relax.op.squeeze(x_re, axis=[-1])
             x_im = relax.op.squeeze(x_im, axis=[-1])
         else:
@@ -6877,6 +6882,63 @@ class DFT(OnnxOpConverter):
         y_re = relax.op.expand_dims(y_re, axis=-1)
         y_im = relax.op.expand_dims(y_im, axis=-1)
         return relax.op.concat([y_re, y_im], axis=-1)
+
+
+class STFT(OnnxOpConverter):
+    """Frame a signal and apply a forward DFT to each complete frame."""
+
+    @staticmethod
+    def _positive_scalar(value, name, params):
+        value = get_constant(value, params)
+        if not isinstance(value, tvm_tirx.ir.GenericConst):
+            raise NotImplementedError(f"STFT requires a constant {name}.")
+        scalar = value.value.numpy()
+        if scalar.ndim != 0 or scalar.dtype not in ("int32", "int64") or scalar.item() <= 0:
+            raise ValueError(f"STFT {name} must be a positive integer scalar.")
+        return int(scalar.item())
+
+    @classmethod
+    def _impl_v17(cls, bb, inputs, attr, params):
+        signal, step, window, length = inputs[:4]
+        shape = bb.normalize(signal).ty.shape
+        if len(shape) != 3:
+            raise ValueError("STFT signal must have shape [batch, samples, 1 or 2].")
+        if not isinstance(shape[2], tvm_tirx.ir.IntImm):
+            raise NotImplementedError("STFT requires a static signal component count.")
+        components = int(shape[2])
+        if components not in (1, 2):
+            raise ValueError("STFT signal must have one or two components.")
+        onesided = attr.get("onesided", 1)
+        if onesided not in (0, 1) or (onesided and components == 2):
+            raise ValueError("STFT onesided must be 0 or 1 and must be 0 for complex signals.")
+
+        step = cls._positive_scalar(step, "frame_step", params)
+        if window is not None:
+            window_shape = bb.normalize(window).ty.shape
+            if len(window_shape) != 1:
+                raise ValueError("STFT window must be one-dimensional.")
+            if not isinstance(window_shape[0], tvm_tirx.ir.IntImm):
+                raise NotImplementedError("STFT requires a static window length.")
+
+        if length is not None:
+            length = cls._positive_scalar(length, "frame_length", params)
+        elif window is not None:
+            length = int(window_shape[0])
+        elif isinstance(shape[1], tvm_tirx.ir.IntImm):
+            length = int(shape[1])
+        else:
+            raise NotImplementedError("STFT requires a known frame_length for dynamic signals.")
+        if length <= 0 or (isinstance(shape[1], tvm_tirx.ir.IntImm) and length > int(shape[1])):
+            raise ValueError("STFT frame_length must be positive and fit within the signal.")
+        if window is not None and int(window_shape[0]) != length:
+            raise ValueError("STFT window size must match frame_length.")
+
+        # Sliding over all components at once gives a single position on that axis.
+        frames = bb.emit_te(topi.sliding_window, signal, 1, [length, components], [step, 1])
+        frames = relax.op.squeeze(frames, axis=[2])
+        if window is not None:
+            frames = relax.op.multiply(frames, relax.op.reshape(window, [length, 1]))
+        return DFT._dft(bb, frames, None, axis=2, inverse=0, onesided=onesided, params=params)
 
 
 def _get_convert_map():
@@ -7033,6 +7095,7 @@ def _get_convert_map():
         "Resize": Resize,
         "Einsum": Einsum,
         "DFT": DFT,
+        "STFT": STFT,
         "Range": Range,
         "OneHot": OneHot,
         "Unique": Unique,
