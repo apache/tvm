@@ -1650,6 +1650,52 @@ def test_reduction_rfactor_predicate():  # pylint: disable=invalid-name
         rf_block = s.rfactor(ko, 1)
 
 
+def test_reduction_rfactor_predicate_extent_less_than_factor():  # pylint: disable=invalid-name
+    # The reduction extent 3 is smaller than the split factor 4, so `k_0 * 4 + k_1 < 3` never
+    # holds for k_1 = 3 and B_rf[3, vi] is never initialized. The write-back block must skip it.
+    # fmt: off
+    @Ts.function
+    def before(A: T.Tensor((8, 3), "float32"), B: T.Tensor((8,), "float32")):
+        for i, k_0, k_1 in T.grid(8, 1, 4):
+            with Ts.sblock("B"):
+                Ts.where(k_0 * 4 + k_1 < 3)
+                vi = Ts.axis.S(8, i)
+                vk = Ts.axis.R(3, k_0 * 4 + k_1)
+                with Ts.init():
+                    B[vi] = 0.0
+                B[vi] = B[vi] + A[vi, vk]
+
+    @Ts.function
+    def expected(A: T.Tensor((8, 3), "float32"), B: T.Tensor((8,), "float32")):
+        B_rf = Ts.sblock_alloc_tensor((4, 8), "float32")
+        for i, k_0, k_1 in T.grid(8, 1, 4):
+            with Ts.sblock("B_rf"):
+                vk_1, vi, vk_0 = Ts.axis.remap("SSR", [k_1, i, k_0])
+                Ts.where(k_0 * 4 + k_1 < 3)
+                with Ts.init():
+                    B_rf[vk_1, vi] = T.float32(0)
+                B_rf[vk_1, vi] = B_rf[vk_1, vi] + A[vi, vk_0 * 4 + vk_1]
+        for i, k_1 in T.grid(8, 4):
+            with Ts.sblock("B"):
+                vk_1, vi = Ts.axis.remap("RS", [k_1, i])
+                Ts.where(k_1 < 3)
+                with Ts.init():
+                    B[vi] = T.float32(0)
+                B[vi] = B[vi] + B_rf[vk_1, vi]
+    # fmt: on
+
+    # debug_mask="all" is not used because rfactor marks the predicated rfactor block as affine,
+    # which the verifier rejects (see test_reduction_rfactor_predicate).
+    s = tvm.s_tir.Schedule(before)
+    B = s.get_sblock("B")
+    _, _, ki = s.get_loops(B)
+    rf_block = s.rfactor(ki, 0)
+    assert_structural_equal_ignore_global_symbol(s.mod["main"], expected)
+    assert s.get(rf_block).same_as(s.get(s.get_sblock("B_rf")))
+    assert s.get(B).same_as(s.get(s.get_sblock("B")))
+    verify_trace_roundtrip(s, mod=before, debug_mask="none")
+
+
 def test_reduction_rfactor_with_annotation():
     s = tvm.s_tir.Schedule(square_sum_with_annotation, debug_mask="all")
     C = s.get_sblock("C")
