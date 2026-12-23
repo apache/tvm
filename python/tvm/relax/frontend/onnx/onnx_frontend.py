@@ -5487,9 +5487,9 @@ class ReduceSumSquare(OnnxOpConverter):
         # If axes is empty and noop_with_empty_axes is 0, reduce all dimensions
         if not axes and not noop_with_empty_axes:
             return relax.op.sum(relax.op.multiply(data, data), None, keepdims)
-        # If axes is empty and noop_with_empty_axes is 1, return the input data unchanged.
+        # Empty axes skip the reduction, not the elementwise operation.
         elif not axes and noop_with_empty_axes:
-            return data
+            return relax.op.multiply(data, data)
         # If axes is provided, reduce over the specified axes
         else:
             return relax.op.sum(relax.op.multiply(data, data), axes, keepdims)
@@ -5523,9 +5523,9 @@ class ReduceL1(OnnxOpConverter):
         # If axes is empty and noop_with_empty_axes is 0, reduce all dimensions
         if not axes and not noop_with_empty_axes:
             return relax.op.sum(relax.op.abs(data), None, keepdims)
-        # If axes is empty and noop_with_empty_axes is 1, return the input data unchanged.
+        # Empty axes skip the reduction, not the elementwise operation.
         elif not axes and noop_with_empty_axes:
-            return data
+            return relax.op.abs(data)
         # If axes is provided, reduce over the specified axes
         else:
             return relax.op.sum(relax.op.abs(data), axes, keepdims)
