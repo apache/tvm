@@ -72,7 +72,7 @@ class Cache:
             with self.path.open("rb") as cache_file:
                 try:
                     cache = pickle.load(cache_file)
-                except pickle.UnpicklingError:
+                except (EOFError, pickle.UnpicklingError):
                     cache = {}
         else:
             cache = {}
