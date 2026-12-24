@@ -87,6 +87,29 @@ def test_gemv_rejects_all_batch_spatial_axes():
     assert scheduled["main"].attrs["tirx.is_scheduled"]
 
 
+def test_gemv_rejects_broadcast_spatial_loop():
+    @Ts.function(private=True)
+    def before(
+        data: T.Tensor((10, 5), "float16"),
+        mask: T.Tensor((10, 5), "bool"),
+        zero: T.Tensor((), "float16"),
+        output: T.Tensor((5, 10), "float16"),
+    ):
+        for i, j, k in T.grid(5, 10, 5):
+            with Ts.sblock("masked_sum"):
+                vi, vj, vk = Ts.axis.remap("SSR", [i, j, k])
+                with Ts.init():
+                    output[vi, vj] = T.float16(0)
+                output[vi, vj] += T.Select(mask[vj, vk], data[vj, vk], zero[()])
+
+    mod = tvm_tirx.IRModule({"main": before})
+    target = Target("nvidia/geforce-rtx-3090-ti")
+    rejected = dl.ApplyDefaultSchedule(dl.gpu.GEMV(), target=target)(mod)
+    tvm_tirx.ir.assert_structural_equal(rejected["main"], before)
+    scheduled = dl.ApplyDefaultSchedule(dl.gpu.GEMV(), dl.gpu.Fallback(), target=target)(mod)
+    assert scheduled["main"].attrs["tirx.is_scheduled"]
+
+
 def test_gemv_basic():
     # fmt: off
     n = T.dynamic("n", "int32")
