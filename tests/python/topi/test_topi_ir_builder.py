@@ -101,6 +101,31 @@ def test_imperative_search_scan_signal_and_unique():
     _check_stores(_calc_adjacent_diff(te.placeholder((4,), "int32")))
 
 
+@pytest.mark.parametrize("scan", [topi.cumsum, topi.cumprod])
+@pytest.mark.parametrize("exclusive", [False, True])
+def test_imperative_scan_empty_axis(scan, exclusive):
+    result = scan(te.placeholder((2, 0, 3), "float32"), axis=1, exclusive=exclusive)
+    stores = []
+    tvm_ffi.structural_walk(
+        result.op.body,
+        lambda node: stores.append(node) if isinstance(node, tvm_tirx.ir.TensorStore) else None,
+    )
+    assert not stores
+
+
+@pytest.mark.parametrize("scan", [topi.cumsum, topi.cumprod])
+@pytest.mark.parametrize("exclusive", [False, True])
+def test_imperative_scan_dynamic_axis_is_guarded(scan, exclusive):
+    axis_len = tirx.Var("axis_len", "int64")
+    result = scan(te.placeholder((axis_len,), "float32"), axis=0, exclusive=exclusive)
+    guards = []
+    tvm_ffi.structural_walk(
+        result.op.body,
+        lambda node: guards.append(node) if isinstance(node, tvm_tirx.ir.If) else None,
+    )
+    assert guards
+
+
 def test_imperative_sparse_reshape():
     _check_stores(
         topi.sparse_reshape(
