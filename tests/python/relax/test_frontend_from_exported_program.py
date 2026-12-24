@@ -7372,6 +7372,62 @@ def test_index_put():
     verify_model(IndexPutBatchedWithNone(), example_args_batched_none, {}, ExpectedBatchedWithNone)
 
 
+@pytest.mark.skipif(not device_enabled("llvm"), reason="LLVM is required")
+@pytest.mark.parametrize("accumulate", [False, True])
+@pytest.mark.parametrize(
+    "data_shape, index_values, values_shape",
+    [
+        ((4, 3), ([0, 2],), (2, 3)),
+        ((4, 3, 5), ([0, 2],), (2, 3, 5)),
+        ((4, 3), ([[0], [2]],), (2, 1, 3)),
+        ((4, 3, 5), ([[0], [2]], [0, 2]), (2, 2, 5)),
+    ],
+)
+def test_index_put_trailing_dimensions(data_shape, index_values, values_shape, accumulate):
+    class IndexPut(Module):
+        def forward(self, data, indices, values):
+            return data.index_put_(indices, values, accumulate=accumulate)
+
+    data = torch.arange(np.prod(data_shape), dtype=torch.float32).reshape(data_shape)
+    indices = tuple(torch.tensor(index, dtype=torch.int64) for index in index_values)
+    values = torch.arange(np.prod(values_shape), dtype=torch.float32).reshape(values_shape) + 1
+    model = IndexPut()
+    expected = model(data.clone(), indices, values).numpy().copy()
+    mod = from_exported_program(export(model, (data.clone(), indices, values)))
+    vm = relax.VirtualMachine(tvm.compile(mod, target="llvm"), tvm_tirx.cpu())
+    # Tuple inputs are flattened into separate parameters by the importer.
+    args = (data, *indices, values)
+    actual = vm["main"](*(tvm_tirx.runtime.tensor(arg.numpy().copy()) for arg in args))[0]
+    np.testing.assert_array_equal(actual.numpy(), expected)
+
+
+@pytest.mark.skipif(not device_enabled("llvm"), reason="LLVM is required")
+@pytest.mark.parametrize("indexing", ["rows", "rows_slice", "batched_rows"])
+def test_index_put_partial_assignment(indexing):
+    class Assignment(Module):
+        def forward(self, data, indices, values):
+            if indexing == "rows":
+                data[indices] = values
+            elif indexing == "rows_slice":
+                data[indices, :] = values
+            else:
+                data[:, indices] = values
+            return data
+
+    data_shape = (2, 4, 3) if indexing == "batched_rows" else (4, 3)
+    values_shape = (2, 2, 3) if indexing == "batched_rows" else (2, 3)
+    data = torch.arange(np.prod(data_shape), dtype=torch.float32).reshape(data_shape)
+    indices = torch.tensor([0, 2], dtype=torch.int64)
+    values = torch.arange(np.prod(values_shape), dtype=torch.float32).reshape(values_shape) + 20
+    model = Assignment()
+    expected = model(data.clone(), indices, values).numpy().copy()
+    mod = from_exported_program(export(model, (data.clone(), indices, values)))
+    vm = relax.VirtualMachine(tvm.compile(mod, target="llvm"), tvm_tirx.cpu())
+    args = (data, indices, values)
+    actual = vm["main"](*(tvm_tirx.runtime.tensor(arg.numpy().copy()) for arg in args))[0]
+    np.testing.assert_array_equal(actual.numpy(), expected)
+
+
 def test_index_put_with_tuple_output():
     class IndexPutTupleOutput(Module):
         def forward(self, x, buf, idx):

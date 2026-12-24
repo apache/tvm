@@ -2381,6 +2381,34 @@ class BaseFXGraphImporter(metaclass=abc.ABCMeta):
             else:
                 indices = relax.Tuple(indices)
 
+            # ATen leaves trailing full slices out of the index list (x[i] = v),
+            # while Relax index_put needs a coordinate tensor for every data axis.
+            trailing_ndim = tensor.ty.ndim - len(indices.fields)
+            if trailing_ndim > 0 and len(indices.fields) > 0:
+                data_shape = self.shape_of(tensor)
+                index_ndim = max(idx.ty.ndim for idx in indices.fields)
+                processed_indices = [
+                    self.block_builder.emit(
+                        relax.op.expand_dims(
+                            idx, axis=list(range(idx.ty.ndim, idx.ty.ndim + trailing_ndim))
+                        )
+                    )
+                    for idx in indices.fields
+                ]
+                for axis in range(trailing_ndim):
+                    dim = data_shape[len(indices.fields) + axis]
+                    coordinate = self.block_builder.emit(
+                        relax.op.arange(relax.prim_value(0), dim, relax.prim_value(1), "int64")
+                    )
+                    # The indexed region is the existing broadcast shape followed
+                    # by the omitted data dimensions, in the same order as values.
+                    shape = [1] * (index_ndim + trailing_ndim)
+                    shape[index_ndim + axis] = dim
+                    processed_indices.append(
+                        self.block_builder.emit(relax.op.reshape(coordinate, shape))
+                    )
+                indices = relax.Tuple(processed_indices)
+
         output = self.block_builder.emit(relax.op.index_put(tensor, indices, values, accumulate))
 
         target_name = (
