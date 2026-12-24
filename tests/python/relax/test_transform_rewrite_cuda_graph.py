@@ -707,6 +707,20 @@ def test_transform_is_no_op_when_disabled():
     tvm_tirx.ir.assert_structural_equal(Before, AfterWhenDisabled)
 
 
+def test_packed_call_with_data_dependent_shape():
+    @I.ir_module
+    class Before:
+        @R.function
+        def main(x: R.Tensor((8, 16), "float32")):
+            R.func_attr({"num_input": 0, "relax.force_pure": True})
+            # The input is fixed, but the result extent depends on its contents.
+            nz = R.call_packed("relax.run.nonzero", x, ty_args=[R.Tensor(dtype="int64", ndim=2)])
+            return nz
+
+    after = relax.transform.RewriteCUDAGraph()(Before)
+    tvm_tirx.ir.assert_structural_equal(after, Before)
+
+
 def test_static_args():
     @I.ir_module
     class Before:
