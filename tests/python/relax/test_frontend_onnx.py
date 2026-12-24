@@ -8826,6 +8826,69 @@ def test_slice_dynamic_shape():
     )
 
 
+@pytest.mark.parametrize(
+    "rank, interleaved, rotary_dim, positions, domain",
+    [
+        (4, 0, 0, "indices", ""),
+        (3, 1, 0, "none", ""),
+        (3, 0, 4, "indices", ""),
+        (4, 1, 4, "none", ""),
+        (4, 1, 0, "offset", "com.microsoft"),
+        (3, 1, 0, "indices", "com.microsoft"),
+        (3, 0, 4, "indices", "com.microsoft"),
+    ],
+)
+def test_rotary_embedding(rank, interleaved, rotary_dim, positions, domain):
+    batch, heads, seq, width = 2, 2, 3, 8
+    shape = (batch, heads, seq, width) if rank == 4 else (batch, seq, heads * width)
+    rng = np.random.default_rng(42)
+    cache_shape = (batch, seq) if positions == "none" else (7,)
+    angles = rng.standard_normal((*cache_shape, (rotary_dim or width) // 2)).astype("float32")
+    inputs = {
+        "x": rng.standard_normal(shape).astype("float32"),
+        "cos": np.cos(angles),
+        "sin": np.sin(angles),
+    }
+    if positions != "none":
+        ids = [2] if positions == "offset" else [[4, 1, 2], [6, 3, 0]]
+        inputs["ids"] = np.array(ids, dtype="int64")
+    names = ["x", "ids", "cos", "sin"] if domain else list(inputs)
+    attrs = {"interleaved": interleaved, "rotary_embedding_dim": rotary_dim}
+    if (rank == 3 and not domain) or (domain and rotary_dim):
+        attrs["num_heads"] = heads
+    node = helper.make_node("RotaryEmbedding", names, ["y"], domain=domain, **attrs)
+    graph = helper.make_graph(
+        [node],
+        "rotary_embedding",
+        [
+            helper.make_tensor_value_info(k, helper.np_dtype_to_tensor_dtype(v.dtype), v.shape)
+            for k, v in inputs.items()
+        ],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT, shape)],
+    )
+    imports = [helper.make_opsetid("", 23)]
+    if domain:
+        imports.append(helper.make_opsetid(domain, 1))
+    check_correctness(helper.make_model(graph, opset_imports=imports), inputs, opset=23)
+
+
+@pytest.mark.parametrize("dim", [3, 10])
+def test_rotary_embedding_invalid_width(dim):
+    node = helper.make_node("RotaryEmbedding", ["x", "cos", "sin"], ["y"], rotary_embedding_dim=dim)
+    graph = helper.make_graph(
+        [node],
+        "invalid_rotary_embedding",
+        [
+            helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 2, 3, 8]),
+            helper.make_tensor_value_info("cos", TensorProto.FLOAT, [1, 3, 4]),
+            helper.make_tensor_value_info("sin", TensorProto.FLOAT, [1, 3, 4]),
+        ],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 2, 3, 8])],
+    )
+    with pytest.raises(ValueError, match="even rotation width"):
+        from_onnx(helper.make_model(graph), opset=23)
+
+
 # TODO Enable dynamism
 @pytest.mark.parametrize("dynamic", [False])
 def test_attention(dynamic):
