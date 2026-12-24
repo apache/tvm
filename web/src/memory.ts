@@ -257,6 +257,19 @@ export class Memory {
     return this.loadByteArrayAsString(typeKeyPtr);
   }
   /**
+   * Read the reflected imports_ offset from ffi.Module's sole field.
+   * The wasm32 TVMFFITypeInfo and TVMFFIFieldInfo layouts are defined in tvm/ffi/c_api.h.
+   */
+  loadModuleImportsOffset(typeInfo: Pointer): number {
+    const numFields = this.loadI32(typeInfo + 32);
+    const fields = this.loadPointer(typeInfo + 40);
+    if (numFields !== 1 || !fields || this.loadByteArrayAsString(fields) !== "imports_") {
+      throw new Error("Missing ffi.Module imports_ reflection metadata");
+    }
+    return this.loadI64(fields + 48);
+  }
+
+  /**
    * Load small string from value pointer.
    * @param ffiAnyPtr The pointer to the value.
    * @returns The small string.
