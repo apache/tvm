@@ -69,7 +69,7 @@ def softmax_common(x, axis, use_fast_exp):
     if axis < 0:
         axis = len(shape) + axis
     if axis >= len(shape):
-        ValueError("axis parameter should be less than input dim")
+        raise ValueError("axis parameter should be less than input dim")
 
     k1 = te.reduce_axis((0, shape[axis]), name="k")
     k2 = te.reduce_axis((0, shape[axis]), name="k")
@@ -144,7 +144,7 @@ def log_softmax(x, axis=-1):
     if axis < 0:
         axis = len(shape) + axis
     if axis >= len(shape):
-        ValueError("axis parameter should be less than input dim")
+        raise ValueError("axis parameter should be less than input dim")
 
     k1 = te.reduce_axis((0, shape[axis]), name="k")
     k2 = te.reduce_axis((0, shape[axis]), name="k")
