@@ -183,6 +183,7 @@ def bucketize(
 class SearchSortedAttrs(Attrs):
     """Attributes for searchsorted operator"""
 
+
 def searchsorted(
     sorted_sequence: Expr,
     values: Expr,
@@ -192,7 +193,7 @@ def searchsorted(
     ty=None,
     loc: Location = UNKNOWN_LOC,
 ) -> Expr:
-    """Find indices where elements should be inserted to maintain order. 
+    """Find indices where elements should be inserted to maintain order.
     Similar to torch.searchsorted.
 
     Parameters
@@ -207,7 +208,8 @@ def searchsorted(
         Indicate the output data type. int32 if True, int64 otherwise. Default=False.
 
     right : Optional[bool]
-        Controls which index is returned if a value lands exactly on one of sorted values. Default=False.
+        Controls which index is returned if a value lands exactly on one of sorted values.
+        Default=False.
 
     Returns
     -------
@@ -220,4 +222,4 @@ def searchsorted(
         attrs=_make_attrs("relax.attrs.SearchSortedAttrs", out_int32=out_int32, right=right),
         loc=loc,
         ty=ty,
-    ) # type: ignore
+    )  # type: ignore
