@@ -21,6 +21,7 @@ import os
 import sys
 import time
 
+import numpy as np
 import pytest
 import tvm_ffi
 from tvm_ffi import register_global_func
@@ -34,6 +35,7 @@ from tvm.s_tir.meta_schedule.builder import (
     LocalBuilder,
     PyBuilder,
 )
+from tvm.s_tir.meta_schedule.builder.local_builder import default_build
 from tvm_tirx import script
 from tvm_tirx.script import tirx as T
 from tvm_tirx.target import Target
@@ -232,6 +234,45 @@ def test_meta_schedule_missing_build_func():
     pytest.importorskip("cloudpickle")
     with pytest.raises(ValueError):
         LocalBuilder(f_build="wrong-name")
+
+
+@pytest.mark.skipif(not tvm_tirx.runtime.enabled("llvm"), reason="LLVM is required")
+def test_default_build_does_not_import_tensor_intrin(monkeypatch):
+    """default_build lowers a scheduled IRModule without importing tensor intrinsics."""
+
+    @script.ir_module
+    class SmallMatmulModule:
+        @Ts.function
+        def matmul(
+            A: T.Tensor((16, 16), "float32"),
+            B: T.Tensor((16, 16), "float32"),
+            C: T.Tensor((16, 16), "float32"),
+        ) -> None:  # pylint: disable=no-self-argument
+            T.func_attr({"global_symbol": "matmul", "tirx.noalias": True})
+            for i, j, k in T.grid(16, 16, 16):
+                with Ts.sblock("matmul"):
+                    vi, vj, vk = Ts.axis.remap("SSR", [i, j, k])
+                    with Ts.init():
+                        C[vi, vj] = 0.0
+                    C[vi, vj] = C[vi, vj] + A[vi, vk] * B[vk, vj]
+
+    for mod_name in list(sys.modules):
+        if mod_name == "tvm.s_tir.tensor_intrin" or mod_name.startswith("tvm.s_tir.tensor_intrin."):
+            monkeypatch.delitem(sys.modules, mod_name, raising=False)
+
+    rt_mod = default_build(SmallMatmulModule, Target("llvm"), None)
+    assert "tvm.s_tir.tensor_intrin" not in sys.modules
+
+    dev = tvm_tirx.runtime.cpu(0)
+    a_np = np.random.default_rng(0).standard_normal((16, 16), dtype="float32")
+    b_np = np.random.default_rng(1).standard_normal((16, 16), dtype="float32")
+    c_tvm = tvm_tirx.runtime.empty((16, 16), "float32", dev)
+    rt_mod["matmul"](
+        tvm_tirx.runtime.tensor(a_np, dev),
+        tvm_tirx.runtime.tensor(b_np, dev),
+        c_tvm,
+    )
+    tvm_tirx.testing.assert_allclose(c_tvm.numpy(), a_np @ b_np, rtol=1e-5, atol=1e-5)
 
 
 if __name__ == "__main__":
