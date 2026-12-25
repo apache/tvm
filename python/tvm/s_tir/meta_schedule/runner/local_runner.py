@@ -136,11 +136,17 @@ def _worker_func(
     )
     f_cleanup: T_CLEANUP = get_global_func_with_default_on_worker(_f_cleanup, default_cleanup)
 
+    rt_mod: tvm_ffi.Module | None = None
+
     @contextmanager
     def resource_handler():
+        nonlocal rt_mod
         try:
             yield
         finally:
+            # Release the candidate module handle so its shared-library mappings
+            # are unloaded before the next trial rather than retained in frame locals.
+            rt_mod = None
             # Final step. Always clean up
             with Profiler.timeit("LocalRunner/cleanup"):
                 f_cleanup()
@@ -153,9 +159,9 @@ def _worker_func(
                     objects = tar.normalize_file_list_by_unpacking_tars(temp, [artifact_path])
                     library = temp.relpath("module.so")
                     cc.create_shared(library, objects)
-                    rt_mod = tvm_tirx.runtime.load_module(library)
+                    rt_mod = tvm_tirx.runtime.load_module(library, keep_module_alive=False)
             else:
-                rt_mod = tvm_tirx.runtime.load_module(artifact_path)
+                rt_mod = tvm_tirx.runtime.load_module(artifact_path, keep_module_alive=False)
         # Step 2: Allocate input arguments
         with Profiler.timeit("LocalRunner/alloc_argument"):
             device = tvm_ffi.device(device_type, 0)
