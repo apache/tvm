@@ -357,6 +357,56 @@ def test_conv2d_relu_conv2d():
     _assert_test(Input, Expected, Expected2)
 
 
+def _check_attention(op, *extra_args, **attrs):
+    qkv_type = R.Tensor((1, 4, 2, 8), "float32")
+    params = [relax.Var(name, qkv_type) for name in ("q", "k", "v")]
+    params.extend(extra_args)
+
+    def make_module(mixed):
+        bb = relax.BlockBuilder()
+        with bb.function("main", params):
+            with bb.dataflow():
+                args = params
+                if mixed:
+                    args = [
+                        bb.emit(R.astype(arg, "float16")) if arg.ty.dtype == "float32" else arg
+                        for arg in params
+                    ]
+                attn = op(*args, **attrs)
+                if mixed:
+                    attn = R.astype(bb.emit(attn), "float32")
+                out = bb.emit_output(attn)
+            bb.emit_func_output(out)
+        return bb.get()
+
+    expected = make_module(mixed=True)
+    _assert_test(make_module(mixed=False), expected, expected)
+
+
+def test_attention():
+    _check_attention(R.nn.attention, scale=0.5, causal_mask="BottomRight", window_size=2)
+
+
+def test_attention_bias():
+    bias = relax.Var("bias", R.Tensor((1, 2, 4, 4), "float32"))
+    _check_attention(R.nn.attention_bias, bias, scale=0.5, causal_mask="TopLeft")
+
+
+def test_attention_var_len():
+    offsets = R.Tensor((3,), "int32")
+    length = R.Tensor((), "int32")
+    _check_attention(
+        R.nn.attention_var_len,
+        relax.Var("seqstart_q", offsets),
+        relax.Var("max_seqlen_q", length),
+        relax.Var("seqstart_k", offsets),
+        relax.Var("max_seqlen_k", length),
+        scale=0.25,
+        causal_mask="BottomRight",
+        window_size=3,
+    )
+
+
 def test_gemm_add_silu():
     @I.ir_module
     class Input:
