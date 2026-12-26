@@ -688,68 +688,103 @@ class BaseFXGraphImporter(metaclass=abc.ABCMeta):
 
     ########## Binary Ops ##########
 
+    def _promote_binary_op_args(self, lhs, rhs, *, true_divide=False):
+        """Give tensor operands and Python scalars a common dtype before lowering."""
+        import torch
+
+        if isinstance(lhs, relax.Expr) and isinstance(rhs, relax.Expr):
+            if not isinstance(lhs.ty, relax.TensorType) or not isinstance(rhs.ty, relax.TensorType):
+                return lhs, rhs
+            dtype = self._promote_common_dtype(lhs.ty.dtype, rhs.ty.dtype)
+            if dtype is not None:
+                if lhs.ty.dtype != dtype:
+                    lhs = self.block_builder.emit(relax.op.astype(lhs, dtype))
+                if rhs.ty.dtype != dtype:
+                    rhs = self.block_builder.emit(relax.op.astype(rhs, dtype))
+            return lhs, rhs
+
+        tensor_first = isinstance(lhs, relax.Expr)
+        tensor, scalar = (lhs, rhs) if tensor_first else (rhs, lhs)
+        assert isinstance(tensor.ty, relax.TensorType)
+
+        # torch.result_type only promotes a tensor for a higher scalar category
+        # (bool < int < float). True division also promotes integral operands.
+        dtype = tensor.ty.dtype
+        if dtype.matches_code(DataTypeCode.INT, DataTypeCode.UINT, DataTypeCode.BOOL):
+            if true_divide or isinstance(scalar, float):
+                dtype = self._convert_data_type(torch.get_default_dtype())
+            elif dtype == "bool" and isinstance(scalar, int) and not isinstance(scalar, bool):
+                dtype = "int64"
+        if tensor.ty.dtype != dtype:
+            tensor = self.block_builder.emit(relax.op.astype(tensor, dtype))
+        scalar = relax.const(scalar, dtype)
+        return (tensor, scalar) if tensor_first else (scalar, tensor)
+
     def _binary_op(self, relax_op: Callable, intrinsic_op: Callable) -> Callable:
         from torch import fx
 
         def convert(node: fx.Node) -> relax.Var:
-            def promote_binary_op_args(lhs, rhs):
-                if isinstance(lhs, relax.Expr) and isinstance(rhs, relax.Expr):
-                    lhs_si = getattr(lhs, "ty", None)
-                    rhs_si = getattr(rhs, "ty", None)
-                    if isinstance(lhs_si, relax.TensorType) and isinstance(
-                        rhs_si, relax.TensorType
-                    ):
-                        target_dtype = self._promote_common_dtype(lhs_si.dtype, rhs_si.dtype)
-                        if target_dtype is not None:
-                            if lhs_si.dtype != target_dtype:
-                                lhs = self.block_builder.emit(relax.op.astype(lhs, target_dtype))
-                            if rhs_si.dtype != target_dtype:
-                                rhs = self.block_builder.emit(relax.op.astype(rhs, target_dtype))
-                    return lhs, rhs
-                elif isinstance(lhs, relax.Expr):
-                    assert isinstance(lhs.ty, relax.TensorType)
-                    return lhs, relax.const(rhs, lhs.ty.dtype)
-                elif isinstance(rhs, relax.Expr):
-                    assert isinstance(rhs.ty, relax.TensorType)
-                    return relax.const(lhs, rhs.ty.dtype), rhs
-                else:
-                    assert False
-
-            def call_binary_op(op, lhs, rhs):
-                lhs, rhs = promote_binary_op_args(lhs, rhs)
-                return self.block_builder.emit(op(lhs, rhs))
-
             lhs, rhs = self.retrieve_args(node)
+            if not any(
+                isinstance(getattr(arg, "ty", None), relax.TensorType) for arg in (lhs, rhs)
+            ):
+                return intrinsic_op(lhs, rhs)
 
-            if (isinstance(lhs, tvm_tirx.ir.Var) and isinstance(lhs.ty, relax.TensorType)) or (
-                isinstance(rhs, tvm_tirx.ir.Var) and isinstance(rhs.ty, relax.TensorType)
+            has_scalar = isinstance(lhs, int | float) or isinstance(rhs, int | float)
+            lhs, rhs = self._promote_binary_op_args(
+                lhs, rhs, true_divide=relax_op is relax.op.divide
+            )
+            if not has_scalar:
+                return self.block_builder.emit(relax_op(lhs, rhs))
+
+            dtype = lhs.ty.dtype
+            if relax_op is relax.op.add and dtype == "bool":
+                # PyTorch boolean addition is logical OR.
+                return self.block_builder.emit(relax.op.logical_or(lhs, rhs))
+
+            # TOPI power does not accept bfloat16, and CUDA fmod requires float32 or
+            # float64. Compute in float32 only for these ops, preserving the result dtype.
+            if (relax_op is relax.op.power and dtype == "bfloat16") or (
+                relax_op is relax.op.mod and dtype in ("float16", "bfloat16")
             ):
-                return call_binary_op(relax_op, lhs, rhs)
-            elif isinstance(lhs, tvm_tirx.ir.GenericConst) and not isinstance(
-                rhs, tvm_tirx.ir.GenericConst
-            ):
-                return call_binary_op(relax_op, lhs, relax.const(rhs, dtype=lhs.ty.dtype))
-            elif isinstance(rhs, tvm_tirx.ir.GenericConst) and not isinstance(
-                lhs, tvm_tirx.ir.GenericConst
-            ):
-                return call_binary_op(relax_op, relax.const(lhs, dtype=rhs.ty.dtype), rhs)
-            return intrinsic_op(lhs, rhs)
+                result = relax_op(relax.op.astype(lhs, "float32"), relax.op.astype(rhs, "float32"))
+                return self.block_builder.emit(relax.op.astype(result, dtype))
+            return self.block_builder.emit(relax_op(lhs, rhs))
 
         return convert
 
+    def _reciprocal(self, node: fx.Node) -> relax.Var:
+        # torch.export lowers scalar / tensor to reciprocal(tensor) * scalar.
+        lhs, rhs = self._promote_binary_op_args(1.0, self.env[node.args[0]])
+        return self.block_builder.emit(relax.op.divide(lhs, rhs))
+
     def _pow(self, node: fx.Node) -> relax.Var:
         lhs, rhs = self.retrieve_args(node)
+        # A boolean exponent selects between the integer scalar and one.
+        if (
+            isinstance(lhs, int)
+            and not isinstance(lhs, bool)
+            and isinstance(getattr(rhs, "ty", None), relax.TensorType)
+            and rhs.ty.dtype == "bool"
+        ):
+            return self.block_builder.emit(
+                relax.op.where(rhs, relax.const(lhs, "int64"), relax.const(1, "int64"))
+            )
+
         # torch integer pow returns an integer tensor, but relax.op.power legalizes to
         # TOPI power which requires floating-point inputs. Decompose an integer base with
         # a constant non-negative integer exponent into repeated multiplication instead.
         if (
             isinstance(lhs, relax.Expr)
             and isinstance(lhs.ty, relax.TensorType)
-            and lhs.ty.dtype.matches_code(DataTypeCode.INT, DataTypeCode.UINT)
+            and lhs.ty.dtype.matches_code(DataTypeCode.INT, DataTypeCode.UINT, DataTypeCode.BOOL)
             and isinstance(rhs, int)
-            and not isinstance(rhs, bool)
             and rhs >= 0
         ):
+            if lhs.ty.dtype == "bool":
+                lhs, _ = self._promote_binary_op_args(lhs, rhs)
+                if rhs > 0:
+                    return lhs
             if rhs == 0:
                 return self.block_builder.emit(relax.op.ones_like(lhs))
             result = lhs
@@ -760,15 +795,10 @@ class BaseFXGraphImporter(metaclass=abc.ABCMeta):
 
     def _div(self, node: fx.Node) -> relax.Var:
         args = self.retrieve_args(node)
-        inp_1 = args[0]
-        inp_2 = args[1]
-
-        # Handle scalar cases
-        if isinstance(inp_2, int | float):
-            inp_2 = relax.const(inp_2)
-
-        # Get rounding_mode from node kwargs
         rounding_mode = args[2] if len(node.args) > 2 else node.kwargs.get("rounding_mode", None)
+        inp_1, inp_2 = self._promote_binary_op_args(
+            args[0], args[1], true_divide=rounding_mode is None
+        )
 
         # Perform division based on rounding mode
         if rounding_mode is None:
@@ -784,28 +814,9 @@ class BaseFXGraphImporter(metaclass=abc.ABCMeta):
         else:
             raise ValueError(f"Unsupported rounding_mode: {rounding_mode}")
 
-    def _fmod(self, node: fx.Node):
-        args = self.retrieve_args(node)
-        lhs = args[0]
-        rhs = args[1]
-        if isinstance(lhs, relax.Expr) and isinstance(rhs, relax.Expr):
-            return self.block_builder.emit(relax.op.mod(lhs, rhs))
-        elif isinstance(lhs, relax.Expr):
-            rhs = relax.const(rhs, lhs.ty.dtype)
-        elif isinstance(rhs, relax.Expr):
-            lhs = relax.const(lhs, rhs.ty.dtype)
-        else:
-            assert False
-        return self.block_builder.emit(relax.op.mod(lhs, rhs))
-
     def _rsub(self, node: fx.Node) -> relax.Var:
         args = self.retrieve_args(node)
-        lhs = args[0]
-        rhs = args[1]
-
-        if isinstance(rhs, int | float):
-            rhs = relax.const(rhs)
-
+        lhs, rhs = self._promote_binary_op_args(args[0], args[1])
         return self.block_builder.emit(relax.op.subtract(rhs, lhs))
 
     def _isin(self, node: fx.Node) -> relax.Var:
