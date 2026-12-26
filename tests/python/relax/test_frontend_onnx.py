@@ -4751,6 +4751,51 @@ def test_mish():
     tvm_tirx.ir.assert_structural_equal(tvm_model, Expected)
 
 
+def _make_swiglu_model(shape_a, shape_b, attrs=None, dtype=TensorProto.FLOAT):
+    graph = helper.make_graph(
+        [helper.make_node("SwiGLU", ["a", "b"], ["y"], **(attrs or {}))],
+        "swiglu_test",
+        inputs=[
+            helper.make_tensor_value_info("a", dtype, shape_a),
+            helper.make_tensor_value_info("b", dtype, shape_b),
+        ],
+        outputs=[helper.make_tensor_value_info("y", dtype, shape_a)],
+    )
+    return helper.make_model(graph, opset_imports=[helper.make_opsetid("", 28)])
+
+
+@pytest.mark.parametrize("attrs", [{}, {"alpha": 0.5}, {"alpha": -2.0}, {"alpha": 0.0}])
+@pytest.mark.parametrize(
+    "dtype, rtol",
+    [
+        (TensorProto.BFLOAT16, 1e-2),
+        (TensorProto.FLOAT16, 5e-3),
+        (TensorProto.FLOAT, 1e-5),
+        (TensorProto.DOUBLE, 1e-12),
+    ],
+)
+@pytest.mark.parametrize("shape", [[2, 4], ["batch", 4]])
+def test_swiglu(attrs, dtype, rtol, shape):
+    # ONNX Runtime in TVM CI does not support opset 28, so verify against NumPy.
+    np_dtype = helper.tensor_dtype_to_np_dtype(dtype)
+    a = np.array([[1.0, -2.0, 3.0, 4.0], [-1.0, 0.0, -12.0, 30.0]], dtype=np_dtype)
+    b = np.array([[0.5, 1.0, -1.0, 2.0], [2.0, -1.0, 0.5, 1.0]], dtype=np_dtype)
+    a64 = a.astype(np.float64)
+    expected = a64 / (1 + np.exp(-attrs.get("alpha", 1.0) * a64)) * b
+
+    model = _make_swiglu_model(shape, shape, attrs, dtype)
+    output = run_in_tvm(model, inputs={"a": a, "b": b}, ir_version=None, opset=28).numpy()
+    assert output.dtype == np_dtype
+    np.testing.assert_allclose(output, expected, rtol=rtol, atol=1e-6)
+
+
+@pytest.mark.parametrize("shape_b", [[1, 4], [4]])
+def test_swiglu_rejects_broadcasting(shape_b):
+    model = _make_swiglu_model([2, 4], shape_b)
+    with pytest.raises(ValueError, match="identical shapes"):
+        from_onnx(model, opset=28)
+
+
 def test_prelu():
     def _assert_prelu_ir(slope_shape, expected, input_shape=(3, 32, 32)):
         prelu_node = helper.make_node("PRelu", ["a", "b"], ["c"])
