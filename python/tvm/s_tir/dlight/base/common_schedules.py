@@ -27,6 +27,8 @@ from ..analysis import SBlockInfo
 def try_inline(
     sch: s_tir.Schedule,
     blocks: list[SBlockInfo],
+    *,
+    skip_compute_inline: Callable[[SBlockInfo], bool] | None = None,
 ) -> list[SBlockInfo]:
     """Try to inline as many blocks as possible, and return the remaining blocks.
 
@@ -36,6 +38,8 @@ def try_inline(
         The TIR schedule used to inline blocks.
     blocks : List[SBlockInfo]
         The blocks to be inlined.
+    skip_compute_inline : Callable, optional
+        Predicate evaluated before each forward inline attempt on the current schedule.
 
     Returns
     -------
@@ -43,8 +47,10 @@ def try_inline(
         The remaining blocks that cannot be inlined.
     """
 
-    def _trial(func: Callable):
+    def _trial(func: Callable, skip=None):
         for i, block in enumerate(blocks):
+            if skip is not None and skip(block):
+                continue
             try:
                 func(block.block_rv)
             except:  # pylint: disable=bare-except
@@ -53,7 +59,7 @@ def try_inline(
         return None
 
     while True:
-        i = _trial(sch.compute_inline)
+        i = _trial(sch.compute_inline, skip_compute_inline)
         if i is None:
             i = _trial(sch.reverse_compute_inline)
         if i is None:
