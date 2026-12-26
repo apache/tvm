@@ -52,6 +52,75 @@ def test_gemv_rejects_composite_normalized_axis():
     tvm_tirx.ir.assert_structural_equal(scheduled["main"], before)
 
 
+def test_gemv_multi_index_vector_falls_back():
+    @Ts.function
+    def before(
+        A: T.Tensor((32, 16), "float32"),
+        x: T.Tensor((17,), "float32"),
+        y: T.Tensor((32,), "float32"),
+    ):
+        for i, k in T.grid(32, 16):
+            with Ts.sblock("gemv"):
+                vi, vk = Ts.axis.remap("SR", [i, k])
+                with Ts.init():
+                    y[vi] = T.float32(0)
+                y[vi] += A[vi, vk] * (x[vk] + x[vk + 1])
+
+    target = Target("nvidia/geforce-rtx-3090-ti")
+    assert dl.gpu.GEMV().apply(before, target, False) is None
+    assert dl.gpu.Reduction().apply(before, target, False) is None
+
+
+def test_gemv_multi_index_epilogue_falls_back():
+    @Ts.function
+    def before(
+        A: T.Tensor((32, 16), "float32"),
+        x: T.Tensor((16,), "float32"),
+        y: T.Tensor((31,), "float32"),
+    ):
+        tmp = Ts.sblock_alloc_tensor((32,), "float32")
+        for i, k in T.grid(32, 16):
+            with Ts.sblock("gemv"):
+                vi, vk = Ts.axis.remap("SR", [i, k])
+                with Ts.init():
+                    tmp[vi] = T.float32(0)
+                tmp[vi] += A[vi, vk] * x[vk]
+        for i in range(31):
+            with Ts.sblock("add"):
+                vi = Ts.axis.spatial(31, i)
+                y[vi] = tmp[vi] + tmp[vi + 1]
+
+    target = Target("nvidia/geforce-rtx-3090-ti")
+    assert dl.gpu.GEMV().apply(before, target, False) is None
+    assert dl.gpu.Reduction().apply(before, target, False) is None
+
+
+def test_gemv_multi_index_side_input():
+    # Only the read of tmp constrains where the epilogue can run.
+    @Ts.function
+    def before(
+        A: T.Tensor((32, 128), "float32"),
+        x: T.Tensor((128,), "float32"),
+        bias: T.Tensor((33,), "float32"),
+        y: T.Tensor((32,), "float32"),
+    ):
+        tmp = Ts.sblock_alloc_tensor((32,), "float32")
+        for i, k in T.grid(32, 128):
+            with Ts.sblock("gemv"):
+                vi, vk = Ts.axis.remap("SR", [i, k])
+                with Ts.init():
+                    tmp[vi] = T.float32(0)
+                tmp[vi] += A[vi, vk] * x[vk]
+        for i in range(32):
+            with Ts.sblock("add"):
+                vi = Ts.axis.spatial(32, i)
+                y[vi] = tmp[vi] + bias[vi] + bias[vi + 1]
+
+    target = Target("nvidia/geforce-rtx-3090-ti")
+    assert dl.gpu.GEMV().apply(before, target, False) is not None
+    assert dl.gpu.Reduction().apply(before, target, False) is not None
+
+
 def test_gemv_rejects_all_batch_spatial_axes():
     frames = T.dynamic("frames", "int64")
 

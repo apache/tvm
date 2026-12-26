@@ -18,12 +18,52 @@
 # ruff: noqa: E501, F841
 
 import tvm_tirx.testing
+from tvm.s_tir import Schedule
 from tvm.s_tir import dlight as dl
 from tvm.s_tir import script as Ts
 from tvm_tirx.ir import assert_structural_equal
 from tvm_tirx.script import ir as I
 from tvm_tirx.script import tirx as T
 from tvm_tirx.target import Target
+
+
+def test_reduction_multi_index_read_falls_back():
+    # Inlining the sliced row in matmul(slice(exp(x)), exp(x)) merges both reads of x.
+    @I.ir_module
+    class Before:
+        @Ts.function
+        def main(x: T.Tensor((16, 32), "float32"), y: T.Tensor((32,), "float32")):
+            for j, k in T.grid(32, 16):
+                with Ts.sblock("matmul"):
+                    vj, vk = Ts.axis.remap("SR", [j, k])
+                    with Ts.init():
+                        y[vj] = T.float32(0)
+                    y[vj] += T.exp(x[0, vk]) * T.exp(x[vk, vj])
+
+    target = Target("nvidia/geforce-rtx-3090-ti")
+    assert dl.gpu.Reduction().apply(Before["main"], target, False) is None
+    scheduled = dl.ApplyDefaultSchedule(
+        dl.gpu.GEMV(), dl.gpu.Reduction(), dl.gpu.Fallback(), target=target
+    )(Before)
+    assert scheduled["main"].attrs["tirx.is_scheduled"]
+
+
+def test_collect_block_iter_vars_from_extent():
+    @Ts.function
+    def before(x: T.Tensor((32, 16), "float32"), y: T.Tensor((32,), "float32")):
+        for i, k in T.grid(32, 16):
+            with Ts.sblock("sum"):
+                vi, vk = Ts.axis.remap("SR", [i, k])
+                Ts.reads(x[vi, 0 : vk + 1])
+                Ts.writes(y[vi])
+                with Ts.init():
+                    y[vi] = T.float32(0)
+                y[vi] += x[vi, 0] * x[vi, vk]
+
+    sch = Schedule(before)
+    block = sch.get(sch.get_sblock("sum"))
+    used = dl.analysis.collect_block_iter_vars_used_in_access_region(block, block.reads[0].region)
+    assert used == {it.var for it in block.iter_vars}
 
 
 def test_decode_gemv_1():

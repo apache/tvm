@@ -137,7 +137,7 @@ class Reduction(GPUScheduleRule):
             epilogue = None
         elif len(block_infos) == 2:
             epilogue = block_infos[1]
-            if not epilogue.is_injective():
+            if not epilogue.is_supported_reduction_epilogue(sch):
                 return None
         else:
             return None
@@ -152,6 +152,7 @@ class Reduction(GPUScheduleRule):
             or (not _has_reduction_loop(block_info))
             or len(block_stmt.writes) != 1
             or _get_reduction_expr(block_stmt) is None
+            or not block_info.has_only_point_accesses(sch)
         ):
             return None
         # Step 2. Normalize the block, merge spatial and reduction iters
