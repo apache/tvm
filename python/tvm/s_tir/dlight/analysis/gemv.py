@@ -88,20 +88,23 @@ def is_gemv(sch: s_tir.Schedule, block_info: SBlockInfo) -> list[tirx.Var] | Non
     conditions.append(len(block_stmt.reads) >= 2)
     conditions.append(len(block_stmt.writes) == 1)
     conditions.append(get_reduction_expr(block_stmt) is not None)
-    conditions.append(
-        len(collect_block_iter_vars_used_in_access_region(block_stmt, block_stmt.writes[0].region))
-        > 0
+    write_vars = collect_block_iter_vars_used_in_access_region(
+        block_stmt, block_stmt.writes[0].region
     )
+    if write_vars is None:
+        return None
+    conditions.append(len(write_vars) > 0)
     if not all(conditions):
         return None
 
     iter_num = len(block_stmt.iter_vars)
-    ret = [
-        read.source
-        for read in block_stmt.reads
-        if len(collect_block_iter_vars_used_in_access_region(block_stmt, read.region)) < iter_num
-        and len(collect_block_iter_vars_used_in_access_region(block_stmt, read.region)) > 0
-    ]
+    ret = []
+    for read in block_stmt.reads:
+        read_vars = collect_block_iter_vars_used_in_access_region(block_stmt, read.region)
+        if read_vars is None:
+            return None
+        if 0 < len(read_vars) < iter_num:
+            ret.append(read.source)
     return ret if 0 < len(ret) < len(block_stmt.reads) else None
 
 
@@ -111,20 +114,19 @@ def normalize(
 ) -> bool | None:
     """Normalize the main block."""
     block_stmt: s_tir.SBlock = sch.get(block_info.block_rv)
+    dominant_read = detect_dominant_read(block_stmt)
+    if dominant_read is None:
+        return None
     access = sym.normalize_to_iter_sum(
-        detect_dominant_read(block_stmt),
+        dominant_read,
         input_iters={i.var: i.dom for i in block_stmt.iter_vars},
     )
-    tensors_use_vars = [
-        collect_block_iter_vars_used_in_access_region(block_stmt, tensor.region)
-        for tensor in block_stmt.writes
-    ]
-    tensors_use_vars.extend(
-        [
-            collect_block_iter_vars_used_in_access_region(block_stmt, tensor.region)
-            for tensor in block_stmt.reads
-        ]
-    )
+    tensors_use_vars = []
+    for tensor in (*block_stmt.writes, *block_stmt.reads):
+        tensor_vars = collect_block_iter_vars_used_in_access_region(block_stmt, tensor.region)
+        if tensor_vars is None:
+            return None
+        tensors_use_vars.append(tensor_vars)
     if collect_vars_used_in_prim_expr(access.base) & set(
         iter_var.var for iter_var in block_stmt.iter_vars
     ):
