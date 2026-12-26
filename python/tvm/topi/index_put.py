@@ -99,7 +99,9 @@ def index_put(data, indices, values, accumulate=False):
             with T.parallel(0, full_range) as i:
                 T.tensor_store(out, T.tensor_indices(out, i), data[T.tensor_indices(data, i)])
 
-            with T.parallel(0, index_len) as k:
+            # Repeated indices would race on the read-modify-write of accumulate.
+            loop_kind = T.serial if accumulate else T.parallel
+            with loop_kind(0, index_len) as k:
                 # Decompose k into multi-dimensional broadcast index
                 k_temp = k
                 broadcast_indices = []
