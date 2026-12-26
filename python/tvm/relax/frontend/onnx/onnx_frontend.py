@@ -2802,30 +2802,29 @@ class ConstantOfShape(OnnxOpConverter):
     @classmethod
     def _impl_v9(cls, bb, inputs, attr, params):
         shape = get_constant(inputs[0], params)
-        # ONNX spec: `value` is optional and defaults to a zero float32 scalar.
-        # `get_numpy` requires a TensorProto, so dispatch on presence first.
+        # ONNX supplies a one-element tensor, but an empty shape requires a scalar.
         attr_value = attr.get("value")
-        value = get_numpy(attr_value) if attr_value is not None else 0
-        if isinstance(value, _np.ndarray):
-            dtype = str(value.dtype)
-        else:
-            dtype = "float32"
-        # If shape is a constant, treat it as a ShapeExpr.
+        value = get_numpy(attr_value).reshape(()) if attr_value is not None else _np.float32(0)
+        dtype = str(value.dtype)
+
         if isinstance(shape, tvm_tirx.ir.GenericConst):
             shape = relax.ShapeExpr(list(shape.value.numpy()))
+        elif not isinstance(shape, relax.ShapeExpr):
+            # LegalizeOps needs explicit dimensions for broadcast_to.
+            is_shape = isinstance(shape.ty, relax.ShapeType)
+            ndim = shape.ty.ndim if is_shape else _get_known_tensor_length(shape)
+            if ndim is None or ndim == -1:
+                ndim = attr["tvm_custom"].get("output_rank")
+            if ndim is None:
+                raise ValueError("ConstantOfShape requires a statically known output rank.")
+            if is_shape:
+                shape = _bind_shape_expr(bb, shape, ndim, "constant_of_shape_dim")
+            else:
+                shape = _tensor_to_shape_expr(bb, shape, ndim, "constant_of_shape_dim")
 
-        # Special case where requested shape are constant
-        if (
-            isinstance(shape, relax.ShapeExpr)
-            and len(shape) == 1
-            and all(isinstance(x, tvm_tirx.ir.IntImm) for x in shape)
-        ):
-            shape = [int(x) for x in shape]
-            return relax.const(_np.full(shape, value, dtype), dtype)
-
-        # Convert to shape expression from tensor if needed.
-        if not isinstance(shape, relax.ShapeExpr):
-            shape = relax.op.tensor_to_shape(shape)
+        # Keep folding constant vectors used in shape computations.
+        if len(shape) == 1 and isinstance(shape[0], tvm_tirx.ir.IntImm):
+            return relax.const(_np.full([int(shape[0])], value, dtype), dtype)
 
         return relax.op.broadcast_to(relax.const(value, dtype), shape)
 
@@ -3374,9 +3373,16 @@ def _tensor_to_shape_expr(
     """Convert a statically sized int64 tensor into a ShapeExpr."""
 
     shape_tensor = bb.match_cast(shape_tensor, relax.TensorType([shape_ndim], "int64"))
-    shape_dataflow_var = bb.emit(relax.op.tensor_to_shape(shape_tensor))
+    shape = bb.emit(relax.op.tensor_to_shape(shape_tensor))
+    return _bind_shape_expr(bb, shape, shape_ndim, prefix)
+
+
+def _bind_shape_expr(
+    bb: relax.BlockBuilder, shape: relax.Expr, shape_ndim: int, prefix: str
+) -> relax.ShapeExpr:
+    """Bind each runtime extent to a symbolic dimension."""
     shape_vars = [tirx.Var(f"{prefix}_{i}", "int64") for i in range(shape_ndim)]
-    bb.match_cast(shape_dataflow_var, relax.ShapeType(shape_vars))
+    bb.match_cast(shape, relax.ShapeType(shape_vars))
     return relax.ShapeExpr(shape_vars)
 
 
@@ -7278,6 +7284,7 @@ class ONNXGraphImporter:
 
     def _construct_nodes(self, graph: onnx.onnx_ml_pb2.GraphProto):
         """Nodes are stored as directed acyclic graph."""
+        value_shapes = None
         for node in graph.node:
             op_name = node.op_type
             attr = self._parse_attr(node)
@@ -7293,6 +7300,20 @@ class ONNXGraphImporter:
             attr["tvm_custom"] = {}
             attr["tvm_custom"]["name"] = i_name
             attr["tvm_custom"]["num_outputs"] = len(outputs)
+            if op_name == "ConstantOfShape" and _get_known_tensor_length(inputs[0]) is None:
+                # get_info treats a zero extent as symbolic. Recover the declared
+                # vector length (including zero) or the rank of the result.
+                if value_shapes is None:
+                    value_shapes = {
+                        info.name: info.type.tensor_type.shape.dim
+                        for info in (*graph.input, *graph.value_info, *graph.output)
+                        if info.type.tensor_type.HasField("shape")
+                    }
+                dims = value_shapes.get(node.input[0], ())
+                if len(dims) == 1 and dims[0].HasField("dim_value"):
+                    attr["tvm_custom"]["output_rank"] = dims[0].dim_value
+                elif outputs[0] in value_shapes:
+                    attr["tvm_custom"]["output_rank"] = len(value_shapes[outputs[0]])
 
             if op_name == "If":
                 cond = inputs[0]
