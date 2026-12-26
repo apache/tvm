@@ -97,10 +97,12 @@ def is_gemv(sch: s_tir.Schedule, block_info: SBlockInfo) -> list[tirx.Var] | Non
     conditions.append(len(block_stmt.writes) == 1)
     conditions.append(_get_reduction_expr(block_stmt) is not None)
     conditions.append(_has_pad_einsum_compatible_access(block_stmt))
-    conditions.append(
-        len(collect_block_iter_vars_used_in_access_region(block_stmt, block_stmt.writes[0].region))
-        > 0
+    write_vars = collect_block_iter_vars_used_in_access_region(
+        block_stmt, block_stmt.writes[0].region
     )
+    if write_vars is None:
+        return None
+    conditions.append(len(write_vars) > 0)
     if not all(conditions):
         return None
     const_iter_vars = set(
@@ -117,30 +119,26 @@ def is_gemv(sch: s_tir.Schedule, block_info: SBlockInfo) -> list[tirx.Var] | Non
     )
     if symbolic_iter_var.iter_type != s_tir.IterVar.DataPar:
         return None
-    ret = [
-        read.source
-        for read in block_stmt.reads
-        if len(
-            collect_block_iter_vars_used_in_access_region(block_stmt, read.region) & const_iter_vars
-        )
-        < len(const_iter_vars)
-        and len(
-            collect_block_iter_vars_used_in_access_region(block_stmt, read.region) & const_iter_vars
-        )
-        > 0
-    ]
+    ret = []
+    for read in block_stmt.reads:
+        read_vars = collect_block_iter_vars_used_in_access_region(block_stmt, read.region)
+        if read_vars is None:
+            return None
+        read_vars &= const_iter_vars
+        if 0 < len(read_vars) < len(const_iter_vars):
+            ret.append(read.source)
     return ret if 0 < len(ret) < len(block_stmt.reads) else None
 
 
-def detect_dominant_read(block: s_tir.SBlock, const_iter_vars: set[tirx.Var]) -> tirx.Expr:
+def detect_dominant_read(block: s_tir.SBlock, const_iter_vars: set[tirx.Var]) -> tirx.Expr | None:
     """Detect the dominant read indices in the block."""
     dominant_read = None
     num_read_iters = -1
     for tensor_region in block.reads:
-        tir_vars = (
-            collect_block_iter_vars_used_in_access_region(block, tensor_region.region)
-            & const_iter_vars
-        )
+        tir_vars = collect_block_iter_vars_used_in_access_region(block, tensor_region.region)
+        if tir_vars is None:
+            return None
+        tir_vars &= const_iter_vars
         if num_read_iters < len(tir_vars):
             num_read_iters = len(tir_vars)
             dominant_read = tensor_region
@@ -162,20 +160,19 @@ def normalize(
     dynamic_iter_vars = set(
         iter_var.var for iter_var in block_stmt.iter_vars if iter_var.var not in const_iter_vars
     )
+    dominant_read = detect_dominant_read(block_stmt, const_iter_vars)
+    if dominant_read is None:
+        return None
     access = sym.normalize_to_iter_sum(
-        detect_dominant_read(block_stmt, const_iter_vars),
+        dominant_read,
         input_iters={i.var: i.dom for i in block_stmt.iter_vars},
     )
-    tensors_use_vars = [
-        collect_block_iter_vars_used_in_access_region(block_stmt, tensor.region)
-        for tensor in block_stmt.writes
-    ]
-    tensors_use_vars.extend(
-        [
-            collect_block_iter_vars_used_in_access_region(block_stmt, tensor.region)
-            for tensor in block_stmt.reads
-        ]
-    )
+    tensors_use_vars = []
+    for tensor in (*block_stmt.writes, *block_stmt.reads):
+        tensor_vars = collect_block_iter_vars_used_in_access_region(block_stmt, tensor.region)
+        if tensor_vars is None:
+            return None
+        tensors_use_vars.append(tensor_vars)
     if collect_vars_used_in_prim_expr(access.base) & set(
         iter_var.var for iter_var in block_stmt.iter_vars
     ):

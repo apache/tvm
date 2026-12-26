@@ -155,8 +155,11 @@ class Reduction(GPUScheduleRule):
         ):
             return None
         # Step 2. Normalize the block, merge spatial and reduction iters
+        dominant_read = detect_dominant_read(block_stmt)
+        if dominant_read is None:
+            return None
         access = sym.normalize_to_iter_sum(
-            detect_dominant_read(block_stmt),
+            dominant_read,
             input_iters={i.var: i.dom for i in block_stmt.iter_vars},
         )
         spatial_domains = _get_spatial_domains_in_access_order(block_info, access)

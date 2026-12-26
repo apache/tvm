@@ -135,6 +135,8 @@ class Fallback(AdrenoScheduleRule):
         iter_vars = analysis.collect_block_iter_vars_used_in_access_region(
             sch.get(blk), block_info.write_tensors(sch)[0].tensor_region.region
         )
+        if iter_vars is None:
+            return
         o_outer = [lp for lp in o_loops if sch.get(lp).var in iter_vars]
         o_inner = [lp for lp in o_loops if sch.get(lp).var not in iter_vars]
 
