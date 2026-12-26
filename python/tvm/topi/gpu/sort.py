@@ -103,6 +103,16 @@ def _odd_even_sort(
     *,
     target=None,
 ):
+    def sync_shared():
+        # LLVM 21 replaced nvvm.barrier0 with a CTA barrier that takes a barrier ID.
+        if (
+            target.kind.name == "nvptx"
+            and (tvm_tirx.codegen.llvm.version_major(allow_none=True) or 0) >= 21
+        ):
+            T.call_llvm_intrin("llvm.nvvm.barrier.cta.sync.aligned.all", 0, ty="void")
+        else:
+            T.gpu_storage_sync("shared")
+
     nthread_tx = block_size // 2
     nthread_bx = ceil_div(size, block_size)
     nthread_by = axis_mul_before * axis_mul_after
@@ -160,13 +170,7 @@ def _odd_even_sort(
                             ],
                         )
 
-        T.evaluate(
-            tvm_tirx.ir.Call(
-                "tirx.gpu_storage_sync",
-                [tvm_tirx.ir.StringImm("shared")],
-                ty="void",
-            )
-        )
+        sync_shared()
 
         idxm = tvm_tirx.tirx.indexmod
         # OddEvenTransposeSort
@@ -194,13 +198,7 @@ def _odd_even_sort(
                                     tmp_values_swap[tid + n + 1],
                                 )
                                 T.tensor_store(tmp_values_swap, [tid + n + 1], temp_values[0])
-            T.evaluate(
-                tvm_tirx.ir.Call(
-                    "tirx.gpu_storage_sync",
-                    [tvm_tirx.ir.StringImm("shared")],
-                    ty="void",
-                )
-            )
+            sync_shared()
 
         ## Copy sorted data to output
         with T.serial(0, 2) as n:
