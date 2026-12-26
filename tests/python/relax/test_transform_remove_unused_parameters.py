@@ -237,5 +237,32 @@ def test_remove_extra_shape_variables():
     tvm_tirx.ir.assert_structural_equal(After, Expected)
 
 
+def test_retained_prim_parameter_not_repromoted():
+    """A retained scalar parameter must not be promoted again as a shape parameter."""
+
+    @I.ir_module
+    class Before:
+        @R.function
+        def main(s: T.int64, unused: R.Tensor):
+            return Before.func(R.prim_value(s), unused)
+
+        @R.function(private=True)
+        def func(s: T.int64, unused: R.Tensor):
+            return s
+
+    @I.ir_module
+    class Expected:
+        @R.function
+        def main(s: T.int64, unused: R.Tensor):
+            return Expected.func(R.prim_value(s))
+
+        @R.function(private=True)
+        def func(s: T.int64):
+            return s
+
+    After = tvm.relax.transform.RemoveUnusedParameters()(Before)
+    tvm_tirx.ir.assert_structural_equal(After, Expected)
+
+
 if __name__ == "__main__":
     tvm_tirx.testing.main()
