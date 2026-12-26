@@ -147,6 +147,7 @@ _INCLUDE_OPS = [
     "clip",
     "compress",
     "concat",
+    "constantofshape",
     "conv",
     "cos",
     "cosh",
