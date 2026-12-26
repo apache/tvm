@@ -23,6 +23,7 @@ import tvm_tirx
 from tvm import te, topi
 from tvm_tirx import tirx
 from tvm_tirx.ir import Call
+from tvm_tirx.target import Target
 
 from ...block_builder import BlockBuilder
 from ...expr import Expr, ShapeExpr
@@ -100,20 +101,34 @@ def _te_variance(x: te.Tensor, axis: list[int], keepdims: bool) -> te.Tensor:
 
 
 def _te_median(
-    x: te.Tensor, axis: list[int], keepdims: bool
+    x: te.Tensor, axis: list[int] | None, keepdims: bool, *, target: Target | None
 ) -> te.Tensor | tuple[te.Tensor, te.Tensor]:
     # currently only supports one axis or no axis ~ same pytorch
     # todo: support multiple axis ~ same numpy
     shape_prod = _compute_shape_prod(x, axis)
     mid_index = (shape_prod - 1) // 2
 
+    # DispatchSortScan has already run when median is legalized.
+    is_gpu = target is not None and "gpu" in target.keys
     if axis is None or len(axis) == 0:
-        x = topi.reshape(x, [shape_prod])
+        flat = topi.reshape(x, [shape_prod])
+        if is_gpu:
+            # The all-axis result only needs a value, so avoid sorting indices.
+            values = topi.gpu.sort(flat, target=target)
+            out_shape = [1] * len(x.shape) if keepdims else []
+            return te.compute(out_shape, lambda *_: values[mid_index], name="median")
+        x = flat
         ax = -1
     else:
         ax = axis[0]
-    index_sorted = topi.argsort(x, axis=ax, is_ascend=True, dtype="int64")
-    x_sorted = topi.gather(x, axis=ax, indices=index_sorted)
+
+    if is_gpu:
+        x_sorted, index_sorted = topi.gpu.argsort(
+            x, axis=ax, is_ascend=True, dtype="int64", ret_type="both", target=target
+        )
+    else:
+        index_sorted = topi.argsort(x, axis=ax, is_ascend=True, dtype="int64")
+        x_sorted = topi.gather(x, axis=ax, indices=index_sorted)
 
     new_shape = list(x.shape)
     new_shape[ax] = 1
@@ -168,6 +183,7 @@ def _median(bb: BlockBuilder, call: Call) -> Expr:
         call.args[0],
         call.attrs.axis,
         call.attrs.keepdims,
+        target=bb.target,
         function_name_hint="median",
     )
 
