@@ -181,6 +181,10 @@ class TensorInfo:
         return str(self)
 
 
+def _is_point_access(region: TensorRegion) -> bool:
+    return all(isinstance(dim.extent, ir.IntImm) and dim.extent.value == 1 for dim in region.region)
+
+
 class SBlockInfo:
     """Information about a TIR block."""
 
@@ -223,6 +227,27 @@ class SBlockInfo:
     def is_injective(self) -> bool:
         """Whether the SBlock is injective, i.e. all its iteration domains are injective."""
         return all(k == "S" for k in self.dom_kind())
+
+    def has_only_point_accesses(self, sch: s_tir.Schedule) -> bool:
+        """Check that the first element of each region describes the entire access."""
+        block = sch.get(self.block_rv)
+        return all(_is_point_access(region) for region in (*block.reads, *block.writes))
+
+    def is_supported_reduction_epilogue(self, sch: s_tir.Schedule) -> bool:
+        """Check that a spatial epilogue reads a single element from each producer."""
+        if not self.is_injective():
+            return False
+        # Only accesses to the producer constrain reverse_compute_at.
+        outputs = {
+            write.source
+            for producer in sch.get_producers(self.block_rv)
+            for write in sch.get(producer).writes
+        }
+        return all(
+            _is_point_access(read)
+            for read in sch.get(self.block_rv).reads
+            if read.source in outputs
+        )
 
     def is_elementwise(self, sch: s_tir.Schedule) -> bool:
         """Whether the SBlock is elementwise, i.e. trivial mapping between read/write region"""
@@ -419,11 +444,12 @@ def get_root_block(sch: Schedule, func_name: str = "main") -> SBlockRV:
 def collect_block_iter_vars_used_in_access_region(
     block: s_tir.SBlock, region: list[ir.Range]
 ) -> set[tirx.Var]:
-    """Collect the block iter variables used in the access region of a tensor region."""
+    """Collect block iterators used in the lower bounds and extents of a region."""
     tir_vars = set()
     for expr in region:
-        assert expr.extent == 1
         tir_vars |= collect_vars_used_in_prim_expr(expr.begin)
+        if not isinstance(expr.extent, ir.IntImm):
+            tir_vars |= collect_vars_used_in_prim_expr(expr.extent)
     tir_vars &= set(iter_var.var for iter_var in block.iter_vars)
     return tir_vars
 
