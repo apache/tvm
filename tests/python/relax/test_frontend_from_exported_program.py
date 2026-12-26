@@ -20,6 +20,7 @@ import operator
 import numpy as np
 import pytest
 import torch
+import tvm_ffi
 from torch import nn
 from torch.export import export
 from torch.nn import Module
@@ -1374,6 +1375,72 @@ def test_binary_scalar(op, relax_op):
             return gv
 
     verify_model(BinaryScalar(op), example_args, {}, expected_binary_scalar)
+
+
+def _check_binary_scalars(model, x):
+    mod = from_exported_program(export(model, (x,)))
+    vm = relax.VirtualMachine(relax.build(mod, target="llvm"), tvm_tirx.cpu())
+    # DLPack preserves bfloat16, which PyTorch cannot convert to NumPy.
+    actual = vm["main"](tvm_ffi.from_dlpack(x))
+    torch.testing.assert_close(
+        tuple(torch.from_dlpack(y) for y in actual), model(x), rtol=0, atol=0
+    )
+
+
+@pytest.mark.skipif(not env.has_llvm(), reason="need llvm")
+@pytest.mark.parametrize(
+    "dtype",
+    [
+        torch.bool,
+        torch.uint8,
+        torch.int32,
+        torch.int64,
+        torch.float16,
+        torch.bfloat16,
+        torch.float32,
+        torch.float64,
+    ],
+    ids=str,
+)
+@pytest.mark.parametrize("scalar", [0.5, 2, True])
+def test_binary_python_scalar_promotion(dtype, scalar):
+    class BinaryScalars(Module):
+        def forward(self, x):
+            return x * scalar, scalar * x, x + scalar, scalar + x, x == scalar, scalar != x
+
+    _check_binary_scalars(BinaryScalars(), torch.tensor([0, 1, 2], dtype=dtype))
+
+
+@pytest.mark.skipif(not env.has_llvm(), reason="need llvm")
+def test_binary_python_scalar_bool_power():
+    class BoolPower(Module):
+        def forward(self, x):
+            return x**2, 2**x, x**0, x**True, x**0.5, 0.5**x
+
+    _check_binary_scalars(BoolPower(), torch.tensor([False, True]))
+
+
+@pytest.mark.skipif(not env.has_llvm(), reason="need llvm")
+@pytest.mark.parametrize("dtype", [torch.int32, torch.float16, torch.bfloat16], ids=str)
+def test_binary_float_scalar_operand_order(dtype):
+    class BinaryScalars(Module):
+        def forward(self, x):
+            return (
+                x + 1.5,
+                x < 1.5,
+                0.5 - x,
+                x / 2,
+                0.5 / x,
+                x // 1.5,
+                1.5 // x,
+                x % 1.5,
+                1.5 % x,
+                torch.fmod(x, 1.5),
+                x**0.5,
+                0.5**x,
+            )
+
+    _check_binary_scalars(BinaryScalars(), torch.tensor([1, 4, 16], dtype=dtype))
 
 
 operator_binary_promote = [
@@ -8195,7 +8262,8 @@ def test_linspace():
                 lv: R.Tensor((9,), dtype="int64") = R.arange(
                     R.prim_value(0), R.prim_value(9), R.prim_value(1), dtype="int64"
                 )
-                lv1: R.Tensor((9,), dtype="bool") = R.less(lv, R.const(4, "int64"))
+                indices: R.Tensor((9,), dtype="float32") = R.astype(lv, dtype="float32")
+                lv1: R.Tensor((9,), dtype="bool") = R.less(indices, R.const(4.5, "float32"))
                 lv2: R.Tensor((9,), dtype="float32") = R.astype(lv, dtype="float32")
                 lv3: R.Tensor((9,), dtype="float32") = R.multiply(lv2, R.const(0.125, "float32"))
                 lv4: R.Tensor((9,), dtype="float32") = R.add(lv3, R.const(0.0, "float32"))
