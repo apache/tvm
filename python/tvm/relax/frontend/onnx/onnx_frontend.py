@@ -2988,7 +2988,20 @@ class IsInf(OnnxOpConverter):
 
     @classmethod
     def _impl_v10(cls, bb, inputs, attr, params):
-        return relax.op.isinf(inputs[0])
+        x = inputs[0]
+        detect_negative = bool(attr.get("detect_negative", 1))
+        detect_positive = bool(attr.get("detect_positive", 1))
+
+        if detect_negative and detect_positive:
+            return relax.op.isinf(x)
+        if not detect_negative and not detect_positive:
+            return relax.op.zeros_like(x, dtype="bool")
+
+        is_inf = relax.op.isinf(x)
+        zero = relax.const(0, x.ty.dtype)
+        if detect_positive:
+            return relax.op.logical_and(is_inf, relax.op.greater(x, zero))
+        return relax.op.logical_and(is_inf, relax.op.less(x, zero))
 
 
 class IsNaN(OnnxOpConverter):

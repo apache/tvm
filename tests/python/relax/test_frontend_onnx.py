@@ -1489,6 +1489,151 @@ def test_unary(op_name: str):
     verify_unary(op_name, [8, 8, 8], input_dtype=input_dtype, output_dtype=output_dtype)
 
 
+@pytest.mark.parametrize(
+    "detect_negative, detect_positive",
+    [(1, 1), (0, 1), (1, 0), (0, 0), (None, None)],
+)
+@pytest.mark.parametrize(
+    "onnx_dtype, np_dtype, opset, ir_version",
+    [
+        (TensorProto.FLOAT, np.float32, 17, 8),
+        (TensorProto.DOUBLE, np.float64, 17, 8),
+        (TensorProto.FLOAT16, np.float16, 20, 9),
+    ],
+)
+def test_isinf_attributes(
+    detect_negative, detect_positive, onnx_dtype, np_dtype, opset, ir_version
+):
+    attrs = {}
+    if detect_negative is not None:
+        attrs["detect_negative"] = detect_negative
+    if detect_positive is not None:
+        attrs["detect_positive"] = detect_positive
+
+    x = np.array(
+        [[1.0, -1.0, 0.0, -0.0, np.inf, -np.inf, np.nan]],
+        dtype=np_dtype,
+    )
+    node = helper.make_node("IsInf", ["x"], ["y"], **attrs)
+    graph = helper.make_graph(
+        [node],
+        "isinf_test",
+        inputs=[helper.make_tensor_value_info("x", onnx_dtype, list(x.shape))],
+        outputs=[helper.make_tensor_value_info("y", TensorProto.BOOL, list(x.shape))],
+    )
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", opset)])
+    check_correctness(
+        model,
+        inputs={"x": x},
+        ir_version=ir_version,
+        opset=opset,
+        check_dtypes=True,
+    )
+
+
+@pytest.mark.parametrize("detect_negative, detect_positive", [(1, 1), (0, 1), (1, 0), (0, 0)])
+def test_isinf_dynamic_and_scalar(detect_negative, detect_positive):
+    attrs = {"detect_negative": detect_negative, "detect_positive": detect_positive}
+
+    # Dynamic shape
+    x_dyn = np.array(
+        [[1.0, np.inf, -np.inf, np.nan], [-np.inf, 0.0, np.inf, -1.0]],
+        dtype=np.float32,
+    )
+    dyn_graph = helper.make_graph(
+        [helper.make_node("IsInf", ["x"], ["y"], **attrs)],
+        "isinf_dynamic_test",
+        inputs=[helper.make_tensor_value_info("x", TensorProto.FLOAT, ["N", 4])],
+        outputs=[helper.make_tensor_value_info("y", TensorProto.BOOL, ["N", 4])],
+    )
+    dyn_model = helper.make_model(dyn_graph, opset_imports=[helper.make_opsetid("", 17)])
+    check_correctness(dyn_model, inputs={"x": x_dyn}, ir_version=8, opset=17, check_dtypes=True)
+
+    # 0-D scalar input
+    for val in (np.inf, -np.inf, 0.0, np.nan):
+        x_scalar = np.array(val, dtype=np.float32)
+        scalar_graph = helper.make_graph(
+            [helper.make_node("IsInf", ["x"], ["y"], **attrs)],
+            "isinf_scalar_test",
+            inputs=[helper.make_tensor_value_info("x", TensorProto.FLOAT, [])],
+            outputs=[helper.make_tensor_value_info("y", TensorProto.BOOL, [])],
+        )
+        scalar_model = helper.make_model(scalar_graph, opset_imports=[helper.make_opsetid("", 17)])
+        check_correctness(
+            scalar_model, inputs={"x": x_scalar}, ir_version=8, opset=17, check_dtypes=True
+        )
+
+
+def test_isinf_ir():
+    def _import_isinf(attrs):
+        graph = helper.make_graph(
+            [helper.make_node("IsInf", ["x"], ["y"], **attrs)],
+            "isinf_ir_test",
+            inputs=[helper.make_tensor_value_info("x", TensorProto.FLOAT, [2, 3])],
+            outputs=[helper.make_tensor_value_info("y", TensorProto.BOOL, [2, 3])],
+        )
+        model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)])
+        return from_onnx(model, keep_params_in_input=True)
+
+    @I.ir_module
+    class ExpectedDefault:
+        @R.function
+        def main(x: R.Tensor((2, 3), dtype="float32")) -> R.Tensor((2, 3), dtype="bool"):
+            R.func_attr({"num_input": 1})
+            with R.dataflow():
+                gv: R.Tensor((2, 3), dtype="bool") = R.isinf(x)
+                R.output(gv)
+            return gv
+
+    @I.ir_module
+    class ExpectedNone:
+        @R.function
+        def main(x: R.Tensor((2, 3), dtype="float32")) -> R.Tensor((2, 3), dtype="bool"):
+            R.func_attr({"num_input": 1})
+            with R.dataflow():
+                gv: R.Tensor((2, 3), dtype="bool") = R.zeros_like(x, dtype="bool")
+                R.output(gv)
+            return gv
+
+    @I.ir_module
+    class ExpectedPositiveOnly:
+        @R.function
+        def main(x: R.Tensor((2, 3), dtype="float32")) -> R.Tensor((2, 3), dtype="bool"):
+            R.func_attr({"num_input": 1})
+            with R.dataflow():
+                lv: R.Tensor((2, 3), dtype="bool") = R.isinf(x)
+                lv1: R.Tensor((2, 3), dtype="bool") = R.greater(x, R.const(0.0, "float32"))
+                gv: R.Tensor((2, 3), dtype="bool") = R.logical_and(lv, lv1)
+                R.output(gv)
+            return gv
+
+    @I.ir_module
+    class ExpectedNegativeOnly:
+        @R.function
+        def main(x: R.Tensor((2, 3), dtype="float32")) -> R.Tensor((2, 3), dtype="bool"):
+            R.func_attr({"num_input": 1})
+            with R.dataflow():
+                lv: R.Tensor((2, 3), dtype="bool") = R.isinf(x)
+                lv1: R.Tensor((2, 3), dtype="bool") = R.less(x, R.const(0.0, "float32"))
+                gv: R.Tensor((2, 3), dtype="bool") = R.logical_and(lv, lv1)
+                R.output(gv)
+            return gv
+
+    tvm_tirx.ir.assert_structural_equal(_import_isinf({}), ExpectedDefault)
+    tvm_tirx.ir.assert_structural_equal(
+        _import_isinf({"detect_negative": 1, "detect_positive": 1}), ExpectedDefault
+    )
+    tvm_tirx.ir.assert_structural_equal(
+        _import_isinf({"detect_negative": 0, "detect_positive": 0}), ExpectedNone
+    )
+    tvm_tirx.ir.assert_structural_equal(
+        _import_isinf({"detect_negative": 0, "detect_positive": 1}), ExpectedPositiveOnly
+    )
+    tvm_tirx.ir.assert_structural_equal(
+        _import_isinf({"detect_negative": 1, "detect_positive": 0}), ExpectedNegativeOnly
+    )
+
+
 def test_reciprocal_ir():
     model = make_unary_model("Reciprocal", [2, 3])
     tvm_model = from_onnx(model, keep_params_in_input=True)
