@@ -45,13 +45,17 @@ class ExportedProgramImporter(BaseFXGraphImporter):
     """An importer from ExportedProgram to Relax."""
 
     @staticmethod
-    def _convert_pytorch_tensor_to_tvm(tensor_value: torch.Tensor) -> tvm_tirx.runtime.Tensor:
+    def _convert_pytorch_tensor_to_tvm(
+        tensor_value: torch.Tensor, *, as_constant: bool = True
+    ) -> tvm_tirx.runtime.Tensor:
         """Convert a PyTorch tensor to TVM tensor, handling sparse tensors.
 
         Parameters
         ----------
         tensor_value : torch.Tensor
             The PyTorch tensor to convert.
+        as_constant : bool
+            Whether the tensor will be bound as a Relax constant.
 
         Returns
         -------
@@ -64,15 +68,23 @@ class ExportedProgramImporter(BaseFXGraphImporter):
         else:
             tensor_to_convert = tensor_value
         tensor_detached = tensor_to_convert.detach()
+        if as_constant:
+            # Structural hashing reads constant data from contiguous CPU memory.
+            tensor_detached = tensor_detached.cpu().contiguous()
 
         # Try DLPack conversion first (faster)
         try:
             return tvm_ffi.from_dlpack(tensor_detached)
         except (RuntimeError, BufferError):
-            # Fallback: convert to numpy and then to TVM tensor
-            # This handles cases where DLPack conversion fails
             tensor_cpu = tensor_detached.cpu().contiguous()
-            return tvm_tirx.runtime.tensor(tensor_cpu.numpy())
+            if tensor_cpu.dtype == torch.bfloat16:
+                # PyTorch cannot export bfloat16 to NumPy directly. Preserve its bits.
+                import ml_dtypes
+
+                array = tensor_cpu.view(torch.int16).numpy().view(ml_dtypes.bfloat16)
+            else:
+                array = tensor_cpu.numpy()
+            return tvm_tirx.runtime.tensor(array)
 
     ########## Unary Ops ##########
 
@@ -2346,7 +2358,10 @@ class ExportedProgramImporter(BaseFXGraphImporter):
 
         if keep_params_as_input:
             parameters = dict(exported_program.named_parameters())
-            params = [self._convert_pytorch_tensor_to_tvm(p) for p in parameters.values()]
+            params = [
+                self._convert_pytorch_tensor_to_tvm(p, as_constant=False)
+                for p in parameters.values()
+            ]
             mod["main"] = mod["main"].with_attr("params", params)
 
         return mod

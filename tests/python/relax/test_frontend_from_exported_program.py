@@ -20,6 +20,7 @@ import operator
 import numpy as np
 import pytest
 import torch
+import tvm_ffi
 from torch import nn
 from torch.export import export
 from torch.nn import Module
@@ -6787,6 +6788,65 @@ def test_register_buffer():
     ep = export(ModelWithBuffer(), args=example_args)
     # Just verify that import works.
     from_exported_program(ep)
+
+
+@pytest.mark.parametrize("use_numpy", [False, True], ids=["dlpack", "numpy"])
+def test_non_contiguous_tensor_constant(monkeypatch, use_numpy):
+    from tvm.relax.frontend.torch.exported_program_translator import ExportedProgramImporter
+
+    def unsupported_dlpack(_):
+        raise BufferError
+
+    if use_numpy:
+        monkeypatch.setattr(tvm_ffi, "from_dlpack", unsupported_dlpack)
+
+    value = torch.arange(6, dtype=torch.bfloat16).reshape(3, 2).T
+    tensor = ExportedProgramImporter._convert_pytorch_tensor_to_tvm(value)
+    assert tensor.is_contiguous()
+    torch.testing.assert_close(torch.from_dlpack(tensor), value, rtol=0, atol=0)
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(
+    not device_enabled("cuda") or not torch.cuda.is_available(), reason="CUDA required"
+)
+@pytest.mark.parametrize(
+    "dtype", [torch.float32, torch.float16, torch.bfloat16], ids=["float32", "float16", "bfloat16"]
+)
+def test_cuda_tensor_constants(dtype):
+    if dtype == torch.bfloat16 and not torch.cuda.is_bf16_supported():
+        pytest.skip("CUDA device does not support bfloat16")
+
+    class Model(Module):
+        def __init__(self):
+            super().__init__()
+            self.register_buffer("bias", torch.arange(3, device="cuda", dtype=dtype))
+            self.offset = torch.arange(6, device="cuda", dtype=dtype).reshape(3, 2).T
+
+        def forward(self, x):
+            return x + self.bias + self.offset
+
+    model = Model()
+    x = torch.full((2, 3), 0.5, device="cuda", dtype=dtype)
+    mod = from_exported_program(export(model, (x,), strict=False))
+    exe = tvm.compile(mod, target="cuda")
+    vm = relax.VirtualMachine(exe, tvm_tirx.cuda())
+    result = vm["main"](tvm_ffi.from_dlpack(x))[0]
+    torch.testing.assert_close(torch.from_dlpack(result), model(x))
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(
+    not device_enabled("cuda") or not torch.cuda.is_available(), reason="CUDA required"
+)
+def test_keep_cuda_params_as_input():
+    from tvm.relax.frontend import detach_params
+
+    model = nn.Linear(3, 2, bias=False, device="cuda")
+    ep = export(model, (torch.ones(1, 3, device="cuda"),))
+    mod = from_exported_program(ep, keep_params_as_input=True)
+    _, params = detach_params(mod)
+    assert params["main"][0].device == tvm_tirx.cuda()
 
 
 def test_custom_op():
