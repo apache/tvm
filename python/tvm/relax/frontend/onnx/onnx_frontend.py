@@ -4056,6 +4056,21 @@ class Identity(OnnxOpConverter):
 class Dropout(OnnxOpConverter):
     """Converts an onnx Dropout node into an equivalent Relax expression."""
 
+    @staticmethod
+    def _resolve_scalar_const(expr, params, default, cast_fn):
+        if expr is None:
+            return default, None
+        const = get_constant(expr, params)
+        if isinstance(const, tvm_tirx.ir.GenericConst):
+            return cast_fn(const.value.numpy().item()), None
+        return None, const
+
+    @staticmethod
+    def _as_scalar(expr):
+        if expr.ty.ndim is not None and expr.ty.ndim > 0:
+            return relax.op.reshape(expr, ())
+        return expr
+
     @classmethod
     def _impl_v1(cls, bb, inputs, attr, params):
         ratio = float(attr.get("ratio", 0.5))
@@ -4063,13 +4078,75 @@ class Dropout(OnnxOpConverter):
 
     @classmethod
     def _impl_v12(cls, bb, inputs, attr, params):
-        # Since opset 12 ratio is the optional second input rather than an attribute.
-        ratio = 0.5
-        if len(inputs) >= 2 and inputs[1] is not None:
-            const = get_constant(inputs[1], params)
-            if isinstance(const, tvm_tirx.ir.GenericConst):
-                ratio = float(const.value.numpy())
-        return relax.op.nn.dropout(inputs[0], ratio)
+        # Since opset 12, ratio and training_mode are optional tensor inputs
+        # and the optional mask output has bool dtype.
+        data = inputs[0]
+        ratio_input = inputs[1] if len(inputs) >= 2 else None
+        training_mode_input = inputs[2] if len(inputs) >= 3 else None
+
+        ratio_val, ratio_expr = cls._resolve_scalar_const(ratio_input, params, 0.5, float)
+        training_mode_val, training_mode_expr = cls._resolve_scalar_const(
+            training_mode_input, params, False, bool
+        )
+        num_outputs = attr.get("tvm_custom", {}).get("num_outputs", 1)
+
+        if (training_mode_expr is None and not training_mode_val) or ratio_val == 0.0:
+            rate = ratio_val if ratio_val is not None else 0.5
+            if num_outputs == 1:
+                return relax.op.nn.dropout(data, rate)
+            dropout_res = bb.normalize(relax.op.nn.dropout(data, rate))
+            return relax.Tuple([dropout_res[0], relax.op.ones_like(data, dtype="bool")])
+
+        if ratio_val is not None and not 0.0 <= ratio_val < 1.0:
+            raise ValueError(f"ONNX Dropout expects ratio in [0, 1), but got {ratio_val}.")
+
+        data_shape = data.ty.shape
+        if not isinstance(data_shape, relax.ShapeExpr):
+            raise ValueError("ONNX Dropout in training mode requires known input rank.")
+        data_dtype = data.ty.dtype.dtype
+
+        seed = attr.get("seed", None)
+        if seed is not None:
+            seed_val = int(seed)
+            # tvm.contrib.random.uniform treats (seed=0, seed2=0) as non-deterministic.
+            seed2_val = 1 if seed_val == 0 else 0
+            rand_args = (seed_val, seed2_val, 0.0, 1.0)
+        else:
+            rand_args = (0.0, 1.0)
+
+        uniform = bb.normalize(
+            relax.op.call_dps_packed(
+                relax.ExternFunc("tvm.contrib.random.uniform"),
+                rand_args,
+                ty_args=[relax.TensorType(data_shape, "float32")],
+            )
+        )
+
+        if ratio_val is not None:
+            ratio_f32 = relax.const(ratio_val, "float32")
+            scale = relax.const(1.0 / (1.0 - ratio_val), data_dtype)
+        else:
+            ratio_scalar = cls._as_scalar(ratio_expr)
+            ratio_f32 = relax.op.astype(ratio_scalar, "float32")
+            one_f32 = relax.const(1.0, "float32")
+            scale = relax.op.astype(
+                relax.op.divide(one_f32, relax.op.subtract(one_f32, ratio_f32)),
+                data_dtype,
+            )
+
+        train_mask = bb.normalize(relax.op.greater_equal(uniform, ratio_f32))
+        scaled_data = relax.op.multiply(data, scale)
+        train_output = relax.op.where(train_mask, scaled_data, relax.const(0, data_dtype))
+
+        if training_mode_expr is not None:
+            training_mode_scalar = cls._as_scalar(training_mode_expr)
+            output = relax.op.where(training_mode_scalar, train_output, data)
+            mask = relax.op.where(
+                training_mode_scalar, train_mask, relax.op.ones_like(data, dtype="bool")
+            )
+            return relax.Tuple([output, mask])
+
+        return relax.Tuple([train_output, train_mask])
 
 
 def _onnx_resize_spatial_roi_vector(roi_full: relax.Expr, rank: int) -> relax.Expr:

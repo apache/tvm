@@ -11505,6 +11505,149 @@ def test_dropout():
     tvm_tirx.ir.assert_structural_equal(tvm_model, ExpectedDropoutRatioInput)
 
 
+def test_dropout_training_mode():
+    def _build_dropout_model(
+        shape,
+        dtype=TensorProto.FLOAT,
+        with_mask=False,
+        ratio=0.5,
+        training=True,
+        dynamic_controls=False,
+        seed=None,
+    ):
+        node_attrs = {"seed": seed} if seed is not None else {}
+        outputs = ["y", "mask"] if with_mask else ["y"]
+        node = helper.make_node("Dropout", ["x", "ratio", "training"], outputs, **node_attrs)
+        inputs = [helper.make_tensor_value_info("x", dtype, shape)]
+        initializers = []
+        if dynamic_controls:
+            inputs.extend(
+                [
+                    helper.make_tensor_value_info("ratio", TensorProto.FLOAT, []),
+                    helper.make_tensor_value_info("training", TensorProto.BOOL, []),
+                ]
+            )
+        else:
+            initializers.extend(
+                [
+                    numpy_helper.from_array(np.array(ratio, dtype="float32"), "ratio"),
+                    numpy_helper.from_array(np.array(training, dtype="bool"), "training"),
+                ]
+            )
+        graph_outputs = [helper.make_tensor_value_info("y", dtype, shape)]
+        if with_mask:
+            graph_outputs.append(helper.make_tensor_value_info("mask", TensorProto.BOOL, shape))
+        graph = helper.make_graph(
+            [node],
+            "dropout_training_mode_test",
+            inputs=inputs,
+            outputs=graph_outputs,
+            initializer=initializers,
+        )
+        return helper.make_model(
+            graph,
+            producer_name="dropout_training_mode_test",
+            opset_imports=[helper.make_opsetid("", 13)],
+            ir_version=10,
+        )
+
+    def _run_built(model, inputs, keep_params_in_input=False):
+        mod = from_onnx(model, opset=13, keep_params_in_input=keep_params_in_input)
+        vm = relax.VirtualMachine(relax.build(mod, target="llvm"), tvm_tirx.cpu())
+        args = [tvm_tirx.runtime.tensor(v) for v in inputs]
+        res = vm["main"](*args)
+        if isinstance(res, tvm_tirx.runtime.Tensor):
+            return res.numpy()
+        return tuple(item.numpy() for item in res)
+
+    x = np.ones((64,), dtype="float32")
+
+    # Constant training_mode=False matches inference parity; training_mode=True drops & scales.
+    for with_mask in [False, True]:
+        inf_model = _build_dropout_model(list(x.shape), with_mask=with_mask, training=False)
+        check_correctness(inf_model, inputs={"x": x}, ir_version=10, opset=13, check_dtypes=True)
+
+        trn_model = _build_dropout_model(list(x.shape), with_mask=with_mask, training=True)
+        out = _run_built(trn_model, [x])
+        if with_mask:
+            y, mask = out
+            assert mask.dtype == np.bool_
+            np.testing.assert_array_equal(y, np.where(mask, 2.0, 0.0).astype("float32"))
+            assert np.any(mask) and not np.all(mask)
+        else:
+            y = out
+            assert np.all((y == 0.0) | (y == 2.0))
+            assert np.any(y == 0.0) and np.any(y == 2.0)
+
+        # Also verify the standard test pipeline (keep_params_in_input=True + LegalizeOps).
+        out_run = run_in_tvm(trn_model, inputs={"x": x}, ir_version=10, opset=13)
+        y_run = out_run[0].numpy() if with_mask else out_run.numpy()
+        assert np.all((y_run == 0.0) | (y_run == 2.0))
+
+    # ratio=0.0 is a no-op even when training_mode=True.
+    r0_model = _build_dropout_model(list(x.shape), with_mask=True, ratio=0.0, training=True)
+    y_r0, m_r0 = _run_built(r0_model, [x])
+    np.testing.assert_array_equal(y_r0, x)
+    np.testing.assert_array_equal(m_r0, np.ones_like(x, dtype=bool))
+
+    # Explicit seed produces deterministic outputs across runs.
+    for seed in [0, 42]:
+        seed_model = _build_dropout_model(list(x.shape), with_mask=True, training=True, seed=seed)
+        mod = from_onnx(seed_model, opset=13, keep_params_in_input=False)
+        vm = relax.VirtualMachine(relax.build(mod, target="llvm"), tvm_tirx.cpu())
+        y1, m1 = [t.numpy() for t in vm["main"](tvm_tirx.runtime.tensor(x))]
+        y2, m2 = [t.numpy() for t in vm["main"](tvm_tirx.runtime.tensor(x))]
+        np.testing.assert_array_equal(y1, y2)
+        np.testing.assert_array_equal(m1, m2)
+        assert np.any(m1) and not np.all(m1)
+
+    # Dynamic training_mode and ratio inputs toggle behavior at runtime.
+    dyn_model = _build_dropout_model(list(x.shape), with_mask=True, dynamic_controls=True)
+    mod = from_onnx(dyn_model, opset=13, keep_params_in_input=False)
+    vm = relax.VirtualMachine(relax.build(mod, target="llvm"), tvm_tirx.cpu())
+    y_inf, m_inf = [
+        t.numpy()
+        for t in vm["main"](
+            tvm_tirx.runtime.tensor(x),
+            tvm_tirx.runtime.tensor(np.array(0.5, dtype="float32")),
+            tvm_tirx.runtime.tensor(np.array(False, dtype="bool")),
+        )
+    ]
+    np.testing.assert_array_equal(y_inf, x)
+    np.testing.assert_array_equal(m_inf, np.ones_like(x, dtype=bool))
+
+    y_trn, m_trn = [
+        t.numpy()
+        for t in vm["main"](
+            tvm_tirx.runtime.tensor(x),
+            tvm_tirx.runtime.tensor(np.array(0.5, dtype="float32")),
+            tvm_tirx.runtime.tensor(np.array(True, dtype="bool")),
+        )
+    ]
+    assert m_trn.dtype == np.bool_
+    np.testing.assert_array_equal(y_trn, np.where(m_trn, 2.0, 0.0).astype("float32"))
+    assert np.any(m_trn) and not np.all(m_trn)
+
+    # Non-float32 data dtypes and symbolic batch shape work in training mode.
+    for np_dtype, proto_dtype in [
+        ("float16", TensorProto.FLOAT16),
+        ("float64", TensorProto.DOUBLE),
+    ]:
+        x_dt = np.ones((4, 32), dtype=np_dtype)
+        dt_model = _build_dropout_model(
+            ["batch", 32], dtype=proto_dtype, with_mask=True, ratio=0.5, training=True
+        )
+        y_dt, m_dt = _run_built(dt_model, [x_dt])
+        assert y_dt.dtype == np.dtype(np_dtype) and m_dt.dtype == np.bool_
+        np.testing.assert_array_equal(y_dt, np.where(m_dt, 2.0, 0.0).astype(np_dtype))
+
+    # Out-of-range ratio in training mode raises ValueError.
+    for bad_ratio in [-0.1, 1.0]:
+        bad_model = _build_dropout_model(list(x.shape), ratio=bad_ratio, training=True)
+        with pytest.raises(ValueError, match="ratio in \\[0, 1\\)"):
+            from_onnx(bad_model, opset=13, keep_params_in_input=False)
+
+
 def test_flatten():
     def verify_flatten_ir(axis, output_shape, expected):
         node = helper.make_node("Flatten", ["x"], ["y"], axis=axis)
