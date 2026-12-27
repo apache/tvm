@@ -23,10 +23,12 @@
 #include <tvm/ffi/reflection/registry.h>
 #include <tvm/ir/function.h>
 #include <tvm/relax/analysis.h>
+#include <tvm/relax/block_builder.h>
 #include <tvm/relax/expr.h>
 #include <tvm/relax/expr_functor.h>
 #include <tvm/relax/transform.h>
 
+#include <algorithm>
 #include <optional>
 #include <unordered_map>
 
@@ -119,6 +121,84 @@ class LazyInputMutator : public ExprMutator {
   std::optional<FunctionPlan> plan_;
 };
 
+// A tuple-valued variable has one output per top-level field, just like a literal tuple.
+// A nested tuple is a single field and keeps its original output index.
+Expr ExpandTupleVar(const SeqExpr& body) {
+  const Expr& output = body->body;
+  const auto* tuple_ty = output->ty.as<TupleTypeObj>();
+  if (!tuple_ty || !output.as<VarObj>()) return output;
+
+  ffi::Array<Expr> fields;
+  for (size_t i = 0; i < tuple_ty->fields.size(); ++i) {
+    fields.push_back(TupleGetItem(output, i));
+  }
+
+  // Reuse projections in scope instead of loading the same parameter again.
+  for (const auto& block : body->blocks) {
+    for (const auto& binding : block->bindings) {
+      auto* var_binding = binding.as<VarBindingObj>();
+      if (!var_binding || binding->var.as<DataflowVarObj>()) continue;
+      auto* item = var_binding->value.as<TupleGetItemObj>();
+      if (item && item->tuple.same_as(output)) {
+        fields.Set(item->index, binding->var);
+      }
+    }
+  }
+  return Tuple(fields);
+}
+
+// LazyTransformParams collects output indices and last uses from bindings.  When
+// LiftTransformParams folds an identity transform to `return model_params`, restore
+// the projections before the bundled parameter is removed.
+Function BindLazyOutputTuple(Function func) {
+  size_t num_input = GetNumInputParams(func.get()).value_or(0);
+  if (func->params.size() != num_input + 1 || !func->params.back()->ty.as<TupleTypeObj>()) {
+    return func;
+  }
+
+  auto lookup_output = [](const Function& func) -> ffi::Optional<Expr> {
+    auto var = func->body->body.as<Var>();
+    if (!var || var.value().same_as(func->params.back())) return std::nullopt;
+    return AnalyzeVar2Value(func->body).Get(var.value());
+  };
+  auto binding = lookup_output(func);
+  if (binding && binding.value().as<VarObj>()) {
+    func = CanonicalizeBindings(func).as_or_throw<Function>();
+    binding = lookup_output(func);
+  }
+
+  // Use a bound tuple's fields directly.  Projecting them again can hide their
+  // last use from liveness analysis when the VM folds the projections.
+  bool bound_tuple = binding && binding.value().as<TupleObj>();
+  Expr output = bound_tuple ? binding.value() : ExpandTupleVar(func->body);
+  const auto* tuple = output.as<TupleObj>();
+  if (!tuple) return func;
+  if (bound_tuple && std::none_of(tuple->fields.begin(), tuple->fields.end(),
+                                  [](const Expr& field) { return field.as<TupleObj>(); })) {
+    return func;
+  }
+
+  auto builder = BlockBuilder::Create(std::nullopt);
+  builder->BeginBindingBlock();
+  // Bind nested tuple literals so liveness sees their inputs before set_item.
+  auto fields = tuple->fields.Map([&](const Expr& field) -> Expr {
+    if (field.as<TupleObj>()) return builder->Emit(field, "output_field");
+    return field;
+  });
+  auto blocks = func->body->blocks;
+  Var result = builder->Emit(Tuple(fields), "output_tuple");
+  blocks.push_back(builder->EndBlock());
+  auto body = SeqExpr(blocks, result, func->body->loc);
+  func.CopyOnWrite()->body = builder->Normalize(body).as_or_throw<SeqExpr>();
+  if (bound_tuple) func = RemoveAllUnused(func).as_or_throw<Function>();
+  return func;
+}
+
+TVM_FFI_STATIC_INIT_BLOCK() {
+  namespace refl = tvm::ffi::reflection;
+  refl::GlobalDef().def("relax.transform._BindLazyOutputTuple", BindLazyOutputTuple);
+}
+
 class LazyOutputMutator : public ExprMutator {
  public:
   Expr VisitExpr_(const FunctionObj* func) override {
@@ -137,12 +217,13 @@ class LazyOutputMutator : public ExprMutator {
     };
 
     auto func_body = func->body.as_or_throw<SeqExpr>();
-    if (auto tuple_output = func_body->body.as<TupleObj>()) {
+    Expr result = ExpandTupleVar(func_body);
+    if (auto tuple_output = result.as<TupleObj>()) {
       for (size_t i = 0; i < tuple_output->fields.size(); i++) {
         define_lookup(i, tuple_output->fields[i]);
       }
     } else {
-      define_lookup(0, func_body->body);
+      define_lookup(0, result);
     }
 
     Var fset_output("fset_output", FuncType({PrimType::Int(64), AnyType()},

@@ -23,6 +23,8 @@ from tvm import relax
 from tvm.relax.expr_functor import PyExprMutator, PyExprVisitor, mutator, visitor
 from tvm_tirx import IRModule
 
+from . import _ffi_api
+
 
 @visitor
 class ForwardCollector(PyExprVisitor):
@@ -144,8 +146,8 @@ class LazyTransformParamsFuncCreator:
         else:
             num_input = 0
 
-        seq_expr = func.body
-        self.out_tuple_var = seq_expr.body
+        func = _ffi_api._BindLazyOutputTuple(func)
+        self.out_tuple_var = func.body.body
 
         # Step 1. collect out_tuple_map and input_params_set
         forward_collector = ForwardCollector(self.out_tuple_var, func.params[num_input])
