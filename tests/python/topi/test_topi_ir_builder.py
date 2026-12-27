@@ -270,6 +270,24 @@ def test_imperative_tensors_numerical(kind):
         tvm_tirx.testing.assert_allclose(result.numpy(), reference, atol=1e-5, rtol=1e-5)
 
 
+def test_index_put_accumulate_repeated_indices():
+    data = te.placeholder((1,), "float32")
+    indices = te.placeholder((100000,), "int32")
+    values = te.placeholder((100000,), "float32")
+    output = topi.index_put(data, [indices], values, accumulate=True)
+    executable = tvm_tirx.tirx.compile(
+        te.create_function([data, indices, values, output]), target="llvm"
+    )
+    actual = tvm_tirx.runtime.empty((1,), "float32")
+    executable(
+        tvm_tirx.runtime.tensor(np.zeros(1, dtype="float32")),
+        tvm_tirx.runtime.tensor(np.zeros(100000, dtype="int32")),
+        tvm_tirx.runtime.tensor(np.ones(100000, dtype="float32")),
+        actual,
+    )
+    np.testing.assert_array_equal(actual.numpy(), [100000])
+
+
 def test_topi_tan_requires_float_dtype():
     x = te.placeholder((2, 2), dtype="int32", name="x")
 
