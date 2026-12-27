@@ -1719,53 +1719,30 @@ class BaseFXGraphImporter(metaclass=abc.ABCMeta):
         ceil_mode = args[5] if len(args) > 5 else False
         return self._max_pool3d_impl(x, kernel_size, stride, padding, dilation, ceil_mode)
 
-    def _max_pool1d_with_indices(self, node: fx.Node) -> relax.Var:
-        # max_pool1d_with_indices returns (output, indices)
-        # We only compute the output and create a placeholder for indices
-        args = self.retrieve_args(node)
-        x = args[0]
-        kernel_size = args[1]
-        stride = args[2] if len(args) > 2 else None
-        padding = args[3] if len(args) > 3 else 0
-        dilation = args[4] if len(args) > 4 else 1
-        ceil_mode = args[5] if len(args) > 5 else False
+    def _max_pool_with_indices(self, node: fx.Node, output: relax.Expr) -> relax.Var:
+        # PyTorch also decomposes values-only pooling to a (values, indices) pair.
+        # Keep the tuple layout, but never let a consumer read the placeholder.
+        for user in node.users:
+            if user.op == "call_function" and user.target is operator.getitem:
+                source, index = user.args
+                if (
+                    source is node
+                    and isinstance(index, int)
+                    and (index in (0, -2) or (index in (1, -1) and not user.users))
+                ):
+                    continue
+            raise NotImplementedError("MaxPool indices are not supported in from_exported_program")
 
-        output = self._max_pool1d_impl(x, kernel_size, stride, padding, dilation, ceil_mode)
-        # Create a placeholder for indices (empty tensor with same shape as output)
-        indices = relax.op.zeros_like(output)
-        return self.block_builder.emit(relax.Tuple([output, indices]))
+        return self.block_builder.emit(relax.Tuple([output, relax.op.zeros_like(output)]))
+
+    def _max_pool1d_with_indices(self, node: fx.Node) -> relax.Var:
+        return self._max_pool_with_indices(node, self._max_pool1d(node))
 
     def _max_pool2d_with_indices(self, node: fx.Node) -> relax.Var:
-        # max_pool2d_with_indices returns (output, indices)
-        # We only compute the output and create a placeholder for indices
-        args = self.retrieve_args(node)
-        x = args[0]
-        kernel_size = args[1]
-        stride = args[2] if len(args) > 2 else None
-        padding = args[3] if len(args) > 3 else 0
-        dilation = args[4] if len(args) > 4 else 1
-        ceil_mode = args[5] if len(args) > 5 else False
-
-        output = self._max_pool2d_impl(x, kernel_size, stride, padding, dilation, ceil_mode)
-        # Create a placeholder for indices (empty tensor with same shape as output)
-        indices = relax.op.zeros_like(output)
-        return self.block_builder.emit(relax.Tuple([output, indices]))
+        return self._max_pool_with_indices(node, self._max_pool2d(node))
 
     def _max_pool3d_with_indices(self, node: fx.Node) -> relax.Var:
-        # max_pool3d_with_indices returns (output, indices)
-        # We only compute the output and create a placeholder for indices
-        args = self.retrieve_args(node)
-        x = args[0]
-        kernel_size = args[1]
-        stride = args[2] if len(args) > 2 else None
-        padding = args[3] if len(args) > 3 else 0
-        dilation = args[4] if len(args) > 4 else 1
-        ceil_mode = args[5] if len(args) > 5 else False
-
-        output = self._max_pool3d_impl(x, kernel_size, stride, padding, dilation, ceil_mode)
-        # Create a placeholder for indices (empty tensor with same shape as output)
-        indices = relax.op.zeros_like(output)
-        return self.block_builder.emit(relax.Tuple([output, indices]))
+        return self._max_pool_with_indices(node, self._max_pool3d(node))
 
     def _pad(self, node: fx.Node) -> relax.Var:
         x = self.env[node.args[0]]
@@ -3147,7 +3124,10 @@ class BaseFXGraphImporter(metaclass=abc.ABCMeta):
             x.ty, relax.TupleType | relax.TensorType
         ):
             if isinstance(x.ty, relax.TupleType):
-                return self.block_builder.emit(relax.TupleGetItem(x, node.args[1]))
+                index = node.args[1]
+                if index < 0:
+                    index += len(x.ty.fields)
+                return self.block_builder.emit(relax.TupleGetItem(x, index))
 
             assert isinstance(x.ty, relax.TensorType)
             if isinstance(node.args[1], int):
