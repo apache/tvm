@@ -267,9 +267,10 @@ class ScopeReconstructor : public StmtExprMutator {
    * \param iter_doms The domain of each block var
    * \param analyzer The arithmetic analyzer
    * \param preserve_unit_loops Whether to generate unit loops where the loop extent is 1
+   * \param predicate Conditions on the enclosing loops independent of the block variables
    */
   void MakeNewLoop(int insert_position, std::vector<BlockVarDomainInfo> iter_doms,
-                   sym::AnalyzerObj* analyzer, bool preserve_unit_loops) {
+                   sym::AnalyzerObj* analyzer, bool preserve_unit_loops, PrimExpr predicate) {
     int n_iters = iter_doms.size();
     ffi::Array<Var> loop_vars;
     ffi::Array<PrimExpr> loop_extents;
@@ -277,7 +278,6 @@ class ScopeReconstructor : public StmtExprMutator {
     loop_vars.reserve(n_iters);
     loop_extents.reserve(n_iters);
     iter_values.reserve(n_iters);
-    PrimExpr predicate = IntImm::Bool(true);
     for (int i = 0; i < n_iters; ++i) {
       Range iter_dom = iter_doms[i].dom.CoverRange(block_->iter_vars[i]->dom.value()).value();
       if (preserve_unit_loops || !IsOne(iter_dom->extent)) {
@@ -634,13 +634,14 @@ bool UpdateBlockVarDomainAffine(const VarObj* tensor, const ffi::Array<IterVar>&
  * \param provided_regions The region provided by one iteration instance of the block vars
  * \param required_regions The region required to be covered
  * \param analyzer The arithmetic analyzer
+ * \param reverse_predicate Additional consumer guard for reverse-compute-at, null for compute-at
  * \return A list of iteration domain info corresponding to the given list of block vars
  */
 std::vector<BlockVarDomainInfo> CalculateBlockVarDomain(
     const ffi::Array<IterVar>& iter_vars,
     std::unordered_map<const VarObj*, std::vector<NDIntSet>> provided_regions,
     std::unordered_map<const VarObj*, std::vector<NDIntSet>> required_regions,
-    sym::AnalyzerObj* analyzer) {
+    sym::AnalyzerObj* analyzer, PrimExpr* reverse_predicate) {
   int n_iters = iter_vars.size();
   // Step 1. Construct the mapping from block var to their iteration domain (initialized to empty)
   std::unordered_map<const VarObj*, BlockVarDomainInfo> iter_doms;
@@ -663,6 +664,23 @@ std::vector<BlockVarDomainInfo> CalculateBlockVarDomain(
                       ffi::GetRef<Var>(tensor).as_or_throw<TensorVar>().shape().size());
     TVM_FFI_ICHECK_EQ(required_region.size(),
                       ffi::GetRef<Var>(tensor).as_or_throw<TensorVar>().shape().size());
+    if (reverse_predicate != nullptr) {
+      // A constant read index has no block variable to constrain when inverting the access.
+      // Only run the consumer in a producer tile that contains the index.
+      sym::Analyzer analyzer_ref = ffi::GetRef<sym::Analyzer>(analyzer);
+      for (size_t i = 0; i < provided_region.size(); ++i) {
+        const sym::IntSet& read = provided_region[i];
+        const sym::IntSet& written = required_region[i];
+        if (IsConstInt(read.min()) && read.CanProveSinglePoint(analyzer_ref)) {
+          PrimExpr index = read.min();
+          // Use half-open intervals so subsequent schedules can analyze the affine bounds.
+          PrimExpr in_tile = index < written.max() + 1 && written.min() < index + 1;
+          *reverse_predicate = *reverse_predicate && in_tile;
+          // Under this guard the domain solver only needs the fixed coordinate.
+          required_region[i] = read;
+        }
+      }
+    }
     // Try update iter var domains with current required and provided region pair.
     if (!UpdateBlockVarDomainAffine(tensor, iter_vars, provided_region, required_region, analyzer,
                                     &iter_doms)) {
@@ -784,15 +802,18 @@ void ComputeAtOrReverseComputeAtImpl(ScheduleState self, const StmtSRef& block_s
       /*consumer_srefs=*/std::move(consumer_srefs),
       /*provided_regions=*/&provided_regions, /*required_regions=*/&required_regions);
   // Step 5. Calculate the iteration domain for each block var
+  PrimExpr predicate = IntImm::Bool(true);
   std::vector<BlockVarDomainInfo> iter_doms =
       CalculateBlockVarDomain(/*iter_vars=*/block->iter_vars,
                               /*provided_regions=*/std::move(provided_regions),
                               /*required_regions=*/std::move(required_regions),
-                              /*analyzer=*/analyzer);
+                              /*analyzer=*/analyzer,
+                              /*reverse_predicate=*/is_compute_at ? nullptr : &predicate);
   // Step 6. Create the new scope according to the iteration domain
   reconstructor->MakeNewLoop(/*insert_position=*/insert_position,
                              /*iter_doms=*/std::move(iter_doms),
-                             /*analyzer=*/analyzer, /*preserve_unit_loops=*/preserve_unit_loops);
+                             /*analyzer=*/analyzer, /*preserve_unit_loops=*/preserve_unit_loops,
+                             /*predicate=*/std::move(predicate));
   SBlock new_scope_root =
       reconstructor->Mutate(scope_root).ValueOrUnchanged(scope_root).as_or_throw<SBlock>();
 

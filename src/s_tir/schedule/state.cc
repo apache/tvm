@@ -357,10 +357,19 @@ class SBlockInfoCollector : public StmtExprVisitor {
                   /*dom_low_inclusive=*/parent_sref,
                   /*dom_high_exclusive=*/lca,
                   /*analyzer=*/analyzer_.get());
-              if (!ProducerCoversConsumer(tensor.shape(), produced_region, consumed_region,
-                                          analyzer_.get())) {
-                region_cover = false;
-                self_->block_info.at(consumer_block_sref).region_cover = region_cover;
+              region_cover = ProducerCoversConsumer(tensor.shape(), produced_region,
+                                                    consumed_region, analyzer_.get());
+              if (!region_cover && !prim::IsOne(consumer_realize->predicate)) {
+                // A consumer predicate can restrict enclosing loops outside the domain
+                // relaxed by AnalyzeRegionUpperBound. Keep this assumption local to the read.
+                auto guarded = analyzer_->Clone();
+                auto context = guarded->GetConstraintContext();
+                context->Append(sym::PredicateConstraint(consumer_realize->predicate));
+                guarded->SyncConstraintContext(context);
+                region_cover = ProducerCoversConsumer(tensor.shape(), produced_region,
+                                                      consumed_region, guarded.get());
+              }
+              if (!region_cover) {
                 break;
               }
             }

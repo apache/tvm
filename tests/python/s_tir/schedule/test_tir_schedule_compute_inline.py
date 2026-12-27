@@ -1504,6 +1504,36 @@ def test_reverse_compute_inline_layer_norm():
     assert_structural_equal_ignore_global_symbol(after, sch.mod["main"])
 
 
+def test_reverse_compute_inline_constant_read_index():
+    @Ts.function
+    def before(A: T.Tensor((3, 8), "float32"), C: T.Tensor((8,), "float32")):
+        B = Ts.sblock_alloc_tensor((3, 8), "float32")
+        for i, j in T.grid(3, 10):
+            with Ts.sblock("B"):
+                vi = Ts.axis.spatial(3, i)
+                vj = Ts.axis.spatial(8, j)
+                Ts.where(j < 8)
+                B[vi, vj] = A[vi, vj] * 2.0
+        for j in range(8):
+            with Ts.sblock("C"):
+                vj = Ts.axis.spatial(8, j)
+                C[vj] = B[0, vj] + 1.0
+
+    @Ts.function
+    def expected(A: T.Tensor((3, 8), "float32"), C: T.Tensor((8,), "float32")):
+        for i, j in T.grid(3, 10):
+            with Ts.sblock("B"):
+                vi = Ts.axis.spatial(3, i)
+                vj = Ts.axis.spatial(8, j)
+                Ts.where(j < 8 and i < 1)
+                C[vj] = A[vi, vj] * 2.0 + 1.0
+
+    sch = tvm.s_tir.Schedule(before, debug_mask="all")
+    sch.reverse_compute_inline("C")
+    assert_structural_equal_ignore_global_symbol(expected, sch.mod["main"])
+    verify_trace_roundtrip(sch=sch, mod=before)
+
+
 def test_reverse_compute_inline_slicing_then_cachewrite():
     @Ts.function
     def before(

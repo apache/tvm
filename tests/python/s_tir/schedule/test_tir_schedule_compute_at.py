@@ -1616,6 +1616,39 @@ def test_reverse_compute_at_to_index():
     assert_structural_equal_ignore_global_symbol(main_reverse_compute_at, sch.mod["main"])
 
 
+def test_reverse_compute_at_constant_read_index():
+    @Ts.function
+    def before(A: T.Tensor((6, 8), "float32"), C: T.Tensor((8,), "float32")):
+        B = Ts.sblock_alloc_tensor((6, 8), "float32")
+        for i, j in T.grid(6, 8):
+            with Ts.sblock("B"):
+                vi, vj = Ts.axis.remap("SS", [i, j])
+                B[vi, vj] = A[vi, vj] * 2.0
+        for j in range(8):
+            with Ts.sblock("C"):
+                vj = Ts.axis.spatial(8, j)
+                C[vj] = B[3, vj] + 1.0
+
+    @Ts.function
+    def expected(A: T.Tensor((6, 8), "float32"), C: T.Tensor((8,), "float32")):
+        B = Ts.sblock_alloc_tensor((6, 8), "float32")
+        for i in range(6):
+            for j in range(8):
+                with Ts.sblock("B"):
+                    vi, vj = Ts.axis.remap("SS", [i, j])
+                    B[vi, vj] = A[vi, vj] * 2.0
+            for j in range(8):
+                with Ts.sblock("C"):
+                    vj = Ts.axis.spatial(8, j)
+                    Ts.where(2 < i and i < 4)
+                    C[vj] = B[3, vj] + 1.0
+
+    sch = tvm.s_tir.Schedule(before, debug_mask="all")
+    sch.reverse_compute_at("C", sch.get_loops("B")[0])
+    assert_structural_equal_ignore_global_symbol(expected, sch.mod["main"])
+    verify_trace_roundtrip(sch=sch, mod=before)
+
+
 def test_reverse_compute_at_with_unit_loop():
     @Ts.function
     def main(A: T.Tensor((128, 128), "float32"), D: T.Tensor((1, 2, 1), "float32")) -> None:
