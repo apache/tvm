@@ -1346,9 +1346,11 @@ class BlockReplacer : public StmtExprMutator {
   }
 
   UnchangedOr<Stmt> Mutate_(const SBlockRealizeObj* block_realize, InplaceMode inplace_mode) final {
-    // Due to the visitor's behavior on ForObj, this block-realize must be the reduction block's
-    // block-realize. And we directly return the new `wb_block_realize`.
-    TVM_FFI_ICHECK_EQ(block_realize, old_block_realize_.get());
+    // A sibling such as a scalar epilogue can appear directly in the same SeqStmt
+    // as the reduction loop, so the loop filter above does not skip it.
+    if (block_realize != old_block_realize_.get()) {
+      return ffi::Unchanged();
+    }
     return wb_block_realize_;
   }
 

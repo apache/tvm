@@ -17,13 +17,19 @@
 # pylint: disable=missing-docstring,line-too-long,invalid-name,too-few-public-methods,too-many-locals
 # ruff: noqa: E501, F841
 
+import numpy as np
+import pytest
+
 import tvm_tirx.testing
+from tvm import relax
+from tvm.relax import script as R
 from tvm.s_tir import dlight as dl
 from tvm.s_tir import script as Ts
 from tvm_tirx.ir import assert_structural_equal
 from tvm_tirx.script import ir as I
 from tvm_tirx.script import tirx as T
 from tvm_tirx.target import Target
+from tvm_tirx.testing import env
 
 
 def test_decode_gemv_1():
@@ -530,6 +536,23 @@ def test_reduction_no_spatial():
     target = Target("nvidia/geforce-rtx-3090-ti")
     mod = dl.ApplyDefaultSchedule(dl.gpu.Reduction(), target=target)(Before)  # pylint: disable=not-callable
     assert_structural_equal(mod, After)
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not env.has_cuda(), reason="need cuda")
+def test_reduction_scalar_epilogue():
+    # Reducing the last axis to a scalar leaves the division outside any loop.
+    @I.ir_module
+    class Mod:
+        @R.function
+        def main(x: R.Tensor((6,), "float32")):
+            return R.mean(x, axis=[0])
+
+    dev = tvm_tirx.cuda()
+    vm = relax.VirtualMachine(relax.build(Mod, target="cuda"), dev)
+    x = np.arange(1, 7, dtype="float32")
+    result = vm["main"](tvm_tirx.runtime.tensor(x, device=dev))
+    np.testing.assert_array_equal(result.numpy(), x.mean())
 
 
 def test_spatial_inner_no_broadcasting():
