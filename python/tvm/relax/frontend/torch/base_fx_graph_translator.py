@@ -2536,6 +2536,11 @@ class BaseFXGraphImporter(metaclass=abc.ABCMeta):
         if not tvm_tirx.ir.is_prim_expr(step):
             step = relax.prim_value(step)
 
+        # PyTorch copies src into the destination slice, casting to its dtype
+        # rather than promoting the two operands to a common dtype.
+        if src.ty.dtype != input_tensor.ty.dtype:
+            src = self.block_builder.emit(relax.op.astype(src, input_tensor.ty.dtype))
+
         return self.block_builder.emit(
             relax.op.slice_scatter(input_tensor, src, start, end, step, axis=dim)
         )
