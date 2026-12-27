@@ -903,7 +903,7 @@ def test_ignore_loop_partition_hint():
 
 def _assert_index_types_consistent(stmt, expected_dtype):
     def check_node(node):
-        if isinstance(node, (prim.Add, prim.Sub, prim.Min, prim.Max)):
+        if isinstance(node, prim.Add | prim.Sub | prim.Min | prim.Max):
             assert node.a.ty == node.b.ty, (
                 f"Mismatched {type(node).__name__} operand types: {node.a.ty} and {node.b.ty}"
             )
