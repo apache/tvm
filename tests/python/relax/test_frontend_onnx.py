@@ -15302,6 +15302,47 @@ def test_quantizelinear_output_dtype_mismatch(opset):
         from_onnx(model, opset=opset, keep_params_in_input=True)
 
 
+@pytest.mark.parametrize(
+    "dtype,zero_points",
+    [(np.uint8, (128, 100, 120)), (np.int8, (-4, 8, -2)), (np.int8, None)],
+)
+def test_qlinearadd(dtype, zero_points):
+    """Exercise broadcasting, requantization and both saturation limits against ORT."""
+    elem_type = helper.np_dtype_to_tensor_dtype(np.dtype(dtype))
+    names = ["a", "a_scale", "", "b", "b_scale", "", "y_scale"]
+    params = [
+        numpy_helper.from_array(np.array(0.5, dtype=np.float32), "a_scale"),
+        numpy_helper.from_array(np.array(0.125, dtype=np.float32), "b_scale"),
+        numpy_helper.from_array(np.array(0.25, dtype=np.float32), "y_scale"),
+    ]
+    if zero_points is not None:
+        names[2], names[5] = "a_zp", "b_zp"
+        names.append("y_zp")
+        for name, value in zip(("a_zp", "b_zp", "y_zp"), zero_points):
+            params.append(numpy_helper.from_array(np.array(value, dtype=dtype), name))
+
+    graph = helper.make_graph(
+        [helper.make_node("QLinearAdd", names, ["y"], domain="com.microsoft")],
+        "qlinearadd",
+        [
+            helper.make_tensor_value_info("a", elem_type, [3, 1]),
+            helper.make_tensor_value_info("b", elem_type, [1, 3]),
+        ],
+        [helper.make_tensor_value_info("y", elem_type, [3, 3])],
+        initializer=params,
+    )
+    model = helper.make_model(
+        graph, opset_imports=[helper.make_opsetid("", 14), helper.make_opsetid("com.microsoft", 1)]
+    )
+    limits = np.iinfo(dtype)
+    center = zero_points[0] if zero_points is not None else 0
+    inputs = {
+        "a": np.array([[limits.min], [center], [limits.max]], dtype=dtype),
+        "b": np.array([[limits.min, 5, limits.max]], dtype=dtype),
+    }
+    check_correctness(model, inputs, rtol=0, atol=0, check_dtypes=True)
+
+
 def test_qlinearmatmul():
     """Verify numerical correctness of QLinearMatMul against ONNX Runtime and reference."""
 

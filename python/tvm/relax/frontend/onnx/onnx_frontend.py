@@ -6492,6 +6492,27 @@ class MatMulInteger(OnnxOpConverter):
         return relax.op.matmul(a, b, out_dtype="int32")  # Output is int32 per ONNX spec
 
 
+class QLinearAdd(OnnxOpConverter):
+    """Import the com.microsoft per-tensor quantized addition operator."""
+
+    @classmethod
+    def _impl_v1(cls, bb, inputs, attr, params):
+        dtype = str(inputs[0].ty.dtype.dtype)
+        if dtype not in ("int8", "uint8") or any(
+            value is not None and str(value.ty.dtype.dtype) != dtype
+            for value in (inputs[2], inputs[3], inputs[5], inputs[7])
+        ):
+            raise ValueError("QLinearAdd expects matching int8 or uint8 operands and zero points.")
+
+        def zero_point(index):
+            return inputs[index] if inputs[index] is not None else relax.const(0, dtype)
+
+        # Dequantize before broadcasting so neither subtraction nor addition wraps in 8 bits.
+        a = relax.op.dequantize(inputs[0], inputs[1], zero_point(2))
+        b = relax.op.dequantize(inputs[3], inputs[4], zero_point(5))
+        return relax.op.quantize(relax.op.add(a, b), inputs[6], zero_point(7), out_dtype=dtype)
+
+
 class QLinearMatMul(OnnxOpConverter):
     """Converts an onnx QLinearMatMul node into an equivalent Relax expression."""
 
@@ -6958,6 +6979,7 @@ def _get_convert_map():
         "MatMul": MatMul,
         "MatMulInteger": MatMulInteger,
         "MatMulInteger16": MatMulInteger16,
+        "QLinearAdd": QLinearAdd,
         "QLinearMatMul": QLinearMatMul,
         "Reshape": Reshape,
         "Sigmoid": Sigmoid,
