@@ -799,6 +799,7 @@ ffi::Optional<Stmt> LoopPartitioner::TryPartition(const Stmt& stmt, Var var, Pri
     return std::nullopt;
   }
   bool cond_value = opt_cond_value.value();
+  PrimExpr end = analyzer_->Simplify(max + IntImm(max.ty(), 1));
 
   // middle_interval is the subrange of the loop variable range for which a
   // set of conditions are true (or false resp.)
@@ -812,11 +813,20 @@ ffi::Optional<Stmt> LoopPartitioner::TryPartition(const Stmt& stmt, Var var, Pri
   bool pre_stmt_recurse = true;
   if (middle_interval.value().HasLowerBound()) {
     body_begin = analyzer_->Simplify(middle_interval.value().min());
-    if (!analyzer_->CanProve(body_begin == min)) {
+    if (analyzer_->CanProve(body_begin == min)) {
+      body_begin = min;
+    } else {
+      if (!analyzer_->CanProve(body_begin <= end)) {
+        body_begin = analyzer_->Simplify(tvm::min(body_begin, end));
+        pre_stmt_recurse = false;
+      }
+      if (!analyzer_->CanProve(body_begin >= min)) {
+        body_begin = analyzer_->Simplify(tvm::max(body_begin, min));
+        pre_stmt_recurse = false;
+      }
       PrimExpr extent = analyzer_->Simplify(body_begin - min);
       if (!analyzer_->CanProve(extent > 0)) {
-        body_begin = tvm::max(body_begin, min);
-        // stop recursing on this interval if we can't prove it has non-negative length
+        // stop recursing on this interval if we can't prove it has positive length
         pre_stmt_recurse = false;
       }
       if (!analyzer_->CanProve(extent <= 0)) {
@@ -830,7 +840,7 @@ ffi::Optional<Stmt> LoopPartitioner::TryPartition(const Stmt& stmt, Var var, Pri
           };
           Stmt pre_body = ffi::StructuralMap<ffi::WalkOrder::kPostOrder>(body, f_substitute)
                               .as_or_throw<Stmt>();
-          pre_stmt = MakeFor(stmt.get(), body_begin - min, pre_body);
+          pre_stmt = MakeFor(stmt.get(), extent, pre_body);
         }
       }
     }
@@ -839,18 +849,27 @@ ffi::Optional<Stmt> LoopPartitioner::TryPartition(const Stmt& stmt, Var var, Pri
   }
 
   // Calculating post-subrange and generating code for it.
-  // post-subrange = [post_doubt_begin, max+1)
-  PrimExpr post_doubt_begin = max + 1;
+  // post-subrange = [post_doubt_begin, end)
+  PrimExpr post_doubt_begin = end;
   ffi::Optional<Stmt> post_stmt;
   bool post_stmt_recurse = true;
   if (middle_interval.value().HasUpperBound()) {
-    post_doubt_begin = analyzer_->Simplify(middle_interval.value().max() + 1);
-    if (!analyzer_->CanProve(middle_interval.value().max() == max)) {
+    post_doubt_begin = analyzer_->Simplify(middle_interval.value().max() + IntImm(max.ty(), 1));
+    if (analyzer_->CanProve(post_doubt_begin == end)) {
+      post_doubt_begin = end;
+    } else {
+      if (!analyzer_->CanProve(post_doubt_begin <= end)) {
+        post_doubt_begin = analyzer_->Simplify(tvm::min(post_doubt_begin, end));
+        post_stmt_recurse = false;
+      }
+      if (!analyzer_->CanProve(post_doubt_begin >= body_begin)) {
+        post_doubt_begin = analyzer_->Simplify(tvm::max(post_doubt_begin, body_begin));
+        post_stmt_recurse = false;
+      }
       // require the extent to be non-negative
-      PrimExpr extent = analyzer_->Simplify(max - post_doubt_begin + 1);
+      PrimExpr extent = analyzer_->Simplify(end - post_doubt_begin);
       if (!analyzer_->CanProve(extent > 0)) {
-        post_doubt_begin = tvm::min(post_doubt_begin, max + 1);
-        // stop recursing on this interval if we can't prove it has non-negative length
+        // stop recursing on this interval if we can't prove it has positive length
         post_stmt_recurse = false;
       }
       if (!analyzer_->CanProve(extent <= 0)) {
@@ -870,7 +889,7 @@ ffi::Optional<Stmt> LoopPartitioner::TryPartition(const Stmt& stmt, Var var, Pri
       }
     }
   } else {
-    post_doubt_begin = max + 1;
+    post_doubt_begin = end;
   }
 
   Stmt s{ffi::UnsafeInit{}};
@@ -878,7 +897,8 @@ ffi::Optional<Stmt> LoopPartitioner::TryPartition(const Stmt& stmt, Var var, Pri
   // Generating code for middle subrange
   if (!partition_thread_scope) {
     ffi::Optional<Stmt> mid_stmt;
-    if (!analyzer_->CanProve(body_begin >= post_doubt_begin)) {
+    PrimExpr mid_extent = analyzer_->Simplify(post_doubt_begin - body_begin);
+    if (!analyzer_->CanProve(mid_extent <= 0)) {
       // [body_begin, post_doubt_begin)
       Stmt simplified_body = ffi::make_object<ConditionEliminator>(cond_set, cond_value)
                                  ->Mutate(body)
@@ -892,7 +912,7 @@ ffi::Optional<Stmt> LoopPartitioner::TryPartition(const Stmt& stmt, Var var, Pri
       };
       Stmt new_body = ffi::StructuralMap<ffi::WalkOrder::kPostOrder>(simplified_body, f_substitute)
                           .as_or_throw<Stmt>();
-      mid_stmt = MakeFor(stmt.get(), post_doubt_begin - body_begin, new_body);
+      mid_stmt = MakeFor(stmt.get(), mid_extent, new_body);
       // Recurse until partitions is empty
       mid_stmt = VisitAndMutate(mid_stmt.value());
       // Recurse for each non-empty subrange only if there are at least
@@ -916,8 +936,9 @@ ffi::Optional<Stmt> LoopPartitioner::TryPartition(const Stmt& stmt, Var var, Pri
     if (!analyzer_->CanProve(body_begin == min)) {
       cond = cond && (var.as_or_throw<PrimExpr>() >= body_begin);
     }
-    if (!analyzer_->CanProve(post_doubt_begin == (max + 1)))
+    if (!analyzer_->CanProve(post_doubt_begin == end)) {
       cond = cond && (var.as_or_throw<PrimExpr>() < post_doubt_begin);
+    }
     s = ffi::make_object<ThreadPartitionInserter>(cond_set, cond)
             ->Mutate(stmt)
             .ValueOrUnchanged(stmt);
