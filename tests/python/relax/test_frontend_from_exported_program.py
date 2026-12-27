@@ -1975,6 +1975,46 @@ def test_addmm():
     verify_model(Addmm2(), example_args, {}, expected2)
 
 
+@pytest.mark.skipif(not env.has_llvm(), reason="need llvm")
+@pytest.mark.parametrize("beta", [0, 1, 2])
+def test_addmm_zero_alpha(beta):
+    """Check that the result and its sum follow the dynamic matrix dimensions.
+
+    Args:
+        beta: Scale applied to the vector bias.
+
+    Returns:
+        None.
+
+    Raises:
+        AssertionError: If the compiled outputs differ from PyTorch.
+    """
+
+    class Addmm(Module):
+        def forward(self, bias, left, right):
+            result = torch.addmm(bias, left, right, alpha=0, beta=beta)
+            return result, result.sum()
+
+    def inputs(m, n):
+        bias = torch.arange(1, n + 1, dtype=torch.float64)
+        if beta == 0:
+            bias.fill_(float("nan"))
+        return bias, torch.ones(m, 4, dtype=torch.float64), torch.ones(4, n, dtype=torch.float64)
+
+    rows = torch.export.Dim("rows", min=1, max=8)
+    cols = torch.export.Dim("cols", min=1, max=8)
+    program = export(Addmm(), inputs(3, 2), dynamic_shapes=({0: cols}, {0: rows}, {1: cols}))
+    mod = from_exported_program(program)
+    vm = relax.VirtualMachine(relax.build(mod, target="llvm"), tvm_tirx.cpu())
+
+    for args in (inputs(3, 2), inputs(2, 5)):
+        expected = Addmm()(*args)
+        actual = vm["main"](*(tvm_tirx.runtime.tensor(arg.numpy()) for arg in args))
+        for result, reference in zip(actual, expected):
+            assert result.numpy().dtype == reference.numpy().dtype
+            np.testing.assert_array_equal(result.numpy(), reference.numpy())
+
+
 def test_sparse_addmm():
     class SparseAddmm1(Module):
         def forward(self, x1, x2, x3):

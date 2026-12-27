@@ -907,6 +907,17 @@ class BaseFXGraphImporter(metaclass=abc.ABCMeta):
             result = relax.op.squeeze(result, axis=[0])
         return result
 
+    def _addmm_zero_alpha(self, bias, mat1, mat2, beta) -> relax.Var:
+        # Skipping the product must preserve its shape, including any batch dimension.
+        shape = (*self.shape_of(mat1).values[:-1], self.shape_of(mat2)[-1])
+        if beta == 0:
+            return self.block_builder.emit(relax.op.zeros(shape, bias.ty.dtype))
+        if beta != 1:
+            bias = self.block_builder.emit(
+                relax.op.multiply(bias, relax.const(beta, bias.ty.dtype))
+            )
+        return self.block_builder.emit(relax.op.broadcast_to(bias, shape))
+
     def _addmm(self, node: fx.Node) -> relax.Var:
         x = self.env[node.args[0]]
         y = self.env[node.args[1]]
@@ -914,19 +925,20 @@ class BaseFXGraphImporter(metaclass=abc.ABCMeta):
         alpha = node.kwargs.get("alpha", 1)
         beta = node.kwargs.get("beta", 1)
 
-        res = None
-        if alpha != 0:
-            res = self.block_builder.emit(relax.op.linear_algebra.matmul(y, z, out_dtype="float32"))
-            if alpha != 1:
-                dtype = res.ty.dtype
-                res = self.block_builder.emit(relax.op.multiply(res, relax.const(alpha, dtype)))
+        if alpha == 0:
+            return self._addmm_zero_alpha(x, y, z, beta)
+
+        res = self.block_builder.emit(relax.op.linear_algebra.matmul(y, z, out_dtype="float32"))
+        if alpha != 1:
+            dtype = res.ty.dtype
+            res = self.block_builder.emit(relax.op.multiply(res, relax.const(alpha, dtype)))
         if beta != 0:
             dtype = x.ty.dtype
             if beta != 1:
                 bias = self.block_builder.emit(relax.op.multiply(x, relax.const(beta, dtype)))
             else:
                 bias = x
-            res = bias if res is None else self.block_builder.emit(relax.op.add(bias, res))
+            res = self.block_builder.emit(relax.op.add(bias, res))
         return res
 
     def _avg_pool1d_impl(
@@ -1061,19 +1073,20 @@ class BaseFXGraphImporter(metaclass=abc.ABCMeta):
         alpha = node.kwargs.get("alpha", 1)
         beta = node.kwargs.get("beta", 1)
 
-        res = None
-        if alpha != 0:
-            res = self.block_builder.emit(relax.op.matmul(batch1, batch2))
-            if alpha != 1:
-                dtype = res.ty.dtype
-                res = self.block_builder.emit(relax.op.multiply(res, relax.const(alpha, dtype)))
+        if alpha == 0:
+            return self._addmm_zero_alpha(x, batch1, batch2, beta)
+
+        res = self.block_builder.emit(relax.op.matmul(batch1, batch2))
+        if alpha != 1:
+            dtype = res.ty.dtype
+            res = self.block_builder.emit(relax.op.multiply(res, relax.const(alpha, dtype)))
         if beta != 0:
             dtype = x.ty.dtype
             if beta != 1:
                 bias = self.block_builder.emit(relax.op.multiply(x, relax.const(beta, dtype)))
             else:
                 bias = x
-            res = bias if res is None else self.block_builder.emit(relax.op.add(res, bias))
+            res = self.block_builder.emit(relax.op.add(res, bias))
         return res
 
     def _conv_transpose1d_impl(
