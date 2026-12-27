@@ -186,8 +186,10 @@ void CheckCompleteOrReductionBlock(const ScheduleState& self, const StmtSRef& bl
  *        that the specified sref is in to be local complete block or local reduction block.
  * \param self The schedule state
  * \param subtree_root The sref of the subtree root to be checked
+ * \param allow_inplace Whether to also accept a single independent pointwise update for binding.
  */
-void CheckSubtreeCompactDataflow(const ScheduleState& self, const StmtSRef& subtree_root);
+void CheckSubtreeCompactDataflow(const ScheduleState& self, const StmtSRef& subtree_root,
+                                 bool allow_inplace);
 /*!
  * \brief Check if the block is an output block, i.e. the block writes to at least a tensor that is
  * not allocated under the current scope

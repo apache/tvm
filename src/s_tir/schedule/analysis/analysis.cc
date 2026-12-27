@@ -443,7 +443,76 @@ void CheckCompleteOrReductionBlock(const ScheduleState& self, const StmtSRef& bl
       self->mod, ffi::GetRef<SBlock>(block), complete_block_error_code, reduction_block_error_code);
 }
 
-void CheckSubtreeCompactDataflow(const ScheduleState& self, const StmtSRef& subtree_root) {
+// An in-place update is not a complete block, but can be bound to threads if
+// every active iteration reads and writes its own element of the destination.
+static bool IsPointwiseInplace(const ScheduleState& self, const StmtSRef& block_sref) {
+  const SBlockObj* block = TVM_SREF_TO_SBLOCK(block_sref);
+  if (block->init.has_value() || block->writes.size() != 1 || block->body->size() != 1 ||
+      !block->body->seq[0].as<TensorStoreObj>()) {
+    return false;
+  }
+  const TensorRegion& write = block->writes[0];
+  if (write->source.as_or_throw<TensorVar>().ty()->layout.has_value()) {
+    return false;
+  }
+  for (const TensorRegion& read : block->reads) {
+    if (read->source.same_as(write->source) &&
+        !ffi::StructuralEqual()(read->region, write->region)) {
+      return false;
+    }
+  }
+
+  // Equal point regions alone are insufficient: two iterations could update
+  // the same element. Check the write indices in terms of the enclosing loops.
+  SBlockRealize realize = GetSBlockRealize(self, block_sref);
+  auto bindings = GetBindings(realize);
+  auto ranges = LoopDomainOfSRefTreePath(ffi::GetRef<StmtSRef>(block_sref->parent));
+  sym::Analyzer analyzer;
+  auto bounds = [&](const PrimExpr& value) -> sym::IntSet {
+    Range point = Range::FromMinExtent(value, IntImm(value.ty(), 1));
+    return sym::EstimateRegionUpperBound({point}, ranges, realize->predicate, analyzer)[0];
+  };
+  ffi::Array<PrimExpr> indices;
+  for (const Range& range : write->region) {
+    if (!IsOne(range->extent)) return false;
+    if (IsZero(range->begin)) continue;
+    auto var = range->begin.as<PrimVar>();
+    if (!var || !bindings.count(var.value())) return false;
+    PrimExpr index = bindings.at(var.value());
+    // Fusing loops of different widths can introduce a cast. Only look
+    // through it if the full range of active indices fits the destination.
+    if (const auto* cast = index.as<prim::CastObj>()) {
+      if (!index.ty().MatchesCode(kDLInt) || !cast->value.ty().MatchesCode(kDLInt)) return false;
+      sym::IntSet bound = bounds(cast->value);
+      if (!analyzer->CanProve(bound.min() >= min_value(index.ty())) ||
+          !analyzer->CanProve(bound.max() <= max_value(index.ty()))) {
+        return false;
+      }
+      index = cast->value;
+    }
+    indices.push_back(index);
+  }
+  ffi::Map<PrimVar, Range> domain;
+  for (const auto& [var, range] : ranges) {
+    domain.Set(var.as_or_throw<PrimVar>(), range);
+  }
+  if (indices.empty()) {
+    // Splitting a unit loop can leave a constant index guarded by a predicate.
+    for (const auto& [var, range] : domain) {
+      if (!bounds(var).CanProveSinglePoint(analyzer)) return false;
+    }
+    return true;
+  }
+  // Keep unit loops so the split predicate constrains the same fused
+  // iterator as the write indices, even when the grid has a single block.
+  auto mapping =
+      sym::DetectIterMap(indices, domain, realize->predicate, sym::IterMapLevel::Bijective,
+                         analyzer, /*simplify_trivial_iterators=*/false);
+  return mapping->errors.empty();
+}
+
+void CheckSubtreeCompactDataflow(const ScheduleState& self, const StmtSRef& subtree_root,
+                                 bool allow_inplace) {
   class NotCompactDataFlowError : public ScheduleErrorContextObj {
    public:
     explicit NotCompactDataFlowError(IRModule mod, Stmt subtree_root, SBlock violate_block,
@@ -490,6 +559,11 @@ void CheckSubtreeCompactDataflow(const ScheduleState& self, const StmtSRef& subt
     int local_complete_block_code = CheckCompleteBlockErrorCode(self, block_sref, subtree_root),
         local_reduction_block_code = CheckReductionBlockErrorCode(self, block_sref, subtree_root);
     if (local_complete_block_code != 0 && local_reduction_block_code != 0) {
+      // Condition 3 means the block is already data parallel and dominant.
+      if (allow_inplace && child_block_srefs.size() == 1 && local_complete_block_code == 3 &&
+          IsPointwiseInplace(self, block_sref)) {
+        continue;
+      }
       const SBlockObj* block = TVM_SREF_TO_SBLOCK(block_sref);
       throw MakeScheduleError<NotCompactDataFlowError>(
           self->mod, ffi::GetRef<Stmt>(subtree_root->stmt), ffi::GetRef<SBlock>(block),

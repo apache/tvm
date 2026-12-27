@@ -170,7 +170,7 @@ void ParallelizeComputation(const ScheduleState& self, const StmtSRef& loop_sref
    */
   // Step 1. Check whether the subtree rooted from the `loop` in sref tree has compact data flow.
   if (self->enable_check) {
-    CheckSubtreeCompactDataflow(self, loop_sref);
+    CheckSubtreeCompactDataflow(self, loop_sref, /*allow_inplace=*/thread_axis.has_value());
   }
 
   // Step 2. Check whether the loop can be parallelized/vectorized/bound with regard to each

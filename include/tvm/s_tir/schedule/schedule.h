@@ -438,7 +438,8 @@ class ScheduleObj : public ffi::Object {
    * \brief Bind the input loop to the given thread axis. It requires:
    * 1) The scope block that the loop is in should have stage-pipeline property
    * 2) All the blocks under the loop are complete blocks or reduction blocks, and have affine
-   * bindings
+   * bindings. A single pointwise in-place block is also allowed if distinct active iterations
+   * access distinct elements of the updated tensor.
    * 3) For each block under the loop, if the thread axis starts with "threadIdx`, the loop can only
    * be contained in data-parallel block iter and reduction block iters' bindings. Otherwise the
    * loop can only be contained in data-parallel block iters' bindings
