@@ -92,7 +92,7 @@ class TensorCacheShardingManager:
         self.shard_records = []
         self.shard_cap_nbytes = shard_cap_nbytes
         self.counter = 0
-        self.name_to_record: Mapping[str, tuple[int, Mapping[str, Any]]] = {}
+        self.name_to_record: dict[str, tuple[int | None, dict[str, Any]]] = {}
         self.updated_shards: set[int] = set()
 
         if initial_shard_records is not None:
@@ -138,8 +138,6 @@ class TensorCacheShardingManager:
             self.update_single_record(rec, data)
             return
 
-        self.name_to_record[name] = (self.counter, rec)
-
         if self.pending_nbytes + len(data) >= self.shard_cap_nbytes:
             if len(data) * 2 >= self.shard_cap_nbytes:
                 # out of band data
@@ -148,21 +146,27 @@ class TensorCacheShardingManager:
                 return
             self.commit()
         rec["byteOffset"] = self.pending_nbytes
+        self.name_to_record[name] = (None, rec)
         self.curr_records.append(rec)
         self.curr_data += data
 
     def update_single_record(self, rec, data):
-        """Update a single record in a shard file."""
+        """Update a single record in a shard file or pending buffer."""
         name = rec["name"]
         idx, old_rec = self.name_to_record[name]
         if old_rec["nbytes"] != rec["nbytes"]:
             raise ValueError(f"Cannot update record {name}, size mismatch.")
+        if idx is None:
+            offset = old_rec["byteOffset"]
+            self.curr_data[offset : offset + len(data)] = data
+            old_rec.update(rec)
+            return
         data_path = self.shard_records[idx]["dataPath"]
         full_path = os.path.join(self.cache_dir, data_path)
         with open(full_path, "r+b") as outfile:
             outfile.seek(old_rec["byteOffset"])
             outfile.write(data)
-        self.name_to_record[name] = (idx, rec)
+        old_rec.update(rec)
         self.updated_shards.add(idx)
 
     def commit(self):
@@ -181,7 +185,8 @@ class TensorCacheShardingManager:
         return self.shard_records
 
     def _commit_internal(self, data, records):
-        data_path = f"{self.prefix}_{self.counter}.bin"
+        idx = self.counter
+        data_path = f"{self.prefix}_{idx}.bin"
         full_path = os.path.join(self.cache_dir, data_path)
         self.counter += 1
         with open(full_path, "wb") as outfile:
@@ -195,6 +200,8 @@ class TensorCacheShardingManager:
             "md5sum": _calculate_md5(full_path),
         }
         self.shard_records.append(shard_record)
+        for rec in records:
+            self.name_to_record[rec["name"]] = (idx, rec)
 
     @property
     def pending_nbytes(self):
