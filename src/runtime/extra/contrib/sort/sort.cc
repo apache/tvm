@@ -72,6 +72,34 @@ struct float16 {
   inline bool operator>=(const float16& rhs) const { return to_float() >= rhs.to_float(); }
 };
 
+// Stable sort needs only strict comparisons. Keep the original bits in each
+// pair so equal zeros retain their signs and their input order.
+template <bool ascending>
+bool CompareHalf(const std::pair<int64_t, float16>& lhs, const std::pair<int64_t, float16>& rhs) {
+  auto key = [](uint16_t bits) {
+    int magnitude = bits & 0x7fff;
+    return (bits & 0x8000) ? -magnitude : magnitude;
+  };
+  uint16_t a = lhs.second.bits;
+  uint16_t b = rhs.second.bits;
+  if ((a & 0x7fff) > 0x7c00 || (b & 0x7fff) > 0x7c00) {
+    return false;
+  }
+  return ascending ? key(a) < key(b) : key(a) > key(b);
+}
+
+template <>
+bool CompareAscend<float16, false>(const std::pair<int64_t, float16>& lhs,
+                                   const std::pair<int64_t, float16>& rhs) {
+  return CompareHalf<true>(lhs, rhs);
+}
+
+template <>
+bool CompareDescend<float16, false>(const std::pair<int64_t, float16>& lhs,
+                                    const std::pair<int64_t, float16>& rhs) {
+  return CompareHalf<false>(lhs, rhs);
+}
+
 // Argsort implemented C library sort for nms.
 // Return indices of sorted tensor.
 // By default, the last axis will be used to sort.
