@@ -173,12 +173,12 @@ class NonSingleProducerError : public ScheduleErrorContextObj {
   SBlock block_;
 
   /*!
-   * \brief Check if the block has a single producer.
+   * \brief Check that the block has a single producer and is its only consumer.
    * \param self The schedule state
-   * \param block_sref The sref of the block to be checked
+   * \param consumer_block_sref The sref of the block to be checked
    * \param scope_root_sref The sref of the scope root
-   * \return The sref of the producer block if the block has a single producer
-   * \throw ScheduleError if the block does not have a single producer
+   * \return The sref of the producer block
+   * \throw ScheduleError if the producer or consumer is not unique
    */
   static StmtSRef Check(const ScheduleState& self, const StmtSRef& consumer_block_sref,
                         const StmtSRef& scope_root_sref) {
@@ -200,6 +200,9 @@ class NonSingleProducerError : public ScheduleErrorContextObj {
                                              const TensorVar& tensor, const SBlock& scope_block) {
         auto finder = ffi::make_object<ProducerFinder>(self, scope_root_sref, tensor);
         finder->Visit(scope_block);
+        if (finder->num_consumers_ != 1) {
+          return {};
+        }
         return finder->producer_across_scope_.back();
       }
 
@@ -224,6 +227,14 @@ class NonSingleProducerError : public ScheduleErrorContextObj {
         }
         // leaf block
         producer_across_scope_.pop_back();
+        // Reverse inlining removes the tensor allocation. Count each block that reads
+        // it once, even if the block reads multiple regions of the tensor.
+        for (const auto& read : node->reads) {
+          if (read->source.same_as(tensor_)) {
+            ++num_consumers_;
+            break;
+          }
+        }
         for (const auto& write : node->writes) {
           if (write->source.as_or_throw<tvm::tirx::TensorVar>().same_as(tensor_)) {
             // Check if the producer block is a complete block
@@ -241,6 +252,7 @@ class NonSingleProducerError : public ScheduleErrorContextObj {
       ScheduleState self_;
       StmtSRef scope_root_sref_;
       TensorVar tensor_;
+      int num_consumers_{0};
       std::vector<std::vector<SBlock>> producer_across_scope_;
     };
     std::vector<SBlock> producer_across_scope = ProducerFinder::GetProducer(
