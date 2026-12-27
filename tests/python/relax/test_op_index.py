@@ -545,20 +545,20 @@ def test_strided_slice_infer_ty_symbolic_begin_end_strides():
     var = tirx.Var("var", "int64")
     x = relax.Var("x", R.Tensor((8, 9), "float32"))
 
+    normalized = var + tirx.Select(var < 0, T.int64(8), T.int64(0))
+
     _check_inference(
         bb,
         relax.op.strided_slice(x, axes=[0], begin=[var], end=[8]),
         relax.TensorType(
-            (tirx.max(8 - tirx.max(tirx.if_then_else(var < 0, var + 8, var), 0), 0), 9),
+            (tirx.max(8 - tirx.max(normalized, 0), 0), 9),
             dtype="float32",
         ),
     )
     _check_inference(
         bb,
         relax.op.strided_slice(x, axes=[0], begin=[0], end=[var]),
-        relax.TensorType(
-            (tirx.min(tirx.max(tirx.if_then_else(var < 0, var + 8, var), 0), 8), 9), dtype="float32"
-        ),
+        relax.TensorType((tirx.min(tirx.max(normalized, 0), 8), 9), dtype="float32"),
     )
     _check_inference(
         bb,
@@ -960,21 +960,21 @@ def test_legalize_dynamic_begin_inf_end():
         strided_slice_index = T.int64()
 
         @Ts.function(private=True)
-        def strided_slice(A: T.Tensor((T.int64(16), T.int64(16)), "float32"), index: strided_slice_index, T_dynamic_strided_slice_with_axes: T.Tensor((T.max(T.int64(16) - T.max(T.if_then_else(strided_slice_index < T.int64(0), strided_slice_index + T.int64(16), strided_slice_index), T.int64(0)), T.int64(0)), T.int64(16)), "float32")):
+        def strided_slice(A: T.Tensor((T.int64(16), T.int64(16)), "float32"), index: strided_slice_index, T_dynamic_strided_slice_with_axes: T.Tensor((T.max(T.int64(16) - T.max(strided_slice_index + T.Select(strided_slice_index < T.int64(0), T.int64(16), T.int64(0)), T.int64(0)), T.int64(0)), T.int64(16)), "float32")):
             T.func_attr({"tirx.noalias": True})
 
             # with Ts.sblock("root"):
-            for ax0, ax1 in T.grid(T.max(T.int64(16) - T.max(T.if_then_else(index < T.int64(0), index + T.int64(16), index), T.int64(0)), T.int64(0)), T.int64(16)):
+            for ax0, ax1 in T.grid(T.max(T.int64(16) - T.max(index + T.Select(index < T.int64(0), T.int64(16), T.int64(0)), T.int64(0)), T.int64(0)), T.int64(16)):
                 with Ts.sblock("T_dynamic_strided_slice_with_axes"):
                     v_ax0, v_ax1 = Ts.axis.remap("SS", [ax0, ax1])
-                    Ts.reads(A[v_ax0 : v_ax0 + T.int64(17), v_ax1])
+                    Ts.reads(A[T.min(T.max(index, T.int64(0)), T.int64(16)) + v_ax0 : T.min(T.max(index, T.int64(0)), T.int64(16)) + v_ax0 + (T.min(T.max(index + T.int64(16), T.int64(0)), T.int64(16)) + T.int64(1) - T.min(T.max(index, T.int64(0)), T.int64(16))), v_ax1])
                     Ts.writes(T_dynamic_strided_slice_with_axes[v_ax0, v_ax1])
-                    T_dynamic_strided_slice_with_axes[v_ax0, v_ax1] = A[T.min(T.max(T.if_then_else(index < T.int64(0), index + T.int64(16), index), T.int64(0)), T.int64(16)) + v_ax0, v_ax1]
+                    T_dynamic_strided_slice_with_axes[v_ax0, v_ax1] = A[T.min(T.max(index + T.Select(index < T.int64(0), T.int64(16), T.int64(0)), T.int64(0)), T.int64(16)) + v_ax0, v_ax1]
 
         @R.function
-        def main(A: R.Tensor((16, 16), dtype="float32"), B: R.Shape([index])) -> R.Tensor((T.max(16 - T.max(T.if_then_else(index < 0, index + 16, index), 0), 0), 16), dtype="float32"):
+        def main(A: R.Tensor((16, 16), dtype="float32"), B: R.Shape([index])) -> R.Tensor((T.max(16 - T.max(index + T.Select(index < 0, T.int64(16), T.int64(0)), 0), 0), 16), dtype="float32"):
             cls = expected
-            gv = R.call_tir(cls.strided_slice, (A, index), ty_args=[R.Tensor((T.max(16 - T.max(T.if_then_else(index < 0, index + 16, index), 0), 0), 16), dtype="float32")])
+            gv = R.call_tir(cls.strided_slice, (A, index), ty_args=[R.Tensor((T.max(16 - T.max(index + T.Select(index < 0, T.int64(16), T.int64(0)), 0), 0), 16), dtype="float32")])
             return gv
     # fmt: on
 

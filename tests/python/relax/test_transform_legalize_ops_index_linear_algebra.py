@@ -489,10 +489,11 @@ def test_dynamic_strided_slice():
                     T_strided_slice_dynamic[v_ax0, v_ax1, v_ax2, v_ax3] = rxplaceholder[
                         T.min(
                             T.max(
-                                T.if_then_else(
+                                rxplaceholder_1[T.int64(0)]
+                                + T.Select(
                                     rxplaceholder_1[T.int64(0)] < T.int64(0),
-                                    rxplaceholder_1[T.int64(0)] + T.int64(8),
-                                    rxplaceholder_1[T.int64(0)],
+                                    T.int64(8),
+                                    T.int64(0),
                                 ),
                                 T.if_then_else(
                                     rxplaceholder_3[T.int64(0)] < T.int64(0), T.int64(-1), T.int64(0)
@@ -505,10 +506,11 @@ def test_dynamic_strided_slice():
                         + v_ax0 * rxplaceholder_3[T.int64(0)],
                         T.min(
                             T.max(
-                                T.if_then_else(
+                                rxplaceholder_1[T.int64(1)]
+                                + T.Select(
                                     rxplaceholder_1[T.int64(1)] < T.int64(0),
-                                    rxplaceholder_1[T.int64(1)] + T.int64(9),
-                                    rxplaceholder_1[T.int64(1)],
+                                    T.int64(9),
+                                    T.int64(0),
                                 ),
                                 T.if_then_else(
                                     rxplaceholder_3[T.int64(1)] < T.int64(0), T.int64(-1), T.int64(0)
@@ -521,10 +523,11 @@ def test_dynamic_strided_slice():
                         + v_ax1 * rxplaceholder_3[T.int64(1)],
                         T.min(
                             T.max(
-                                T.if_then_else(
+                                rxplaceholder_1[T.int64(2)]
+                                + T.Select(
                                     rxplaceholder_1[T.int64(2)] < T.int64(0),
-                                    rxplaceholder_1[T.int64(2)] + T.int64(10),
-                                    rxplaceholder_1[T.int64(2)],
+                                    T.int64(10),
+                                    T.int64(0),
                                 ),
                                 T.if_then_else(
                                     rxplaceholder_3[T.int64(2)] < T.int64(0), T.int64(-1), T.int64(0)
@@ -537,10 +540,11 @@ def test_dynamic_strided_slice():
                         + v_ax2 * rxplaceholder_3[T.int64(2)],
                         T.min(
                             T.max(
-                                T.if_then_else(
+                                rxplaceholder_1[T.int64(3)]
+                                + T.Select(
                                     rxplaceholder_1[T.int64(3)] < T.int64(0),
-                                    rxplaceholder_1[T.int64(3)] + T.int64(10),
-                                    rxplaceholder_1[T.int64(3)],
+                                    T.int64(10),
+                                    T.int64(0),
                                 ),
                                 T.if_then_else(
                                     rxplaceholder_3[T.int64(3)] < T.int64(0), T.int64(-1), T.int64(0)
@@ -829,10 +833,11 @@ def test_dynamic_strided_slice_symbolic():
                     T_strided_slice_dynamic[v_ax0, v_ax1] = rxplaceholder_3[
                         T.min(
                             T.max(
-                                T.if_then_else(
+                                rxplaceholder[T.int64(0)]
+                                + T.Select(
                                     rxplaceholder[T.int64(0)] < T.int64(0),
-                                    rxplaceholder[T.int64(0)] + T.int64(10),
-                                    rxplaceholder[T.int64(0)],
+                                    T.int64(10),
+                                    T.int64(0),
                                 ),
                                 T.if_then_else(
                                     rxplaceholder_2[T.int64(0)] < T.int64(0), T.int64(-1), T.int64(0)
@@ -845,10 +850,11 @@ def test_dynamic_strided_slice_symbolic():
                         + v_ax0 * rxplaceholder_2[T.int64(0)],
                         T.min(
                             T.max(
-                                T.if_then_else(
+                                rxplaceholder[T.int64(1)]
+                                + T.Select(
                                     rxplaceholder[T.int64(1)] < T.int64(0),
-                                    rxplaceholder[T.int64(1)] + n_dynamic_strided_slice,
-                                    rxplaceholder[T.int64(1)],
+                                    n_dynamic_strided_slice,
+                                    T.int64(0),
                                 ),
                                 T.if_then_else(
                                     rxplaceholder_2[T.int64(1)] < T.int64(0), T.int64(-1), T.int64(0)

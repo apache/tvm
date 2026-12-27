@@ -654,7 +654,7 @@ inline PrimExpr DynamicCanonicalizeIndex(PrimExpr index, PrimExpr extent, PrimEx
   PrimExpr end_range = tvm::if_then_else(stride < 0, extent - 1, extent);
 
   if (!(index->IsInstance<tvm::IntImmObj>() && index.as_or_throw<IntImm>()->value >= 0)) {
-    index = tvm::if_then_else(index < 0, index + extent, index);
+    index = index + prim::Select(index < 0, extent, IntImm(extent.ty(), 0));
   }
 
   return tvm::min(tvm::max(index, begin_range), end_range);
