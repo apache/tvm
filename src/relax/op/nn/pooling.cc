@@ -280,7 +280,7 @@ Type InferTypePool1D(const Call& call, const BlockBuilder& ctx) {
     PrimExpr invalid_last_w = (raw_out_w - 1) * IntImm::Int32(attrs->strides[0]) >=
                               input_w + IntImm::Int32(attrs->padding[0]);
     out_NCW_shape.push_back(
-        analyzer->Simplify(if_then_else(invalid_last_w, raw_out_w - 1, raw_out_w)));
+        analyzer->Simplify(prim::Select(invalid_last_w, raw_out_w - 1, raw_out_w)));
   } else {
     out_NCW_shape.push_back(analyzer->Simplify(raw_out_w));
   }
@@ -416,9 +416,9 @@ Type InferTypePool2D(const Call& call, const BlockBuilder& ctx) {
     PrimExpr invalid_last_w = (raw_out_w - 1) * IntImm::Int32(attrs->strides[1]) >=
                               input_w + IntImm::Int32(attrs->padding[1]);
     out_NCHW_shape.push_back(
-        analyzer->Simplify(if_then_else(invalid_last_h, raw_out_h - 1, raw_out_h)));
+        analyzer->Simplify(prim::Select(invalid_last_h, raw_out_h - 1, raw_out_h)));
     out_NCHW_shape.push_back(
-        analyzer->Simplify(if_then_else(invalid_last_w, raw_out_w - 1, raw_out_w)));
+        analyzer->Simplify(prim::Select(invalid_last_w, raw_out_w - 1, raw_out_w)));
   } else {
     out_NCHW_shape.push_back(analyzer->Simplify(raw_out_h));
     out_NCHW_shape.push_back(analyzer->Simplify(raw_out_w));
@@ -589,11 +589,11 @@ Type InferTypePool3D(const Call& call, const BlockBuilder& ctx) {
     PrimExpr invalid_last_w = (raw_out_w - 1) * IntImm::Int32(attrs->strides[2]) >=
                               input_w + IntImm::Int32(attrs->padding[2]);
     out_NCDHW_shape.push_back(
-        analyzer->Simplify(if_then_else(invalid_last_d, raw_out_d - 1, raw_out_d)));
+        analyzer->Simplify(prim::Select(invalid_last_d, raw_out_d - 1, raw_out_d)));
     out_NCDHW_shape.push_back(
-        analyzer->Simplify(if_then_else(invalid_last_h, raw_out_h - 1, raw_out_h)));
+        analyzer->Simplify(prim::Select(invalid_last_h, raw_out_h - 1, raw_out_h)));
     out_NCDHW_shape.push_back(
-        analyzer->Simplify(if_then_else(invalid_last_w, raw_out_w - 1, raw_out_w)));
+        analyzer->Simplify(prim::Select(invalid_last_w, raw_out_w - 1, raw_out_w)));
   } else {
     out_NCDHW_shape.push_back(analyzer->Simplify(raw_out_d));
     out_NCDHW_shape.push_back(analyzer->Simplify(raw_out_h));
