@@ -92,10 +92,10 @@ class ConstantFolder : public ExprMutator {
    * \brief Pattern match op to a TIR function and look it up.
    * \return The TIR function, or nullopt if pattern match fails.
    */
-  ffi::Optional<tirx::Function> MatchFunction(const Expr& op) {
+  static ffi::Optional<tirx::Function> MatchFunction(const Expr& op, const IRModule& mod) {
     const GlobalVar& global_var = op.as_or_throw<GlobalVar>();
     // NOTE: as check works for nullptr(returns null)
-    ffi::Optional<BaseFunc> base_func = builder_->GetContextIRModule()->functions.Get(global_var);
+    ffi::Optional<BaseFunc> base_func = mod->functions.Get(global_var);
     if (auto* pfunc = base_func.as<tirx::FunctionObj>()) {
       return ffi::GetRef<tirx::Function>(pfunc);
     }
@@ -272,10 +272,10 @@ class ConstantFolder : public ExprMutator {
   }
 
   // Returns the folded expr if the call is successfully folded to constant, otherwise null.
-  ffi::Optional<Expr> VisitCallTIR(Call call) {
+  ffi::Optional<Expr> VisitCallTIR(Call call, const IRModule& mod) {
     // call_tir needs to have at least two arguments
     TVM_FFI_ICHECK_GE(call->args.size(), 2);
-    ffi::Optional<tirx::Function> func = MatchFunction(call->args[0]);
+    ffi::Optional<tirx::Function> func = MatchFunction(call->args[0], mod);
     TVM_FFI_ICHECK(call->args[1].as<TupleObj>()) << "call_tir.args[1] must be Tuple";
     ffi::Optional<ffi::Array<ffi::Tensor>> arr_args =
         MatchConstArrayArgs(call->args[1].as<TupleObj>()->fields);
@@ -296,6 +296,36 @@ class ConstantFolder : public ExprMutator {
                                   ret_ty->dtype.value()->dtype);
     }
     return {};
+  }
+
+  ffi::Optional<Expr> TryFoldLegalized(const Call& call, const FLegalize& legalize) {
+    // A legalizer can modify the context module directly via bb.get(). Detach it
+    // once per function, keeping the original globals available for lookup.
+    if (!legalize_builder_) {
+      IRModule mod = builder_->GetContextIRModule();
+      mod.CopyOnWrite();
+      legalize_builder_ = BlockBuilder::Create(std::move(mod));
+    }
+    const auto& bb = legalize_builder_.value();
+    bb->BeginDataflowBlock();
+    // Preserve lookup of bound arguments and aliases, e.g. a tuple passed to concat.
+    for (Expr arg : call->args) {
+      while (auto var = arg.as<Var>()) {
+        if (bb->LookupBinding(var.value())) break;
+        auto value = LookupBinding(var.value());
+        if (!value) break;
+        bb->EmitNormalized(VarBinding(var.value(), value.value()));
+        arg = value.value();
+      }
+    }
+    // Discard all emitted bindings, including match_cast, even if folding succeeds.
+    auto legalized = bb->Normalize(legalize(bb, call)).as<Call>();
+    bb->EndBlock();
+    static const Op call_tir_op = Op::Get("relax.call_tir");
+    if (legalized && legalized.value()->op.same_as(call_tir_op)) {
+      return VisitCallTIR(legalized.value(), bb->GetContextIRModule());
+    }
+    return std::nullopt;
   }
 
   using ExprMutator::VisitExpr_;
@@ -325,7 +355,7 @@ class ConstantFolder : public ExprMutator {
     auto op = ffi::GetRef<Op>(op_node);
 
     if (op.same_as(call_tir_op)) {
-      return VisitCallTIR(post_call).value_or(post_call);
+      return VisitCallTIR(post_call, builder_->GetContextIRModule()).value_or(post_call);
     }
 
     // Special logic to fold ShapeExpr between operators
@@ -357,16 +387,9 @@ class ConstantFolder : public ExprMutator {
 
     // If we are in a dataflow block, we can fold ops.
     if (builder_->CurrentBlockIsDataFlow()) {
-      // Check if we can them to call_tir
       if (legalize_map.count(op)) {
-        // Get the legalized expression
-        Call post_call_normalized = builder_->Normalize(post_call).as_or_throw<Call>();
-        Expr legalized_expr = builder_->Normalize(legalize_map[op](builder_, post_call_normalized));
-        // If the legalized expression is call_tir, try to fold it.
-        const CallObj* call = legalized_expr.as<CallObj>();
-        if (call && call->op.same_as(call_tir_op)) {
-          return VisitCallTIR(ffi::GetRef<Call>(call)).value_or(post_call);
-        }
+        Call normalized = builder_->Normalize(post_call).as_or_throw<Call>();
+        return TryFoldLegalized(normalized, legalize_map[op]).value_or(post_call);
       } else if (op->name == "relax.tensor_to_shape") {
         // Special handling for composite op "relax.tensor_to_shape"
         // If its input is constant, we can access its value and create ShapeExpr
@@ -429,6 +452,9 @@ class ConstantFolder : public ExprMutator {
     }
     return ExprMutator::VisitExpr_(op);
   }
+
+  // Reuse the scratch module to avoid rehashing the input module for every call.
+  ffi::Optional<BlockBuilder> legalize_builder_;
 
   // cache for function build, via structural equality
   std::unordered_map<tirx::Function, ffi::Optional<ffi::Function>, ffi::StructuralHash,
