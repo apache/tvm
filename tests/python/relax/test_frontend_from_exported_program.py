@@ -1975,6 +1975,17 @@ def test_addmm():
     verify_model(Addmm2(), example_args, {}, expected2)
 
 
+@pytest.mark.parametrize("beta", [0, 1, 2])
+@pytest.mark.parametrize("bias_shape", [(), (2,), (3, 1), (3, 2)])
+def test_addmm_zero_alpha(beta, bias_shape):
+    class AddMM(Module):
+        def forward(self, bias, left, right):
+            return torch.addmm(bias, left, right, alpha=0, beta=beta)
+
+    example_args = (torch.randn(bias_shape), torch.randn(3, 4), torch.randn(4, 2))
+    verify_model_numerically(AddMM().eval(), example_args)
+
+
 def test_sparse_addmm():
     class SparseAddmm1(Module):
         def forward(self, x1, x2, x3):
