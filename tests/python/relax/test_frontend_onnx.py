@@ -45,6 +45,7 @@ from tvm import relax
 from tvm.relax import script as R
 from tvm.relax.frontend.onnx import from_onnx
 from tvm.s_tir import script as Ts
+from tvm.testing import device_enabled
 from tvm_tirx import tirx
 from tvm_tirx.script import ir as I
 from tvm_tirx.script import tirx as T
@@ -10916,6 +10917,67 @@ def test_pool():
                 pads,
                 make_expected(pool_name, shape, auto_pad, kernel_shape, strides, pads),
             )
+
+
+@pytest.mark.parametrize("target", ["llvm", pytest.param("cuda", marks=pytest.mark.gpu)])
+@pytest.mark.parametrize("auto_pad", ["SAME_UPPER", "SAME_LOWER"])
+@pytest.mark.parametrize(
+    "pool_name, shape, kernel, strides, attrs",
+    [
+        pytest.param("MaxPool", ["N", 3, 48, "W"], [2, 2], [1, 1], {}, id="max-unit-stride"),
+        pytest.param("MaxPool", ["N", 2, 7, 8], [3, 3], [2, 2], {}, id="max-symbolic-batch"),
+        pytest.param("MaxPool", [1, 2, "H", "W"], [3, 3], [2, 2], {}, id="max"),
+        pytest.param(
+            "MaxPool", [1, 2, "H", "W"], [2, 2], [3, 3], {"ceil_mode": 1}, id="max-small-kernel"
+        ),
+        pytest.param("AveragePool", [1, 2, 7, "W"], [3, 4], [2, 1], {}, id="avg-mixed"),
+        pytest.param("AveragePool", [1, 2, "H", "W"], [3, 3], [2, 2], {}, id="avg-exclude-pad"),
+        pytest.param(
+            "AveragePool",
+            [1, 2, "H", "W"],
+            [3, 3],
+            [2, 2],
+            {"count_include_pad": 1},
+            id="avg-include-pad",
+        ),
+    ],
+)
+def test_pool_symbolic_auto_pad(target, auto_pad, pool_name, shape, kernel, strides, attrs):
+    if not device_enabled(target):
+        pytest.skip(f"{target} not enabled")
+
+    node = helper.make_node(
+        pool_name, ["x"], ["y"], kernel_shape=kernel, strides=strides, auto_pad=auto_pad, **attrs
+    )
+    graph = helper.make_graph(
+        [node],
+        "symbolic_pool",
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT, shape)],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT, [*shape[:2], "OH", "OW"])],
+    )
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 11)], ir_version=8)
+    session = onnxruntime.InferenceSession(
+        model.SerializeToString(), providers=["CPUExecutionProvider"]
+    )
+    executable = tvm.compile(from_onnx(model), target=target)
+
+    def run_and_check():
+        dev = tvm_tirx.device_from_target(target)
+        vm = relax.VirtualMachine(executable, dev)
+        # Reuse one VM as the symbolic dimensions change at runtime.
+        for n, (h, w) in enumerate([(4, 5), (5, 4), (7, 7), (8, 8)], start=1):
+            bindings = {"N": n, "H": h, "W": w}
+            dims = [bindings.get(dim, dim) for dim in shape]
+            # Zero padding must never win a MaxPool window.
+            x = -np.arange(1, np.prod(dims) + 1, dtype="float32").reshape(dims)
+            expected = session.run(None, {"x": x})[0]
+            actual = vm["main"](tvm_tirx.runtime.tensor(x, dev)).numpy()
+            tvm_tirx.testing.assert_allclose(actual, expected, rtol=1e-6, atol=1e-6)
+
+    if target == "cuda":
+        tvm_tirx.testing.run_with_gpu_lock(run_and_check)
+    else:
+        run_and_check()
 
 
 @pytest.mark.parametrize("p", [1, 3])

@@ -57,7 +57,7 @@ except ImportError as err:
 import tvm_ffi
 
 import tvm_tirx
-from tvm import relax, topi
+from tvm import relax, te, topi
 from tvm_tirx import tirx
 from tvm_tirx.ir import Expr as TvmExpr
 from tvm_tirx.ir import IRModule
@@ -4736,8 +4736,8 @@ class Pool(OnnxOpConverter):
 
     @classmethod
     def get_pad_pair(cls, input1d, kernel1d, stride1d, mode):
-        """infer pad size"""
-        if input1d % stride1d == 0:
+        """Infer constant SAME padding without reading a unit-stride extent."""
+        if stride1d == 1 or input1d % stride1d == 0:
             pad = max(kernel1d - stride1d, 0)
         else:
             pad = max(kernel1d - (input1d % stride1d), 0)
@@ -4772,16 +4772,28 @@ class Pool(OnnxOpConverter):
         ], f"Value {auto_pad} in attribute auto_pad is invalid."
 
         if auto_pad in ("SAME_UPPER", "SAME_LOWER"):
+            input_spatial_shape = [_normalize_shape_dim(d) for d in input_shape.values[2:]]
             pads = []
-            if cls.name == "avg_pool":
-                for axis in range(len(input_shape) - 2):
-                    axis_shape = int(input_shape[2 + axis])
-                    stride = strides[axis]
-                    kernel = kernel_shape[axis]
-                    pad = cls.get_pad_pair(axis_shape, kernel, stride, auto_pad)
-                    pads.append(pad)
+            if not all(isinstance(dim, tvm_tirx.ir.IntImm) for dim in input_shape):
+                for size, k, s, d in zip(input_spatial_shape, kernel_shape, strides, dilations):
+                    effective_kernel = (k - 1) * d + 1
+                    # Relax pooling needs constant padding. A stride larger than
+                    # the kernel can also shift the window into the input.
+                    if (s != 1 and not isinstance(size, int)) or s > effective_kernel:
+                        return bb.emit_te(
+                            cls._pool_dynamic_same,
+                            data,
+                            kernel_shape,
+                            strides,
+                            dilations,
+                            auto_pad,
+                            count_include_pad,
+                        )
+                    pads.append(cls.get_pad_pair(size, effective_kernel, s, auto_pad))
+            elif cls.name == "avg_pool":
+                for size, k, s in zip(input_spatial_shape, kernel_shape, strides):
+                    pads.append(cls.get_pad_pair(size, k, s, auto_pad))
             else:
-                input_spatial_shape = cls._get_input_spatial_shape(data)
                 output_spatial_shape = [0 for _ in input_spatial_shape]
 
                 for i, _ in enumerate(input_spatial_shape):
@@ -4808,9 +4820,50 @@ class Pool(OnnxOpConverter):
         return op(data, kernel_shape, strides, pads, dilations, ceil_mode, count_include_pad)
 
     @classmethod
-    def _get_input_spatial_shape(cls, tensor):
-        # shape is (N x C x D1 x D2 ... Dn)
-        return _np.array([int(d) for d in tensor.ty.shape], dtype="int64")[2:]
+    def _pool_dynamic_same(cls, data, kernel, strides, dilations, auto_pad, count_include_pad):
+        """Pool directly over valid input elements when padding depends on the input shape."""
+        spatial = data.shape[2:]
+        output_shape = list(data.shape[:2])
+        pad_before = []
+        extra_before = 1 if auto_pad == "SAME_LOWER" else 0
+        for size, k, s, d in zip(spatial, kernel, strides, dilations):
+            # SAME fixes the output extent independently of ceil_mode.
+            extent = tirx.ceildiv(size, s)
+            output_shape.append(extent)
+            total = (extent - 1) * s + (k - 1) * d + 1 - size
+            # Match ONNX Runtime's signed split even when stride exceeds kernel size.
+            pad_before.append(tirx.truncdiv(total + extra_before, 2))
+
+        axes = [te.reduce_axis((0, k), name=f"rv{i}") for i, k in enumerate(kernel)]
+        is_max = cls.name == "max_pool"
+        pad_value = tirx.min_value(ty=data.dtype) if is_max else tirx.const(0, data.dtype)
+
+        def reduce_window(n, c, *out):
+            pos = [
+                i * s - pad + r * d
+                for i, s, pad, r, d in zip(out, strides, pad_before, axes, dilations)
+            ]
+            valid = tirx.all(*(tirx.all(i >= 0, i < size) for i, size in zip(pos, spatial)))
+            value = tirx.if_then_else(valid, data(n, c, *pos), pad_value)
+            return te.max(value, axis=axes) if is_max else te.sum(value, axis=axes)
+
+        pooled = te.compute(output_shape, reduce_window, name="pool_max" if is_max else "pool_sum")
+        if is_max:
+            return pooled
+
+        def average(n, c, *out):
+            if count_include_pad:
+                return pooled(n, c, *out) / math.prod(kernel)
+            # Count the kernel indices r for which 0 <= start + r * dilation < size.
+            count = 1
+            for i, size, k, s, d, pad in zip(out, spatial, kernel, strides, dilations, pad_before):
+                start = i * s - pad
+                first = tirx.max(0, tirx.ceildiv(-start, d))
+                stop = tirx.min(k, tirx.ceildiv(size - start, d))
+                count *= stop - first
+            return pooled(n, c, *out) / tirx.max(count, 1).astype(data.dtype)
+
+        return te.compute(output_shape, average, name="pool_avg")
 
 
 class MaxPool(Pool):
