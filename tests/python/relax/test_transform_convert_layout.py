@@ -16,6 +16,9 @@
 # under the License.
 # ruff: noqa: E501, F841
 
+import numpy as np
+import pytest
+
 import tvm
 import tvm_tirx
 import tvm_tirx.testing
@@ -968,6 +971,33 @@ def test_conv2d_expand_dims_squeeze():
             return gv3
 
     verify(Input, Expected)
+
+
+@pytest.mark.parametrize(
+    "data_layout, kernel_layout, expected_axis", [("NCHW", "OIHW", 1), ("NHWC", "OHWI", 3)]
+)
+def test_conv2d_squeeze_negative_axis(data_layout, kernel_layout, expected_axis):
+    @I.ir_module
+    class Input:
+        @R.function
+        def main(x: R.Tensor((2, 1, 3, 4), "float32"), w: R.Tensor((1, 1, 1, 1), "float32")):
+            with R.dataflow():
+                conv = R.nn.conv2d(x, w, out_dtype="float32")
+                out = R.squeeze(conv, axis=[-3])
+                R.output(out)
+            return out
+
+    mod = ConvertLayout({"relax.nn.conv2d": [data_layout, kernel_layout]})(Input)
+    squeeze = mod["main"].body.blocks[0].bindings[-1].value
+    assert squeeze.op.name == "relax.squeeze"
+    assert list(squeeze.attrs.axis) == [expected_axis]
+
+    if tvm_tirx.testing.env.has_llvm():
+        x = np.arange(24, dtype="float32").reshape(2, 1, 3, 4)
+        w = np.ones((1, 1, 1, 1), dtype="float32")
+        vm = tvm.relax.VirtualMachine(tvm.compile(mod, target="llvm"), tvm_tirx.cpu())
+        actual = vm["main"](tvm_tirx.runtime.tensor(x), tvm_tirx.runtime.tensor(w))
+        np.testing.assert_array_equal(actual.numpy(), np.squeeze(x, axis=1))
 
 
 def test_conv2d_strided_slice():
@@ -3336,7 +3366,8 @@ def test_conv2d_expand_dims_sub_indexed():
     verify(Input, Expected_NHWC4c, {"relax.nn.conv2d": ["NHWC4c", "OHWI4o"]})
 
 
-def test_conv2d_squeeze_sub_indexed():
+@pytest.mark.parametrize("axis", [0, -4])
+def test_conv2d_squeeze_sub_indexed(axis):
     @I.ir_module
     class Input:
         @R.function
@@ -3345,7 +3376,7 @@ def test_conv2d_squeeze_sub_indexed():
         ) -> R.Tensor(None, "float32", ndim=3):
             with R.dataflow():
                 gv: R.Tensor((1, 4, 26, 26), "float32") = R.nn.conv2d(x, w, out_dtype="float32")
-                gv2: R.Tensor((4, 26, 26), "float32") = R.squeeze(gv, axis=[0])
+                gv2: R.Tensor((4, 26, 26), "float32") = R.squeeze(gv, axis=[axis])
                 R.output(gv2)
             return gv2
 
