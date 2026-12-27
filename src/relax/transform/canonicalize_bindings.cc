@@ -504,7 +504,11 @@ class CanonicalizePlanner : public ExprVisitor {
       known_bound_to_constant_.Set(binding->var, constant.value());
     }
 
-    known_bindings_.Set(binding->var, value);
+    // Looking through a refining match_cast can lose the more precise
+    // types of its tuple fields when simplifying subsequent projections.
+    if (has_same_ty) {
+      known_bindings_.Set(binding->var, value);
+    }
     def_blocks_.Set(binding->var, current_block_.value());
 
     ExprVisitor::VisitBinding(binding);
