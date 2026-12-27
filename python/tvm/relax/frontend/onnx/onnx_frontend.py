@@ -3213,6 +3213,34 @@ class Exp(OnnxOpConverter):
         return relax.op.exp(data)
 
 
+class Expm1(OnnxOpConverter):
+    """Converts an onnx Expm1 node into an equivalent Relax expression.
+
+    For small x, exp(x) rounds to a value near 1 and exp(x) - 1 loses most of its digits.
+    With u = exp(x) as rounded, (u - 1) * (x / log(u)) cancels that rounding error.
+    """
+
+    @classmethod
+    def _impl_v29(cls, bb, inputs, attr, params):
+        x = inputs[0]
+        dtype = x.ty.dtype
+        compute_dtype = "float32" if dtype in ("float16", "bfloat16") else dtype
+        if compute_dtype != dtype:
+            x = bb.emit(relax.op.astype(x, compute_dtype))
+        one = relax.const(1, compute_dtype)
+        u = bb.emit(relax.op.exp(x))
+        u_minus_one = bb.emit(relax.op.subtract(u, one))
+        # If exp(x) rounds to 1, then expm1(x) rounds to x. Avoid dividing by log(1) there.
+        is_one = bb.emit(relax.op.equal(u, one))
+        safe_log = bb.emit(relax.op.where(is_one, one, relax.op.log(u)))
+        corrected = relax.op.multiply(u_minus_one, relax.op.divide(x, safe_log))
+        small = bb.emit(relax.op.where(is_one, x, corrected))
+        # For larger |x| nothing cancels, and exp(x) may be 0 or inf, so subtract directly.
+        is_small = bb.emit(relax.op.less(relax.op.abs(x), one))
+        result = bb.emit(relax.op.where(is_small, small, u_minus_one))
+        return relax.op.astype(result, dtype) if compute_dtype != dtype else result
+
+
 class Softplus(OnnxOpConverter):
     """Converts an onnx Softplus node into an equivalent Relax expression."""
 
@@ -6908,6 +6936,7 @@ def _get_convert_map():
         "BitwiseNot": BitwiseNot,
         "Log": Log,
         "Exp": Exp,
+        "Expm1": Expm1,
         "Acos": Acos,
         "Acosh": Acosh,
         "Asin": Asin,

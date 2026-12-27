@@ -1489,6 +1489,34 @@ def test_unary(op_name: str):
     verify_unary(op_name, [8, 8, 8], input_dtype=input_dtype, output_dtype=output_dtype)
 
 
+@pytest.mark.parametrize(
+    "dtype, eps",
+    [
+        (TensorProto.BFLOAT16, 2**-7),
+        (TensorProto.FLOAT16, 2**-10),
+        (TensorProto.FLOAT, 2**-23),
+        (TensorProto.DOUBLE, 2**-52),
+    ],
+)
+@pytest.mark.parametrize("shape", [[2, 16], ["batch", 16]])
+def test_expm1(dtype, eps, shape):
+    # ONNX Runtime in TVM CI does not support opset 29, so verify against NumPy.
+    np_dtype = helper.tensor_dtype_to_np_dtype(dtype)
+    # A plain exp(x) - 1 loses its digits for the tiny values. For the large ones, exp(x)
+    # overflows to inf or underflows to 0.
+    values = [0, 1e-30, 6e-8, 1e-6, 1e-4, 3e-3, 0.1, 0.5, 0.99, 1, 1.5, 10, 88, 1e3, np.inf, np.nan]
+    with np.errstate(over="ignore"):
+        x = np.array([values, np.negative(values)], dtype=np_dtype)
+        expected = np.expm1(x.astype(np.float64)).astype(np_dtype).astype(np.float64)
+
+    model = make_unary_model("Expm1", shape, input_dtype=dtype, output_dtype=dtype)
+    output = run_in_tvm(model, inputs={"x": x}, ir_version=None, opset=29).numpy()
+    assert output.dtype == np_dtype
+    np.testing.assert_allclose(output.astype(np.float64), expected, rtol=4 * eps, atol=0)
+    # The sign of zero is preserved.
+    np.testing.assert_array_equal(np.signbit(output[:, 0]), [False, True])
+
+
 def test_reciprocal_ir():
     model = make_unary_model("Reciprocal", [2, 3])
     tvm_model = from_onnx(model, keep_params_in_input=True)
