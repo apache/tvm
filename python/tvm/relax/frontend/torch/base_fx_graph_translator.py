@@ -2005,6 +2005,8 @@ class BaseFXGraphImporter(metaclass=abc.ABCMeta):
         args = self.retrieve_args(node)
         x = args[0]
         dim = args[1] if len(node.args) > 1 else node.kwargs.get("dim", None)
+        if isinstance(dim, list | tuple) and len(dim) == 0:
+            dim = None
         keepdim = node.kwargs.get("keepdim", False)
         correction = node.kwargs.get("correction", None)
         if correction is None:

@@ -7572,11 +7572,12 @@ def test_any():
     verify_model(AnyAten(), example_args, {}, Expected)
 
 
-def test_std():
+@pytest.mark.parametrize("kwargs", [{}, {"dim": ()}], ids=["default", "empty_dim"])
+def test_std(kwargs):
     # torch.std(x) defaults to correction=1 (Bessel); decomposes to var.correction + sqrt.
     class Std(Module):
         def forward(self, x):
-            return torch.std(x)
+            return torch.std(x, **kwargs)
 
     @tvm_tirx.script.ir_module
     class Expected:
@@ -7596,11 +7597,12 @@ def test_std():
     verify_model(Std(), example_args, {}, Expected)
 
 
-def test_var():
+@pytest.mark.parametrize("kwargs", [{}, {"dim": ()}], ids=["default", "empty_dim"])
+def test_var(kwargs):
     # torch.var(x) defaults to correction=1 (Bessel).
     class Var(Module):
         def forward(self, x):
-            return torch.var(x)
+            return torch.var(x, **kwargs)
 
     @tvm_tirx.script.ir_module
     class Expected:
