@@ -17,6 +17,7 @@
 
 from __future__ import annotations
 
+import pytest
 import tvm_ffi
 
 import tvm
@@ -262,7 +263,8 @@ def test_fuse_same_function():
     _check(before(), expected())
 
 
-def test_fuse_with_tuple_as_param():
+@pytest.mark.parametrize("with_dead_closure", [False, True], ids=["direct", "dead_closure"])
+def test_fuse_with_tuple_as_param(with_dead_closure):
     def before():
         bb = relax.BlockBuilder()
         x = relax.Var("x", R.Tuple([R.Tensor([10], "float32"), R.Tensor([10], "float32")]))
@@ -276,6 +278,10 @@ def test_fuse_with_tuple_as_param():
         mod = bb.get()
 
         func_gv = mod.get_global_var("fused_exp_add")
+        if with_dead_closure:
+            with bb.function("unused", [], private=True):
+                bb.emit_func_output(relax.op.make_closure(func_gv, relax.Tuple([])))
+
         x = relax.Var("x", R.Tuple([R.Tensor([10], "float32"), R.Tensor([10], "float32")]))
         with bb.function("main", [x]):
             with bb.dataflow():

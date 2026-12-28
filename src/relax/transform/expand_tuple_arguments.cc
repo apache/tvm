@@ -176,6 +176,9 @@ Pass ExpandTupleArguments() {
 
   return tvm::transform::Sequential(
       {
+          // Drop dead value references before deciding which signatures to preserve.
+          CanonicalizeBindings(),
+          DeadCodeElimination({}),
           inner_pass,
           CanonicalizeBindings(),
           DeadCodeElimination({}),
