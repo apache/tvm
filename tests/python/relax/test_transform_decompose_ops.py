@@ -471,5 +471,21 @@ def test_op_tensor_to_shape():
     tvm_tirx.ir.assert_structural_equal(Expected, After)
 
 
+@pytest.mark.parametrize(
+    "transform", [relax.transform.DecomposeOpsForInference, relax.transform.DecomposeOpsForTraining]
+)
+def test_tensor_to_shape_symbolic_length(transform):
+    n = T.dynamic("n", "int64")
+
+    @I.ir_module
+    class Before:
+        @R.function
+        def main(t: R.Tensor([n], dtype="int64")):
+            shape = R.tensor_to_shape(t)
+            return shape
+
+    tvm_tirx.ir.assert_structural_equal(Before, transform()(Before))
+
+
 if __name__ == "__main__":
     tvm_tirx.testing.main()
