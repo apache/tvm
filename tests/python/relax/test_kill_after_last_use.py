@@ -15,6 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
+import numpy as np
 import pytest
 
 import tvm
@@ -178,6 +179,59 @@ def _assert_no_kill_of_null_value(func: tvm.relax.Function):
             assert not killed.same_as(null_value_var), (
                 f"R.vm.kill_object was called on a variable bound to R.null_value(): {killed}"
             )
+
+
+def test_keep_only_final_kill_after_aliasing():
+    @I.ir_module
+    class Before:
+        @R.function(pure=False)
+        def main(x: R.Tensor((4,), "float32")):
+            y = R.negative(x)
+            alias = y
+            a = R.exp(alias)
+            R.memory.kill_tensor(alias)
+            b = R.add(y, a)
+            R.memory.kill_tensor(y)
+            return b
+
+    @I.ir_module
+    class Expected:
+        @R.function(pure=False)
+        def main(x: R.Tensor((4,), "float32")):
+            y = R.negative(x)
+            a = R.exp(y)
+            b = R.add(y, a)
+            R.memory.kill_tensor(a)
+            R.memory.kill_tensor(y)
+            return b
+
+    after = KillAfterLastUse()(Before)
+    tvm_tirx.ir.assert_structural_equal(Expected, after)
+    tvm_tirx.ir.assert_structural_equal(after, KillAfterLastUse()(after))
+
+
+@pytest.mark.skipif(not env.has_llvm(), reason="need llvm")
+def test_reapply_with_repeated_tuple_access():
+    """Lowering split can make two distinct tuple reads share one VM register."""
+
+    @I.ir_module
+    class Mod:
+        @R.function(pure=False)
+        def main(x: R.Tensor((4,), "float32")):
+            parts = R.split(x, 2)
+            first = parts[0]
+            neg = R.negative(first)
+            second = parts[0]
+            exp = R.exp(second)
+            return R.add(neg, exp)
+
+    mod = tvm.relax.transform.LegalizeOps()(Mod)
+    # The default build pipeline runs KillAfterLastUse again after lowering split.
+    executable = tvm.relax.build(KillAfterLastUse()(mod), target="llvm")
+    vm = tvm.relax.VirtualMachine(executable, tvm_tirx.cpu())
+    x = np.arange(1, 5, dtype="float32")
+    result = vm["main"](tvm_tirx.runtime.tensor(x))
+    np.testing.assert_allclose(result.numpy(), np.exp(x[:2]) - x[:2], rtol=1e-5)
 
 
 @pytest.mark.skipif(not env.has_llvm(), reason="need llvm")
