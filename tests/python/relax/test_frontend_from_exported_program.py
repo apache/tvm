@@ -7059,6 +7059,25 @@ def test_select():
     verify_model(Select(), example_args, {}, Expected)
 
 
+@pytest.mark.skipif(not device_enabled("llvm"), reason="llvm not enabled")
+@pytest.mark.parametrize(
+    "shape, dim, size, step",
+    [
+        ((1, 4512), -1, 320, 160),  # Overlapping audio frames with an incomplete tail.
+        ((8, 2, 4), 0, 2, 3),  # The window dimension follows both remaining axes.
+        ((4,), 0, 0, 1),
+        ((), -1, 1, 1),
+    ],
+)
+def test_unfold(shape, dim, size, step):
+    class Unfold(Module):
+        def forward(self, x):
+            return x.unfold(dim, size, step)
+
+    x = torch.arange(np.prod(shape), dtype=torch.float32).reshape(shape)
+    verify_model_numerically(Unfold(), (x,))
+
+
 def test_unflatten():
     class Unflatten(Module):
         def forward(self, input):
