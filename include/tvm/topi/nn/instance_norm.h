@@ -109,7 +109,7 @@ inline Tensor instance_norm(const Tensor& data, const Tensor& gamma,
   auto temp_x = temp_x_x2[0];
   auto temp_x2 = temp_x_x2[1];
 
-  auto reduce_extent = MakeConst(PrimType(data->dtype), 1);
+  auto reduce_extent = MakeConst(PrimType(temp_x->dtype), 1);
   for (int i : real_axis) {
     reduce_extent *= data->shape[i];
   }
