@@ -8397,6 +8397,79 @@ def test_slice():
     # )
 
 
+@pytest.mark.parametrize("opset", [7, 9])
+@pytest.mark.parametrize(
+    "starts, ends, axes",
+    [
+        ([1], [3], [2]),
+        ([0, 1], [1, 3], None),
+        ([-3, 1], [-1, -1], [-1, 1]),
+        ([-100], [100], [1]),
+        ([1], [2**31 - 1], [2]),
+        ([1], [2**63 - 1], [2]),
+        ([2], [2], [1]),
+    ],
+)
+def test_slice_attributes(opset, starts, ends, axes):
+    # Before opset 10, starts, ends and axes are attributes rather than inputs.
+    attrs = {"starts": starts, "ends": ends}
+    if axes is not None:
+        attrs["axes"] = axes
+    graph = helper.make_graph(
+        [helper.make_node("Slice", ["x"], ["y"], **attrs)],
+        "slice_attributes_test",
+        inputs=[helper.make_tensor_value_info("x", TensorProto.FLOAT, [2, 3, 4])],
+        outputs=[helper.make_tensor_value_info("y", TensorProto.FLOAT, [None] * 3)],
+    )
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", opset)])
+    check_correctness(model, opset=opset, check_dtypes=True)
+
+
+def test_slice_attributes_of_shape():
+    graph = helper.make_graph(
+        [
+            helper.make_node("Shape", ["x"], ["shape"]),
+            helper.make_node("Slice", ["shape"], ["y"], starts=[1], ends=[3], axes=[0]),
+        ],
+        "slice_attributes_of_shape_test",
+        inputs=[helper.make_tensor_value_info("x", TensorProto.FLOAT, [2, 3, 4])],
+        outputs=[helper.make_tensor_value_info("y", TensorProto.INT64, [2])],
+    )
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 9)])
+    check_correctness(model, opset=9, check_dtypes=True)
+
+
+@pytest.mark.parametrize("opset", [10, 11, 13])
+def test_slice_attributes_rejected_from_opset_10(opset):
+    graph = helper.make_graph(
+        [helper.make_node("Slice", ["x"], ["y"], starts=[1], ends=[3], axes=[2])],
+        "slice_attributes_rejected_test",
+        inputs=[helper.make_tensor_value_info("x", TensorProto.FLOAT, [2, 3, 4])],
+        outputs=[helper.make_tensor_value_info("y", TensorProto.FLOAT, [2, 3, 2])],
+    )
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", opset)])
+    with pytest.raises(ValueError, match="Cannot cast"):
+        from_onnx(model)
+
+
+def test_slice_inputs_without_default_opset_import():
+    # A missing default-domain import is read as opset 1, but the node still uses inputs.
+    graph = helper.make_graph(
+        [helper.make_node("Slice", ["x", "starts", "ends", "axes"], ["y"])],
+        "slice_inputs_without_default_opset_import_test",
+        inputs=[helper.make_tensor_value_info("x", TensorProto.FLOAT, [2, 3, 4])],
+        outputs=[helper.make_tensor_value_info("y", TensorProto.FLOAT, [2, 3, 2])],
+        initializer=[
+            helper.make_tensor("starts", TensorProto.INT64, [1], [1]),
+            helper.make_tensor("ends", TensorProto.INT64, [1], [3]),
+            helper.make_tensor("axes", TensorProto.INT64, [1], [2]),
+        ],
+    )
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("com.microsoft", 1)])
+    tvm_model = from_onnx(model)
+    assert [int(dim) for dim in tvm_model["main"].ret_ty.shape] == [2, 3, 2]
+
+
 def test_slice_dynamic_inputs_ir():
     slice_node = helper.make_node("Slice", ["x", "starts", "ends", "axes", "steps"], ["y"])
 
