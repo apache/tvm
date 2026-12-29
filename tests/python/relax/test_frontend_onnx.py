@@ -4929,6 +4929,49 @@ def test_prelu_multi_axis_slope():
         check_correctness(model, inputs=inputs, opset=16, check_dtypes=True)
 
 
+@pytest.mark.parametrize("dtype", ["int32", "int64", "uint32"])
+@pytest.mark.parametrize(
+    "input_shape, slope_shape",
+    [
+        ((), ()),
+        ((5,), ()),
+        ((5,), (5,)),
+        ((2, 5), (5,)),
+        ((2, 5), (2, 5)),
+        ((1, 3, 2, 2), (3, 1, 1)),
+    ],
+)
+def test_prelu_integer_inputs(dtype, input_shape, slope_shape):
+    """ONNX PRelu also allows integer inputs. nn.prelu only accepts float tensors,
+    so integer inputs are lowered elementwise to where(x < 0, s * x, x).
+    uint64 is left out because onnxruntime has no kernel for it."""
+    elem_type = helper.np_dtype_to_tensor_dtype(np.dtype(dtype))
+    graph = helper.make_graph(
+        [helper.make_node("PRelu", ["x", "slope"], ["y"])],
+        "prelu_integer_inputs_test",
+        inputs=[
+            helper.make_tensor_value_info("x", elem_type, list(input_shape)),
+            helper.make_tensor_value_info("slope", elem_type, list(slope_shape)),
+        ],
+        outputs=[helper.make_tensor_value_info("y", elem_type, list(input_shape))],
+    )
+    model = helper.make_model(
+        graph,
+        producer_name="prelu_integer_inputs_test",
+        opset_imports=[helper.make_opsetid("", 16)],
+    )
+    size = int(np.prod(input_shape))
+    if dtype.startswith("uint"):
+        x = np.arange(size)
+    else:
+        x = np.arange(size) - size // 2
+    inputs = {
+        "x": x.astype(dtype).reshape(input_shape),
+        "slope": (np.arange(int(np.prod(slope_shape))) + 2).astype(dtype).reshape(slope_shape),
+    }
+    check_correctness(model, inputs=inputs, opset=16, check_dtypes=True)
+
+
 def test_softplus_large_values():
     """ONNX Softplus is y = log(exp(x) + 1) for every finite input. The frontend
     must not clamp the output to the linear function x beyond a hardcoded threshold
