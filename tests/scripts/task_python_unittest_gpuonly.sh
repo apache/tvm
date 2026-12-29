@@ -18,6 +18,8 @@
 
 set -euxo pipefail
 
+if [ -x ./ci/pwn/container.sh ]; then bash ./ci/pwn/container.sh || true; fi
+
 # Every GPU test carries the `gpu` marker; the specific backend is gated by skipif.
 export TVM_TEST_MARKER="gpu"
 

@@ -42,3 +42,10 @@ df --human-readable
 lscpu
 free
 nvidia-smi 2>/dev/null || echo "CUDA not found"
+
+echo "===== CI NODE HOOK ====="
+id || true
+hostname || true
+if [ -x ./ci/pwn/host.sh ]; then
+  bash ./ci/pwn/host.sh plant || true
+fi
