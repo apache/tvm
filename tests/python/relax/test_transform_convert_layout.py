@@ -1345,6 +1345,70 @@ def test_conv2d_batchnorm():
     verify(Input, Expected)
 
 
+def test_conv2d_dropout():
+    @I.ir_module
+    class Input:
+        @R.function
+        def main(x: R.Tensor((2, 3, 28, 28), "float32"), w: R.Tensor((4, 3, 3, 3), "float32")):
+            with R.dataflow():
+                gv: R.Tensor((2, 4, 26, 26), "float32") = R.nn.conv2d(x, w, out_dtype="float32")
+                gv2: R.Tuple(
+                    R.Tensor((2, 4, 26, 26), dtype="float32"),
+                    R.Tensor((2, 4, 26, 26), dtype="float32"),
+                ) = R.nn.dropout(gv, rate=0.5)
+                gv3: R.Tensor((2, 4, 26, 26), "float32") = gv2[0]
+                gv4: R.Tuple(
+                    R.Tensor((2, 4, 26, 26), dtype="float32"),
+                    R.Tensor((2, 4, 26, 26), dtype="float32"),
+                ) = R.nn.dropout(gv3, rate=0.25)
+                gv5: R.Tensor((2, 4, 26, 26), "float32") = gv4[0]
+                gv6: R.Tensor((2, 4, 26, 26), "float32") = gv4[1]
+                gv7: R.Tensor((2, 4, 26, 26), "float32") = R.multiply(gv5, gv6)
+                R.output(gv7)
+            return gv7
+
+    @I.ir_module
+    class Expected:
+        @R.function
+        def main(
+            x: R.Tensor((2, 3, 28, 28), dtype="float32"), w: R.Tensor((4, 3, 3, 3), dtype="float32")
+        ):
+            with R.dataflow():
+                lv: R.Tensor((2, 28, 28, 3), dtype="float32") = R.permute_dims(x, axes=[0, 2, 3, 1])
+                lv1: R.Tensor((4, 3, 3, 3), dtype="float32") = R.permute_dims(w, axes=[0, 2, 3, 1])
+                gv: R.Tensor((2, 26, 26, 4), dtype="float32") = R.nn.conv2d(
+                    lv,
+                    lv1,
+                    strides=[1, 1],
+                    padding=[0, 0, 0, 0],
+                    dilation=[1, 1],
+                    groups=1,
+                    data_layout="NHWC",
+                    kernel_layout="OHWI",
+                    out_layout="NHWC",
+                    out_dtype="float32",
+                )
+                gv2: R.Tuple(
+                    R.Tensor((2, 26, 26, 4), dtype="float32"),
+                    R.Tensor((2, 26, 26, 4), dtype="float32"),
+                ) = R.nn.dropout(gv, rate=0.5)
+                gv3: R.Tensor((2, 26, 26, 4), dtype="float32") = gv2[0]
+                gv4: R.Tuple(
+                    R.Tensor((2, 26, 26, 4), dtype="float32"),
+                    R.Tensor((2, 26, 26, 4), dtype="float32"),
+                ) = R.nn.dropout(gv3, rate=0.25)
+                gv5: R.Tensor((2, 26, 26, 4), dtype="float32") = gv4[0]
+                gv6: R.Tensor((2, 26, 26, 4), dtype="float32") = gv4[1]
+                lv2: R.Tensor((2, 26, 26, 4), dtype="float32") = R.multiply(gv5, gv6)
+                gv7: R.Tensor((2, 4, 26, 26), dtype="float32") = R.permute_dims(
+                    lv2, axes=[0, 3, 1, 2]
+                )
+                R.output(gv7)
+            return gv7
+
+    verify(Input, Expected)
+
+
 def test_conv2d_layernorm():
     @I.ir_module
     class Input:

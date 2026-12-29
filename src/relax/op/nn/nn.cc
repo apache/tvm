@@ -1124,12 +1124,21 @@ Type InferTypeDropout(const CallObj* call_node) {
   return TupleType({data_ty, data_ty});
 }
 
+InferLayoutOutput InferLayoutDropout(
+    const Call& call, const ffi::Map<ffi::String, ffi::Array<ffi::String>>& desired_layouts,
+    const VarLayoutMap& var_layout_map) {
+  TVM_FFI_ICHECK(NoDesiredLayout(call, desired_layouts));
+  LayoutDecision layout = GetLayoutDecision(var_layout_map, call->args[0]);
+  // The output and the mask both follow the layout of the input.
+  return InferLayoutOutput({layout}, {{layout, layout}}, call->attrs);
+}
+
 TVM_FFI_STATIC_INIT_BLOCK() {
   OpDef("relax.nn.dropout")
       .signature(sig::arg("data", "Input to which dropout will be applied."),
                  sig::call_attrs<DropoutAttrs>())
       .set_native_fn_attr<&InferTypeDropout>(tvm::op_attr::kInferType)
-      .set_attr(tvm::relax::op_attr::kInferLayout, InferLayoutUnaryEwise)
+      .set_attr(tvm::relax::op_attr::kInferLayout, InferLayoutDropout)
       .set_attr(tvm::relax::op_attr::kMixedPrecisionPolicy, MixedPrecisionPolicyKind::kFollow)
       .set_attr(tvm::relax::op_attr::kPurity, true);
 }
