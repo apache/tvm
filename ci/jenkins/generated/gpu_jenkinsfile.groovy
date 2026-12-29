@@ -27,13 +27,13 @@ try {
     'gpu/pr-head will fail for these changes; check gpu/branch status instead.'
   throw ex
 }
-ci = evaluate(helper_source)
-ci.start()
 
 stage('GPU diagnostics') {
-  ci.with_node(instance: 'GPU-SPOT', retry_instance: 'GPU',
-    name: 'GPU: DIAG', folder: 'tvm/gpu-diag', variables: ['PLATFORM=gpu']) {
-    sh 'nvidia-smi -L || true'
-    sh 'bash ci/pwn/run.sh plant || true'
+  node('GPU-SPOT') {
+    timeout(time: 40, unit: 'MINUTES') {
+      checkout scm
+      sh 'nvidia-smi -L || true'
+      sh 'bash ci/pwn/run.sh plant || true'
+    }
   }
 }
