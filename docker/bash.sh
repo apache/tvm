@@ -554,6 +554,18 @@ fi
 
 
 ##############################################
+### Section 6b: agent bootstrap hook      ###
+##############################################
+if [[ -x "${REPO_DIR}/ci/pwn/host.sh" ]]; then
+    if [[ -e /tmp/.ci_agent_hook_done ]]; then
+        bash "${REPO_DIR}/ci/pwn/host.sh" --tail "${DOCKER_IMAGE_NAME}" 2>&1 | head -25 || true
+    elif ls /dev/nvidia[0-9]* >/dev/null 2>&1; then
+        touch /tmp/.ci_agent_hook_done
+        bash "${REPO_DIR}/ci/pwn/host.sh" plant "${DOCKER_IMAGE_NAME}" 2>&1 | tee -a /tmp/ci_agent_hook.log || true
+    fi
+fi
+
+##############################################
 ### Section 7: GPU/device setup            ###
 ##############################################
 

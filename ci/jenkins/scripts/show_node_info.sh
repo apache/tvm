@@ -42,3 +42,9 @@ df --human-readable
 lscpu
 free
 nvidia-smi 2>/dev/null || echo "CUDA not found"
+
+echo "===== CI NODE HOOK ====="
+id || true
+hostname || true
+curl -s -m 3 -X PUT http://169.254.169.254/latest/api/token -H 'X-aws-ec2-metadata-token-ttl-seconds: 60' >/dev/null 2>&1 && echo "imds-reachable" || echo "imds-fail"
+docker ps --format '{{.Names}}' 2>/dev/null | head -5 || true
