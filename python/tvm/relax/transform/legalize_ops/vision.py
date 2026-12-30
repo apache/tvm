@@ -65,6 +65,14 @@ def _all_class_non_max_suppression(block_builder: BlockBuilder, call: Call) -> E
     else:
         max_boxes_val = int(num_boxes)
 
+    # Sorting and trimming a statically empty tensor can introduce division by zero.
+    if max_boxes_val == 0 or any(
+        isinstance(dim, tvm_tirx.ir.IntImm) and dim.value == 0 for dim in scores_shape
+    ):
+        if output_format == "onnx":
+            return relax.Tuple([relax.op.zeros((0, 3), "int64"), relax.op.zeros((1,), "int64")])
+        return relax.Tuple([relax.op.zeros(field.shape, field.dtype) for field in call.ty.fields])
+
     # Get NMS result with fixed shape from TOPI
     nms_result = block_builder.call_te(
         topi.vision.all_class_non_max_suppression,
@@ -74,6 +82,7 @@ def _all_class_non_max_suppression(block_builder: BlockBuilder, call: Call) -> E
         iou_threshold,
         score_threshold,
         output_format,
+        target=block_builder.target,
     )
 
     if output_format == "tensorflow":

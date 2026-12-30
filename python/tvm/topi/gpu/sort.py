@@ -754,7 +754,8 @@ def sort_ir(
             indices_out_orig = indices_out
             assert indices_out_swap is not None
 
-        with T.if_(shape[axis] > 0):
+        # A zero extent on any axis leaves no rows or elements to sort.
+        with T.if_(tvm_tirx.tirx.all(*(extent > 0 for extent in shape))):
             with T.then_():
                 axis_mul_before, axis_mul_after = _sort_init(
                     shape,

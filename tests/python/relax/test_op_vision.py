@@ -15,6 +15,8 @@
 # specific language governing permissions and limitations
 # under the License.
 
+from functools import partial
+
 import numpy as np
 import pytest
 
@@ -29,8 +31,10 @@ import tvm.topi.testing
 from tvm import relax
 from tvm.relax import script as R
 from tvm.relax.transform import LegalizeOps
+from tvm.testing import device_enabled
 from tvm_tirx import tirx
 from tvm_tirx.ir import Op
+from tvm_tirx.script import tirx as T
 
 
 def _check_inference(bb: relax.BlockBuilder, call: relax.Call, expected_ty: relax.Type):
@@ -1409,6 +1413,129 @@ def test_all_class_non_max_suppression_legalize_e2e():
     selected_indices = result[0].numpy()
     num_total_detections = int(result[1].numpy()[0])
     tvm_tirx.testing.assert_allclose(selected_indices.shape, (num_total_detections, 3))
+
+
+def _build_all_class_nms(target, output_format, scores_shape, max_output):
+    if not device_enabled(target):
+        pytest.skip(f"{target} not enabled")
+
+    batch, _, num_boxes = scores_shape
+
+    @tvm_tirx.script.ir_module
+    class NMSModule:
+        @R.function
+        def main(
+            boxes: R.Tensor((batch, num_boxes, 4), "float32"),
+            scores: R.Tensor(scores_shape, "float32"),
+            threshold: R.Tensor((), "float32"),
+        ):
+            with R.dataflow():
+                out = R.vision.all_class_non_max_suppression(
+                    boxes,
+                    scores,
+                    R.const(max_output, "int64"),
+                    R.const(0.5, "float32"),
+                    threshold,
+                    output_format,
+                )
+                R.output(out)
+            return out
+
+    # Compile the original Relax op so legalization sees the compilation target.
+    exe = tvm.compile(NMSModule, target=target)
+
+    def run(boxes, scores, threshold=0.1):
+        dev = tvm_tirx.device_from_target(target)
+        vm = relax.VirtualMachine(exe, dev)
+        result = vm["main"](
+            tvm_tirx.runtime.tensor(boxes, dev),
+            tvm_tirx.runtime.tensor(scores, dev),
+            tvm_tirx.runtime.tensor(np.array(threshold, dtype="float32"), dev),
+        )
+        return [tensor.numpy() for tensor in result]
+
+    if target == "cuda":
+        return partial(tvm_tirx.testing.run_with_gpu_lock, run)
+    return run
+
+
+def _check_empty_all_class_nms(run, output_format, shape, score):
+    batch, classes, num_boxes = shape
+    boxes = np.zeros((batch, num_boxes, 4), dtype="float32")
+    scores = np.full(shape, score, dtype="float32")
+    result = run(boxes, scores)
+    if output_format == "onnx":
+        assert result[0].shape == (0, 3)
+        np.testing.assert_array_equal(result[1], [0])
+    else:
+        assert result[0].shape == (batch, classes * num_boxes, 2)
+        assert result[1].shape == (batch, classes * num_boxes)
+        np.testing.assert_array_equal(result[0], 0)
+        np.testing.assert_array_equal(result[1], 0)
+        np.testing.assert_array_equal(result[2], np.zeros(batch, dtype="int64"))
+
+
+@pytest.mark.parametrize("target", ["llvm", pytest.param("cuda", marks=pytest.mark.gpu)])
+@pytest.mark.parametrize("output_format", ["onnx", "tensorflow"])
+def test_all_class_non_max_suppression_dynamic(target, output_format):
+    shape = tuple(T.dynamic(name, "int64") for name in ("batch", "classes", "num_boxes"))
+    run = _build_all_class_nms(target, output_format, shape, 3)
+
+    # Box 2 duplicates box 0. Box 1 has IoU exactly 0.5 with box 0, so only
+    # ONNX keeps it. A score equal to the threshold is excluded in both formats.
+    boxes = np.array(
+        [[0, 0, 2, 2], [0, 0, 1, 2], [0, 0, 2, 2], [3, 3, 4, 4], [5, 5, 6, 6]],
+        dtype="float32",
+    )
+    boxes = np.stack([boxes, boxes[::-1]])
+    scores = np.array(
+        [
+            [[0.9, 0.7, 0.8, 0.5, 0.6], [0.1, 0.05, 0.6, 0.1, 0.0]],
+            [[0.0, 0.1, 0.0, 0.1, 0.0], [0.4, 0.7, 0.8, 0.1, 0.9]],
+        ],
+        dtype="float32",
+    )
+    result = run(boxes, scores)
+    if output_format == "onnx":
+        indices, count = result
+        np.testing.assert_array_equal(count, [7])
+        np.testing.assert_array_equal(
+            indices, [[0, 0, 0], [0, 0, 1], [0, 0, 4], [0, 1, 2], [1, 1, 4], [1, 1, 1], [1, 1, 0]]
+        )
+    else:
+        indices, selected_scores, counts = result
+        np.testing.assert_array_equal(counts, [4, 3])
+        assert indices.shape == (2, 10, 2)
+        assert selected_scores.shape == (2, 10)
+        np.testing.assert_array_equal(indices[0, :4], [[0, 0], [0, 4], [0, 3], [1, 2]])
+        np.testing.assert_array_equal(indices[1, :3], [[1, 4], [1, 1], [1, 0]])
+        np.testing.assert_allclose(selected_scores[0, :4], [0.9, 0.6, 0.5, 0.6])
+        np.testing.assert_allclose(selected_scores[1, :3], [0.9, 0.7, 0.4])
+        for i, count in enumerate(counts):
+            np.testing.assert_array_equal(indices[i, count:], 0)
+            np.testing.assert_array_equal(selected_scores[i, count:], 0)
+
+    # Box 2 suppresses the zero-scored duplicate. Box 3 is still valid below -1.
+    scores = np.array([[[0, -1.5, 0.8, -1.25, -2]]], dtype="float32")
+    result = run(boxes[:1], scores, threshold=-1.5)
+    np.testing.assert_array_equal(result[-1], [2])
+    if output_format == "onnx":
+        np.testing.assert_array_equal(result[0], [[0, 0, 2], [0, 0, 3]])
+    else:
+        np.testing.assert_array_equal(result[0][0, :2], [[0, 2], [0, 3]])
+        np.testing.assert_allclose(result[1][0, :2], [0.8, -1.25])
+
+    for shape in [(0, 2, 5), (1, 0, 5), (1, 2, 0)]:
+        _check_empty_all_class_nms(run, output_format, shape, 0.9)
+
+
+@pytest.mark.parametrize("target", ["llvm", pytest.param("cuda", marks=pytest.mark.gpu)])
+@pytest.mark.parametrize("output_format", ["onnx", "tensorflow"])
+@pytest.mark.parametrize("num_boxes, max_output", [(4, 3), (0, 3), (4, 0)])
+def test_all_class_non_max_suppression_empty(target, output_format, num_boxes, max_output):
+    shape = (1, 1, num_boxes)
+    run = _build_all_class_nms(target, output_format, shape, max_output)
+    _check_empty_all_class_nms(run, output_format, shape, 0.1 if max_output else 0.9)
 
 
 def test_multibox_transform_loc_op_correctness():

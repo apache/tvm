@@ -17,6 +17,7 @@
 # pylint: disable=import-error, invalid-name, no-member, too-many-locals, too-many-arguments, undefined-variable, too-many-nested-blocks, too-many-branches, too-many-statements, too-many-function-args
 """Non-maximum suppression operator"""
 
+from contextlib import contextmanager as _contextmanager
 from functools import partial as _partial
 
 import tvm
@@ -26,7 +27,6 @@ from tvm_tirx.script.ir_builder import IRBuilder
 from tvm_tirx.tirx import if_then_else
 from tvm_tirx.tirx.script import ir_builder as T
 
-from .. import reduction
 from ..math import cast
 from ..scan import cumsum
 from ..sort import argsort
@@ -931,6 +931,18 @@ def _rearrange_out(data, batch_size, num_anchors, box_data_length, score_index):
     )
 
 
+@_contextmanager
+def _nms_rows(extent, use_gpu, cpu_loop=T.parallel):
+    """Run independent rows in separate GPU blocks, preserving the CPU loop kind."""
+    if use_gpu:
+        # A symbolic row count can be zero at run time.
+        with T.if_(extent > 0), T.then_(), T.launch_thread("blockIdx.x", extent) as row:
+            yield row
+    else:
+        with cpu_loop(0, extent) as row:
+            yield row
+
+
 def _nms_loop(
     batch_size,
     top_k,
@@ -946,8 +958,13 @@ def _nms_loop(
     score_threshold=None,
     *,
     strict_iou=False,
+    use_gpu=False,
 ):
     """NMS loop using modern IRBuilder. Must be called within IRBuilder context."""
+
+    # A score equal to the threshold is never selected. Use it to mark
+    # suppressed boxes, since zero and negative scores can still be valid.
+    invalid_score = score_threshold[()] if score_threshold is not None else T.float32(-1.0)
 
     def nms_inner_loop(i, j, nkeep, num_valid_boxes_local):
         on_new_valid_box_func(
@@ -961,13 +978,15 @@ def _nms_loop(
 
         num_boxes_to_check = nkeep - (j + 1)
 
-        with T.parallel(0, num_boxes_to_check) as _k:
+        # The GPU already distributes batch/class rows. Suppress boxes in row order.
+        check_loop = T.serial if use_gpu else T.parallel
+        with check_loop(0, num_boxes_to_check) as _k:
             k = j + 1 + _k
 
             with T.if_(
                 tvm_tirx.tirx.all(
                     k < nkeep,
-                    out_scores[(i, k)] > 0,  # is the box k still valid?
+                    out_scores[(i, k)] > invalid_score,
                     needs_bbox_check_func(i, j, k),
                 )
             ):
@@ -977,10 +996,10 @@ def _nms_loop(
                     suppress = iou > iou_threshold if strict_iou else iou >= iou_threshold
                     with T.if_(suppress):
                         with T.then_():
-                            T.tensor_store(out_scores, (i, k), T.float32(-1.0))
+                            T.tensor_store(out_scores, (i, k), invalid_score)
                             on_new_invalidated_box_func(i, k)
 
-    with T.serial(0, batch_size) as i:
+    with _nms_rows(batch_size, use_gpu, T.serial) as i:
         nkeep = if_then_else(
             tvm_tirx.tirx.all(top_k > 0, top_k < valid_count[i]), top_k, valid_count[i]
         )
@@ -998,18 +1017,13 @@ def _nms_loop(
                 with T.serial(0, nkeep) as j:
                     with T.if_(
                         tvm_tirx.tirx.all(
-                            out_scores[(i, j)] > -1.0,  # box is still valid
+                            out_scores[(i, j)] > invalid_score,
                             num_valid_boxes_local[T.tensor_indices(num_valid_boxes_local, 0)]
                             < max_output_size,  # haven't reached max limit
                         )
                     ):
                         with T.then_():
-                            if score_threshold is not None:
-                                with T.if_(out_scores[(i, j)] > score_threshold[()]):
-                                    with T.then_():
-                                        nms_inner_loop(i, j, nkeep, num_valid_boxes_local)
-                            else:
-                                nms_inner_loop(i, j, nkeep, num_valid_boxes_local)
+                            nms_inner_loop(i, j, nkeep, num_valid_boxes_local)
 
                 T.tensor_store(
                     num_valid_boxes,
@@ -1021,12 +1035,12 @@ def _nms_loop(
                 T.tensor_store(num_valid_boxes, T.tensor_indices(num_valid_boxes, i), T.int32(0))
 
 
-def _get_valid_box_count(scores, score_threshold):
+def _get_valid_box_count(scores, score_threshold, *, use_gpu=False):
     batch_classes, num_boxes = scores.shape
 
     def searchsorted_ir(scores_buf, score_thresh_buf, valid_count_buf):
         with IRBuilder() as ib:
-            with T.parallel(0, batch_classes) as i:
+            with _nms_rows(batch_classes, use_gpu) as i:
                 if hasattr(score_threshold, "shape"):
                     if len(score_threshold.shape) == 0:
                         score_thresh_scalar = score_thresh_buf[()]
@@ -1070,7 +1084,7 @@ def _get_valid_box_count(scores, score_threshold):
 
         def searchsorted_ir_scalar(scores_buf, valid_count_buf):
             with IRBuilder() as ib:
-                with T.parallel(0, batch_classes) as i:
+                with _nms_rows(batch_classes, use_gpu) as i:
                     if isinstance(score_threshold, te.Tensor):
                         if len(score_threshold.shape) == 0:
                             score_thresh_tir = score_threshold()
@@ -1097,7 +1111,14 @@ def _get_valid_box_count(scores, score_threshold):
 
 
 def _collect_selected_indices_ir(
-    num_class, selected_indices, num_detections, row_offsets, out, max_output_boxes_per_class=None
+    num_class,
+    selected_indices,
+    num_detections,
+    row_offsets,
+    out,
+    max_output_boxes_per_class=None,
+    *,
+    use_gpu=False,
 ):
     batch_classes, _ = selected_indices.shape
 
@@ -1109,11 +1130,11 @@ def _collect_selected_indices_ir(
         else:
             # Fallback to a reasonable default if max_output_boxes_per_class is not an integer
             max_output_rows = batch_classes * 10
-        with T.serial(0, max_output_rows) as init_i:
+        with _nms_rows(max_output_rows, use_gpu, T.serial) as init_i:
             with T.serial(0, 3) as init_j:  # 3 columns
                 T.tensor_store(out, (init_i, init_j), cast(0, "int64"))
 
-        with T.parallel(0, batch_classes) as i:
+        with _nms_rows(batch_classes, use_gpu) as i:
             i_64 = cast(i, "int64")
             batch_id = i_64 // num_class
             class_id = i_64 % num_class
@@ -1151,6 +1172,8 @@ def _collect_selected_indices_and_scores_ir(
     num_total_detections,
     collected_indices,
     collected_scores,
+    *,
+    use_gpu=False,
 ):
     batch_size, num_class = row_offsets.shape
     num_boxes = selected_indices.shape[1]
@@ -1158,7 +1181,7 @@ def _collect_selected_indices_and_scores_ir(
     with IRBuilder() as ib:
         zero = cast(0, "int64")
 
-        with T.parallel(0, batch_size * num_class) as i:
+        with _nms_rows(batch_size * num_class, use_gpu) as i:
             i_64 = cast(i, "int64")
             batch_id = i_64 // num_class
             class_id = i_64 % num_class
@@ -1217,6 +1240,8 @@ def all_class_non_max_suppression(
     score_threshold,
     output_format="onnx",
     output_shape=None,
+    *,
+    target=None,
 ):
     """Non-maximum suppression operator for object detection, corresponding to ONNX
     NonMaxSuppression and TensorFlow combined_non_max_suppression.
@@ -1236,6 +1261,10 @@ def all_class_non_max_suppression(
         Score threshold to filter out low score boxes early
     output_format : str, optional
         "onnx" or "tensorflow", see below.
+    output_shape : tuple, optional
+        Explicit output shape for the ONNX indices.
+    target : tvm_tirx.target.Target, optional
+        Compilation target for sorting, suppression and the prefix scan.
 
     Returns
     -------
@@ -1274,15 +1303,23 @@ def all_class_non_max_suppression(
     batch, num_class, num_boxes = scores.shape
     scores = reshape(scores, (batch * num_class, num_boxes))
 
-    sorted_indices = argsort(scores, axis=1, is_ascend=False, dtype="int32")
-    sorted_scores = gather(scores, 1, sorted_indices)
+    use_gpu = target is not None and "gpu" in target.keys
+    if use_gpu:
+        # NMS mutates the sorted scores. Keep them as an output of the GPU sort
+        # so the scheduler cannot inline the gather into the suppression loop.
+        sorted_scores, sorted_indices = tvm.topi.gpu.argsort(
+            scores, axis=1, is_ascend=False, dtype="int32", ret_type="both", target=target
+        )
+    else:
+        sorted_indices = argsort(scores, axis=1, is_ascend=False, dtype="int32")
+        sorted_scores = gather(scores, 1, sorted_indices)
 
     if not isinstance(score_threshold, te.Tensor):
         score_threshold_tensor = te.compute((), lambda: score_threshold, name="score_threshold")
     else:
         score_threshold_tensor = score_threshold
 
-    valid_count = _get_valid_box_count(sorted_scores, score_threshold_tensor)
+    valid_count = _get_valid_box_count(sorted_scores, score_threshold_tensor, use_gpu=use_gpu)
 
     selected_indices, selected_scores, num_detections = run_all_class_nms(
         boxes,
@@ -1291,68 +1328,33 @@ def all_class_non_max_suppression(
         valid_count,
         max_output_boxes_per_class,
         iou_threshold,
-        _partial(_nms_loop, strict_iou=(output_format == "onnx")),
+        _partial(_nms_loop, strict_iou=(output_format == "onnx"), use_gpu=use_gpu),
         return_scores=(output_format == "tensorflow"),
         score_threshold=score_threshold_tensor,  # Passed score_threshold as tensor
     )
 
+    # NMS already caps the count for each row. Include a terminal offset so
+    # a single exclusive scan yields both ends of every batch, even when the
+    # number of batch/class rows is zero.
+    num_rows = batch * num_class
+    counts = te.compute(
+        (num_rows + 1,),
+        lambda i: if_then_else(i < num_rows, num_detections[i], T.int32(0)),
+        name="nms_counts",
+    )
+    scan = _partial(tvm.topi.gpu.cumsum, target=target) if use_gpu else cumsum
+    offsets = scan(counts, axis=0, exclusive=True, dtype="int64")
+
     if output_format == "onnx":
-        row_offsets = cumsum(num_detections, exclusive=True, dtype="int64")
-
-        def _sum_clamped_total():
-            if isinstance(max_output_boxes_per_class, int):
-                k_expr = tvm_tirx.ir.IntImm("int32", int(max_output_boxes_per_class))
-                clamped = te.compute(
-                    num_detections.shape,
-                    lambda i: tvm_tirx.tirx.min(num_detections[i], k_expr),
-                    name="clamped_num",
-                )
-                return reduction.sum(cast(clamped, "int64"), axis=0)
-            if isinstance(max_output_boxes_per_class, tvm_tirx.ir.IntImm):
-                k_expr = tvm_tirx.tirx.Cast("int32", max_output_boxes_per_class)
-                clamped = te.compute(
-                    num_detections.shape,
-                    lambda i: tvm_tirx.tirx.min(num_detections[i], k_expr),
-                    name="clamped_num",
-                )
-                return reduction.sum(cast(clamped, "int64"), axis=0)
-            if isinstance(max_output_boxes_per_class, te.Tensor):
-                if len(max_output_boxes_per_class.shape) == 0:
-                    kb = te.compute(
-                        num_detections.shape,
-                        lambda i: cast(max_output_boxes_per_class, "int32"),
-                        name="k_broadcast",
-                    )
-                elif (
-                    len(max_output_boxes_per_class.shape) == 1
-                    and max_output_boxes_per_class.shape[0] == 1
-                ):
-                    kb = te.compute(
-                        num_detections.shape,
-                        lambda i: cast(max_output_boxes_per_class[0], "int32"),
-                        name="k_broadcast",
-                    )
-                else:
-                    return reduction.sum(cast(num_detections, "int64"), axis=0)
-
-                clamped = te.compute(
-                    num_detections.shape,
-                    lambda i: tvm_tirx.tirx.min(num_detections[i], kb[i]),
-                    name="clamped_num",
-                )
-                return reduction.sum(cast(clamped, "int64"), axis=0)
-            return reduction.sum(cast(num_detections, "int64"), axis=0)
-
-        num_total_scalar = _sum_clamped_total()
-        num_total_detections = reshape(num_total_scalar, (1,))
-
+        num_total_detections = te.compute((1,), lambda _: offsets[num_rows], name="nms_total")
+        collect_ir = _partial(_collect_selected_indices_ir, use_gpu=use_gpu)
         if output_shape is not None:
             selected_indices = collect_selected_indices(
                 num_class,
                 selected_indices,
                 num_detections,
-                row_offsets,
-                _collect_selected_indices_ir,
+                offsets,
+                collect_ir,
                 max_output_boxes_per_class=max_output_boxes_per_class,
                 output_shape=output_shape,
             )
@@ -1375,17 +1377,26 @@ def all_class_non_max_suppression(
                 num_class,
                 selected_indices,
                 num_detections,
-                row_offsets,
-                _collect_selected_indices_ir,
+                offsets,
+                collect_ir,
                 max_output_boxes_per_class=max_output_boxes_per_class,
                 num_total_detections=num_total_detections,
                 input_image_size=input_image_size,
             )
         return [selected_indices, num_total_detections]
 
+    # TensorFlow offsets restart at zero for each batch.
     num_detections_per_batch = reshape(num_detections, (batch, num_class))
-    row_offsets = cumsum(num_detections_per_batch, exclusive=True, dtype="int64", axis=1)
-    num_total_detections = reduction.sum(cast(num_detections_per_batch, "int64"), axis=1)
+    row_offsets = te.compute(
+        (batch, num_class),
+        lambda b, c: offsets[b * num_class + c] - offsets[b * num_class],
+        name="nms_row_offsets",
+    )
+    num_total_detections = te.compute(
+        (batch,),
+        lambda b: offsets[(b + 1) * num_class] - offsets[b * num_class],
+        name="nms_totals",
+    )
 
     selected_indices, selected_scores = collect_selected_indices_and_scores(
         selected_indices,
@@ -1393,7 +1404,7 @@ def all_class_non_max_suppression(
         num_detections_per_batch,
         row_offsets,
         num_total_detections,
-        _collect_selected_indices_and_scores_ir,
+        _partial(_collect_selected_indices_and_scores_ir, use_gpu=use_gpu),
     )
 
     return [selected_indices, selected_scores, num_total_detections]
