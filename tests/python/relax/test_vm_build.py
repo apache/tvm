@@ -653,6 +653,32 @@ def test_vm_relax_dyn_tir_shape():
     tvm_tirx.testing.assert_allclose(res.numpy(), inp2.numpy(), rtol=1e-7, atol=1e-7)
 
 
+def test_vm_fused_symbolic_strided_slices():
+    n = T.dynamic("n", "int64")
+    x = relax.Var("x", R.Tensor((n, 12), "float32"))
+    k = (n + 1) // 2
+    bb = relax.BlockBuilder()
+    with bb.function("main", [x]):
+        with bb.dataflow():
+            left = bb.emit(relax.op.strided_slice(x, [0], [0], [k]))
+            right = bb.emit(relax.op.strided_slice(x, [0], [n - k], [n]))
+            a = bb.emit(relax.op.multiply(left, relax.const(2.0, "float32")))
+            b = bb.emit(relax.op.add(relax.op.tanh(right), relax.const(1.0, "float32")))
+            out = bb.emit_output(relax.Tuple([a, b]))
+        bb.emit_func_output(out)
+
+    target = tvm_tirx.target.Target("llvm", host="llvm")
+    pipeline = relax.get_default_pipeline(target)
+    exe = relax.build(bb.get(), target, relax_pipeline=pipeline)
+    vm = relax.VirtualMachine(exe, tvm_tirx.cpu())
+    for rows in [8, 9]:
+        data = np.linspace(-1, 1, rows * 12, dtype="float32").reshape(rows, 12)
+        count = (rows + 1) // 2
+        first, last = vm["main"](tvm_tirx.runtime.tensor(data))
+        np.testing.assert_array_equal(first.numpy(), data[:count] * 2)
+        np.testing.assert_allclose(last.numpy(), np.tanh(data[-count:]) + 1, rtol=1e-5)
+
+
 def test_vm_tuple():
     bb = relax.BlockBuilder()
     n = T.dynamic("n", "int64")
