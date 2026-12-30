@@ -16,6 +16,8 @@
 # under the License.
 # pylint: disable=missing-docstring
 # ruff: noqa: E501
+import pytest
+
 import tvm_tirx
 import tvm_tirx.testing
 from tvm.s_tir import dlight as dl
@@ -342,6 +344,26 @@ def test_skip_gemv():
     mod = tvm_tirx.IRModule({"main": before})
     mod = dl.ApplyDefaultSchedule(dl.gpu.Matmul(), target=Target("nvidia/geforce-gtx-1080-ti"))(mod)
     tvm_tirx.ir.assert_structural_equal(mod["main"], expected)
+
+
+@pytest.mark.parametrize("batch, rows, cols", [(1, 0, 10), (0, 2, 10), (1, 2, 0)])
+def test_matmul_skips_empty_output(batch, rows, cols):
+    @Ts.function(private=True)
+    def before(
+        A: T.Tensor((batch, rows, 2), "float32"),
+        B: T.Tensor((batch, 2, cols), "float32"),
+        C: T.Tensor((batch, rows, cols), "float32"),
+    ):
+        for b, i, j, k in T.grid(batch, rows, cols, 2):
+            with Ts.sblock("matmul"):
+                vb, vi, vj, vk = Ts.axis.remap("SSSR", [b, i, j, k])
+                with Ts.init():
+                    C[vb, vi, vj] = T.float32(0)
+                C[vb, vi, vj] += A[vb, vi, vk] * B[vb, vk, vj]
+
+    mod = tvm_tirx.IRModule({"main": before})
+    mod = dl.ApplyDefaultSchedule(dl.gpu.Matmul(), target=Target("nvidia/geforce-gtx-1080-ti"))(mod)
+    tvm_tirx.ir.assert_structural_equal(mod["main"], before)
 
 
 def test_output_fp32():
