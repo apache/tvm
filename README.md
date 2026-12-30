@@ -20,7 +20,7 @@
 [Documentation](https://tvm.apache.org/docs) |
 [Contributors](CONTRIBUTORS.md) |
 [Community](https://tvm.apache.org/community) |
-[Release Notes](NEWS.md)
+[Release Notes](https://github.com/apache/tvm/releases)
 
 Apache TVM is an open machine learning compilation framework,
 following the following principles:
