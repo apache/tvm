@@ -197,5 +197,48 @@ def test_dump_tensor_cache_requires_a_format_for_every_parameter():
             )
 
 
+def test_shard_manager_updates_after_rollover_and_repeatedly():
+    with tempfile.TemporaryDirectory(prefix="tvm_") as temp_dir:
+        manager = tvmjs.TensorCacheShardingManager(temp_dir, "params_shard", shard_cap_nbytes=16)
+        manager.append_or_update(b"A" * 10, "a", [10], "uint8", "raw")
+        # Triggers commit of shard 0 (10 bytes), then places "b" at offset 0 of shard 1.
+        manager.append_or_update(b"B" * 7, "b", [7], "uint8", "raw")
+        manager.finish()
+
+        # Update "b" twice in place (including metadata); must modify shard 1
+        # without corrupting shard 0.
+        manager.append_or_update(b"C" * 7, "b", [1, 7], "uint8", "raw", allow_update=True)
+        manager.append_or_update(b"D" * 7, "b", [7, 1], "uint8", "raw", allow_update=True)
+        records = manager.finish()
+
+        with open(os.path.join(temp_dir, records[0]["dataPath"]), "rb") as shard0:
+            assert shard0.read() == b"A" * 10
+        with open(os.path.join(temp_dir, records[1]["dataPath"]), "rb") as shard1:
+            assert shard1.read() == b"D" * 7
+        assert records[1]["records"][0]["shape"] == [7, 1]
+        assert records[1]["records"][0]["byteOffset"] == 0
+
+
+def test_shard_manager_updates_pending_and_after_out_of_band_commit():
+    with tempfile.TemporaryDirectory(prefix="tvm_") as temp_dir:
+        manager = tvmjs.TensorCacheShardingManager(temp_dir, "params_shard", shard_cap_nbytes=16)
+        manager.append_or_update(b"A" * 4, "a", [4], "uint8", "raw")
+        # Update "a" while still pending in curr_data.
+        manager.append_or_update(b"X" * 4, "a", [2, 2], "uint8", "raw", allow_update=True)
+        # Out-of-band commit takes shard 0; pending "a" is later committed to shard 1.
+        manager.append_or_update(b"B" * 12, "big", [12], "uint8", "raw")
+        manager.finish()
+
+        # Updating "a" must modify shard 1, leaving out-of-band shard 0 untouched.
+        manager.append_or_update(b"Y" * 4, "a", [4], "uint8", "raw", allow_update=True)
+        records = manager.finish()
+
+        with open(os.path.join(temp_dir, records[0]["dataPath"]), "rb") as shard0:
+            assert shard0.read() == b"B" * 12
+        with open(os.path.join(temp_dir, records[1]["dataPath"]), "rb") as shard1:
+            assert shard1.read() == b"Y" * 4
+        assert records[1]["records"][0]["shape"] == [4]
+
+
 if __name__ == "__main__":
     tvm_tirx.testing.main()
