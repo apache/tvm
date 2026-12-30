@@ -28,8 +28,11 @@ from .. import tag
 
 def can_convert_multiply_to_intdiv(origin_size, scaled_size):
     """Check whether can convert multiplication to division"""
-    # Only support IntImm type
-    if not isinstance(scaled_size, tvm_tirx.ir.IntImm):
+    if not isinstance(origin_size, tvm_tirx.ir.IntImm) or not isinstance(
+        scaled_size, tvm_tirx.ir.IntImm
+    ):
+        return False
+    if origin_size.value <= 0 or scaled_size.value <= 0:
         return False
 
     div = scaled_size / origin_size.astype("float")
@@ -40,6 +43,36 @@ def can_convert_multiply_to_intdiv(origin_size, scaled_size):
     if div > check:
         return False
     return True
+
+
+def _prepare_int_div(x, origin_size, scaled_size, rounding_method):
+    """Return the numerator and whether get_inx can use integer division on this axis."""
+    if not can_convert_multiply_to_intdiv(origin_size, scaled_size):
+        return x, False
+    if rounding_method in ("", "floor"):
+        return x, True
+
+    # The size guard above bounds scaled_size + factor by 1 / epsilon.
+    # For powers of two, x / factor and the half-pixel offsets are then
+    # exact in float32, and subtracting epsilon cannot change the ceil.
+    factor, remainder = divmod(scaled_size.value, origin_size.value)
+    if remainder or factor <= 1 or factor & (factor - 1):
+        return x, False
+
+    half = factor // 2
+    if rounding_method == "round":
+        # te.round breaks ties toward even. The factor bit of x is the
+        # low bit of the quotient, so only odd quotients round up at a tie.
+        offset = half - 1 + (x & factor) // factor
+    elif rounding_method == "round_prefer_floor":
+        offset = half - 1
+    elif rounding_method == "round_prefer_ceil":
+        offset = half
+    elif rounding_method == "ceil":
+        offset = factor - 1
+    else:
+        return x, False
+    return x + offset, True
 
 
 def get_1d_indices(indices, layout="NCW"):
@@ -590,15 +623,10 @@ def _resize_2d(
             dtype = data_dtype
         return value.astype(dtype)
 
-    height_use_int_div = False
-    width_use_int_div = False
-    if method == "nearest_neighbor" and coordinate_transformation_mode == "asymmetric":
-        if rounding_method == "floor" or rounding_method == "":
-            height_use_int_div = can_convert_multiply_to_intdiv(image_height, target_height)
-            width_use_int_div = can_convert_multiply_to_intdiv(image_width, target_width)
-
     n, c, y, x, cc, inum, ic = get_2d_indices(indices, layout)
     box_idx = box_indices(n) if box_indices is not None else n
+    height_use_int_div = False
+    width_use_int_div = False
     if boxes is not None:
         y1, x1 = boxes(n, 0), boxes(n, 1)
         y2, x2 = boxes(n, 2), boxes(n, 3)
@@ -611,6 +639,12 @@ def _resize_2d(
         in_y = y1 * (image_height - 1) + h_scale * y
         in_x = x1 * (image_width - 1) + w_scale * x
     else:
+        if method == "nearest_neighbor" and coordinate_transformation_mode == "asymmetric":
+            x, width_use_int_div = _prepare_int_div(x, image_width, target_width, rounding_method)
+            y, height_use_int_div = _prepare_int_div(
+                y, image_height, target_height, rounding_method
+            )
+
         in_x = get_inx(
             x,
             image_width,
