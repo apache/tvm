@@ -888,6 +888,20 @@ class ModuleInplaceTransformer : public ExprMutator {
     size_t num_outs = inplace_indices.size();
     size_t num_params = old_function->params.size();
 
+    // Legalization can inline scalar constants and append shape variables. Match the
+    // selected tensor by identity, preserving its position for repeated arguments.
+    const auto& inputs = legalized_call->args[1].as_or_throw<Tuple>()->fields;
+    auto legalized_indices = inplace_indices;
+    for (size_t i = 0; i < num_outs; ++i) {
+      size_t index = inplace_indices[i];
+      const auto& arg = call->args[index];
+      if (index < inputs.size() && inputs[index].same_as(arg)) continue;
+      auto it = std::find_if(inputs.begin(), inputs.end(),
+                             [&](const Expr& input) { return input.same_as(arg); });
+      TVM_FFI_ICHECK(it != inputs.end());
+      legalized_indices.Set(i, std::distance(inputs.begin(), it));
+    }
+
     // the replacement we must make:
     // 1. For each output var, replace its corresponding tensors with the corresponding inplace
     // index
@@ -900,7 +914,7 @@ class ModuleInplaceTransformer : public ExprMutator {
     for (size_t i = 0; i < num_outs; i++) {
       // we will substitute output i with the corresponding param indicated by inplace indices
       auto output_var = old_function->params[num_params - num_outs + i];
-      auto inplace_var = old_function->params[inplace_indices[i]];
+      auto inplace_var = old_function->params[legalized_indices[i]];
       var_subst_map.Set(output_var, inplace_var);
 
       // also do the same with the tensor vars
@@ -940,7 +954,7 @@ class ModuleInplaceTransformer : public ExprMutator {
     legalized_call_cow->args = new_args;
 
     ffi::ObjectPtr<CallTIRInplaceAttrs> attrs = ffi::make_object<CallTIRInplaceAttrs>();
-    attrs->inplace_indices = inplace_indices;
+    attrs->inplace_indices = legalized_indices;
     legalized_call_cow->attrs = Attrs(attrs);
 
     return legalized_call;
