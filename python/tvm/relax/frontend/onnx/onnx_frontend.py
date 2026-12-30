@@ -2070,6 +2070,20 @@ class PRelu(OnnxOpConverter):
 
         ndim = len(x_shape)
         s_ndim = len(slope_shape)
+        dtype = x.ty.dtype.dtype
+
+        def _elementwise():
+            # PRelu(x, s) = where(x < 0, s * x, x)
+            return relax.op.where(
+                relax.op.less(x, relax.const(0, dtype)),
+                relax.op.multiply(x, slope),
+                x,
+            )
+
+        # ONNX PRelu also allows integer inputs, but nn.prelu only accepts float
+        # tensors, so integer inputs are lowered elementwise.
+        if not str(dtype).startswith(("float", "bfloat")) and s_ndim <= ndim:
+            return _elementwise()
 
         if all(ss == 1 for ss in slope_shape):
             slope = relax.op.reshape(slope, (1,))
@@ -2094,12 +2108,7 @@ class PRelu(OnnxOpConverter):
             # Multiple non-broadcast axes (including a slope shaped like x):
             # nn.prelu can only express a single per-axis slope, so lower
             # PRelu(x, s) = where(x < 0, s * x, x) elementwise instead.
-            dtype = x.ty.dtype.dtype
-            return relax.op.where(
-                relax.op.less(x, relax.const(0, dtype)),
-                relax.op.multiply(x, slope),
-                x,
-            )
+            return _elementwise()
 
         raise ValueError(f"Unsupported PRelu slope shape: {slope_shape}")
 
