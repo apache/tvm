@@ -16,6 +16,7 @@
 # under the License.
 # pylint: disable=missing-function-docstring,missing-module-docstring
 # ruff: noqa: E501, F401, F841
+import numpy as np
 import pytest
 
 import tvm
@@ -29,6 +30,7 @@ from tvm.s_tir.schedule.testing import (
 )
 from tvm_tirx import tirx
 from tvm_tirx.script import tirx as T
+from tvm_tirx.testing import env
 
 # pylint: disable=no-member,invalid-name,unused-variable,unexpected-keyword-arg
 
@@ -1609,6 +1611,38 @@ def test_reduction_rfactor_zero_dim():
     assert s.get(rf_block).same_as(s.get(s.get_sblock("B_rf")))
     assert s.get(B).same_as(s.get(s.get_sblock("B")))
     verify_trace_roundtrip(s, mod=rowsum_zero_dim)
+
+
+def test_reduction_rfactor_loopless_sibling():
+    @Ts.function
+    def before(A: T.Tensor((2, 4), "float32"), B: T.Tensor((2,), "float32")):
+        total = Ts.sblock_alloc_tensor((2,), "float32")
+        for i in range(2):
+            for k in range(4):
+                with Ts.sblock("sum"):
+                    vi, vk = Ts.axis.remap("SR", [i, k])
+                    with Ts.init():
+                        total[vi] = T.float32(0)
+                    total[vi] = total[vi] + A[vi, vk]
+            with Ts.sblock("epilogue"):
+                vi = Ts.axis.spatial(2, i)
+                B[vi] = total[vi] + T.float32(1)
+
+    sch = tvm.s_tir.Schedule(before, debug_mask="all")
+    epilogue = sch.get_sblock("epilogue")
+    original = sch.get(epilogue)
+    _, k = sch.get_loops(sch.get_sblock("sum"))
+    rf = sch.rfactor(k, 0)
+    assert sch.get(rf).same_as(sch.get(sch.get_sblock("sum_rf")))
+    assert sch.get(epilogue).same_as(original)
+    verify_trace_roundtrip(sch, mod=before)
+
+    if env.has_llvm():
+        f = tvm.compile(sch.mod["main"], target="llvm")
+        x = np.arange(1, 9, dtype="float32").reshape(2, 4)
+        out = tvm_tirx.runtime.empty((2,), "float32")
+        f(tvm_tirx.runtime.tensor(x), out)
+        np.testing.assert_array_equal(out.numpy(), x.sum(axis=1) + 1)
 
 
 def test_reduction_rfactor_outermost_loop_multiple_children_fail():  # pylint: disable=invalid-name
