@@ -88,6 +88,10 @@ using LiveVarSet = std::unordered_set<Var, ffi::ObjectPtrHash, ffi::ObjectPtrEqu
 static bool IsRelaxOwnedCall(const CallObj* call) {
   auto op = call->op.as<Op>();
   if (!op) return true;
+  // Scalar ops such as prim.if_then_else register FInferType too, and unlike Relax ops
+  // they register TCallEffectKind.
+  static auto effect_map = Op::GetAttrMap(tvm::op_attr::kCallEffectKind);
+  if (effect_map.count(op.value())) return false;
   static auto infer_type_map = Op::GetAttrMap(tvm::op_attr::kInferType);
   static auto infer_type_with_builder_map =
       Op::GetAttrMap(tvm::relax::op_attr::kInferTypeWithBuilder);

@@ -16,13 +16,17 @@
 # under the License.
 # ruff: noqa: F841
 
+import numpy as np
+import pytest
+
+import tvm
 import tvm_tirx.script
 import tvm_tirx.testing
 from tvm import relax
 from tvm.relax import script as R
 from tvm.relax.testing.runtime_builtin import MakeShapeCode, MatchShapeCode
 from tvm.s_tir import script as Ts
-from tvm_tirx.ir import assert_structural_equal
+from tvm_tirx.ir import IntImm, Op, assert_structural_equal
 from tvm_tirx.script import ir as I
 from tvm_tirx.script import tirx as T
 
@@ -842,6 +846,38 @@ def test_check_weights_with_dynamic_shape():
     print(after)
     expected = Expected
     assert_structural_equal(after, expected)
+
+
+@pytest.mark.skipif(not tvm_tirx.runtime.enabled("llvm"), reason="LLVM is required")
+def test_scalar_call_in_shape():
+    n = T.dynamic("n", "int64")
+
+    @tvm_tirx.script.ir_module
+    class Module:
+        @R.function
+        def main(x: R.Tensor([n], "float32")):
+            with R.dataflow():
+                y = R.zeros((T.if_then_else(n > 4, n - 4, n),), "float32")
+                R.output(y)
+            return y
+
+    vm = relax.VirtualMachine(tvm.compile(Module, target="llvm"), tvm_tirx.cpu())
+    for n, out_n in [(3, 3), (6, 2)]:
+        assert vm["main"](tvm_tirx.runtime.tensor(np.zeros(n, "float32"))).numpy().shape == (out_n,)
+
+
+# the well-formed check cannot visit a Relax call inside a shape
+@pytest.mark.skip_well_formed_check_before_transform
+@pytest.mark.skip_well_formed_check_after_transform
+def test_relax_scalar_call_in_shape_rejected():
+    n = T.dynamic("n", "int64")
+    x = relax.Var("x", R.Tensor([n], "float32"))
+    call = relax.Call(Op.get("relax.inspect.tensor_shape_i"), [x, IntImm("int64", 0)])
+    size = relax.BlockBuilder().normalize(call)
+    func = relax.Function([x], x, relax.TensorType([size], "float32"))
+
+    with pytest.raises(ValueError, match="cannot compile a Relax-owned Call"):
+        relax.transform.VMShapeLower()(tvm_tirx.ir.IRModule({"main": func}))
 
 
 if __name__ == "__main__":
