@@ -19,6 +19,7 @@
 
 # pylint: disable=invalid-name
 import numpy as np
+import tvm_ffi
 
 import tvm
 import tvm_tirx
@@ -64,6 +65,17 @@ def test_sort():
     tvm_tirx.testing.assert_allclose(
         c.numpy(), np.array(sorted_index).astype(out.dtype.dtype), rtol=1e-5
     )
+
+
+def test_sort_float16_stable():
+    """Sort subnormals and infinities while preserving the order of signed zeros."""
+    sort = tvm_ffi.get_global_func("tvm.contrib.sort.sort")
+    bits = np.array([0x8000, 1, 0xFC00, 0, 0x8001, 0x7C00, 0x8000], dtype="uint16")
+    data = tvm_tirx.runtime.tensor(bits.view("float16"))
+    out = tvm_tirx.runtime.empty(data.shape, "float16")
+    for ascending, order in [(True, [2, 4, 0, 3, 6, 1, 5]), (False, [5, 1, 0, 3, 6, 4, 2])]:
+        sort(data, out, 0, ascending)
+        np.testing.assert_array_equal(out.numpy().view("uint16"), bits[order])
 
 
 def test_sort_np():
