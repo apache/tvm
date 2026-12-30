@@ -573,6 +573,24 @@ def test_tuple():
     _assert_test(Input, Expected, Expected2)
 
 
+def test_integer_matmul_preserves_accumulator_dtype():
+    @I.ir_module
+    class Input:
+        @R.function
+        def main(
+            a: R.Tensor((4, 4), "int8"),
+            b: R.Tensor((4, 4), "int8"),
+            c: R.Tensor((4, 4), "int32"),
+        ):
+            with R.dataflow():
+                m = R.matmul(a, b, out_dtype="int32")
+                out = R.concat((c, m), axis=1)
+                R.output(out)
+            return out
+
+    _assert_test(Input, Input, Input)
+
+
 def test_concat_matmul():
     @I.ir_module
     class Input:
