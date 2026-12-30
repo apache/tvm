@@ -90,7 +90,17 @@ std::optional<CalleeAnalysis> AnalyzeCallee(Function func) {
   auto defined_tir_params = [&]() -> PSet<tvm::Var> {
     auto param_ty = TupleType(params.Map([](const auto& var) { return GetType(var); }));
     auto arr = DefinableTIRVarsInType(param_ty);
-    return {arr.begin(), arr.end()};
+    PSet<tvm::Var> defined{arr.begin(), arr.end()};
+    // A retained PrimType parameter is itself the symbolic var it
+    // carries, so it already defines that var.  Without this, the
+    // var is promoted a second time as a shape parameter and the
+    // fused TIR function binds it twice.
+    for (const auto& param : params) {
+      if (GetType(param).as<PrimTypeObj>()) {
+        defined.insert(param);
+      }
+    }
+    return defined;
   }();
 
   // Use an array to define the order of the symbolic variables
