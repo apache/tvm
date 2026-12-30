@@ -6005,7 +6005,11 @@ class OptionalHasElement(OnnxOpConverter):
             return relax.const(False, dtype="bool")
         return relax.const(True, dtype="bool")
 
-    _impl_v18 = _impl_v15
+    @classmethod
+    def _impl_v18(cls, bb, inputs, attr, params):
+        if not inputs:
+            return relax.const(False, dtype="bool")
+        return cls._impl_v15(bb, inputs, attr, params)
 
 
 class OptionalGetElement(OnnxOpConverter):
