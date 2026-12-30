@@ -107,6 +107,8 @@ def _test_symbolic_shape(name: str, relax_op: Callable, te_func: Callable, dtype
         ("sigmoid", R.sigmoid, topi.sigmoid, "float32"),
         ("sign", R.sign, topi.sign, "float32"),
         ("sign", R.sign, topi.sign, "int32"),
+        ("sign", R.sign, topi.sign, "bool"),
+        ("sign", R.sign, topi.sign, "uint8"),
         ("sin", R.sin, topi.sin, "float32"),
         ("sinh", R.sinh, topi.sinh, "float32"),
         ("sqrt", R.sqrt, topi.sqrt, "float32"),
