@@ -15,11 +15,13 @@
 # specific language governing permissions and limitations
 # under the License.
 # ruff: noqa: E501, E731, F841
+import numpy as np
 import pytest
 
+import tvm
 import tvm_tirx
 import tvm_tirx.testing
-from tvm import relax
+from tvm import relax, te, topi
 from tvm.relax import script as R
 from tvm.relax.transform import LegalizeOps
 from tvm.s_tir import script as Ts
@@ -1943,6 +1945,367 @@ def test_scatter_nd_gpu():
 
     mod = LegalizeOps(target=tvm_tirx.target.Target(target))(Mod)
     relax.build(mod, target=target)
+
+
+def test_slice_scatter_partial():
+    # fmt: off
+    @I.ir_module
+    class Before:
+        @R.function
+        def main(
+            x: R.Tensor((10,), "float32"),
+            s: R.Tensor((3,), "float32"),
+        ) -> R.Tensor((10,), "float32"):
+            gv: R.Tensor((10,), "float32") = R.slice_scatter(
+                x, s, R.prim_value(0), R.prim_value(3), R.prim_value(1), axis=0
+            )
+            return gv
+
+    @I.ir_module
+    class Expected:
+        @R.function
+        def main(
+            x: R.Tensor((10,), dtype="float32"),
+            s: R.Tensor((3,), dtype="float32"),
+        ) -> R.Tensor((10,), dtype="float32"):
+            gv = R.call_tir(
+                Expected.slice_scatter, (x, s), ty_args=[R.Tensor((10,), dtype="float32")]
+            )
+            return gv
+
+        @Ts.function(private=True)
+        def slice_scatter(
+            x: T.Tensor((T.int64(10),), "float32"),
+            s: T.Tensor((T.int64(3),), "float32"),
+            T_slice_scatter: T.Tensor((T.int64(10),), "float32"),
+        ):
+            T.func_attr({"tirx.noalias": True})
+            for i0 in range(T.int64(10)):
+                with Ts.sblock("T_slice_scatter"):
+                    v_i0 = Ts.axis.spatial(T.int64(10), i0)
+                    Ts.reads(s[v_i0], x[v_i0])
+                    Ts.writes(T_slice_scatter[v_i0])
+                    T_slice_scatter[v_i0] = T.if_then_else(
+                        T.int64(0) <= v_i0 and v_i0 < T.int64(3), s[v_i0], x[v_i0]
+                    )
+    # fmt: on
+
+    After = LegalizeOps()(Before)
+    tvm_tirx.ir.assert_structural_equal(After, Expected)
+
+
+def test_slice_scatter_strided():
+    # fmt: off
+    @I.ir_module
+    class Before:
+        @R.function
+        def main(
+            x: R.Tensor((4, 10), "float32"),
+            s: R.Tensor((4, 3), "float32"),
+        ) -> R.Tensor((4, 10), "float32"):
+            gv: R.Tensor((4, 10), "float32") = R.slice_scatter(
+                x, s, R.prim_value(1), R.prim_value(7), R.prim_value(2), axis=1
+            )
+            return gv
+
+    @I.ir_module
+    class Expected:
+        @R.function
+        def main(
+            x: R.Tensor((4, 10), dtype="float32"),
+            s: R.Tensor((4, 3), dtype="float32"),
+        ) -> R.Tensor((4, 10), dtype="float32"):
+            gv = R.call_tir(
+                Expected.slice_scatter, (x, s), ty_args=[R.Tensor((4, 10), dtype="float32")]
+            )
+            return gv
+
+        @Ts.function(private=True)
+        def slice_scatter(
+            x: T.Tensor((T.int64(4), T.int64(10)), "float32"),
+            s: T.Tensor((T.int64(4), T.int64(3)), "float32"),
+            T_slice_scatter: T.Tensor((T.int64(4), T.int64(10)), "float32"),
+        ):
+            T.func_attr({"tirx.noalias": True})
+            for i0, i1 in T.grid(T.int64(4), T.int64(10)):
+                with Ts.sblock("T_slice_scatter"):
+                    v_i0, v_i1 = Ts.axis.remap("SS", [i0, i1])
+                    Ts.reads(s[v_i0, (v_i1 - T.int64(1)) // T.int64(2)], x[v_i0, v_i1])
+                    Ts.writes(T_slice_scatter[v_i0, v_i1])
+                    T_slice_scatter[v_i0, v_i1] = T.if_then_else(
+                        T.int64(1) <= v_i1
+                        and v_i1 < T.int64(7)
+                        and (v_i1 + T.int64(1)) % T.int64(2) == T.int64(0),
+                        s[v_i0, (v_i1 - T.int64(1)) // T.int64(2)],
+                        x[v_i0, v_i1],
+                    )
+    # fmt: on
+
+    After = LegalizeOps()(Before)
+    tvm_tirx.ir.assert_structural_equal(After, Expected)
+
+
+def test_slice_scatter_empty():
+    # fmt: off
+    @I.ir_module
+    class Before:
+        @R.function
+        def main(
+            x: R.Tensor((10,), "float32"),
+            s: R.Tensor((0,), "float32"),
+        ) -> R.Tensor((10,), "float32"):
+            gv: R.Tensor((10,), "float32") = R.slice_scatter(
+                x, s, R.prim_value(3), R.prim_value(3), R.prim_value(1), axis=0
+            )
+            return gv
+
+    @I.ir_module
+    class Expected:
+        @R.function
+        def main(
+            x: R.Tensor((10,), dtype="float32"),
+            s: R.Tensor((0,), dtype="float32"),
+        ) -> R.Tensor((10,), dtype="float32"):
+            gv = R.call_tir(
+                Expected.slice_scatter, (x, s), ty_args=[R.Tensor((10,), dtype="float32")]
+            )
+            return gv
+
+        @Ts.function(private=True)
+        def slice_scatter(
+            x: T.Tensor((T.int64(10),), "float32"),
+            s: T.Tensor((T.int64(0),), "float32"),
+            compute: T.Tensor((T.int64(10),), "float32"),
+        ):
+            T.func_attr({"tirx.noalias": True})
+            for i0 in range(T.int64(10)):
+                with Ts.sblock("compute"):
+                    v_i0 = Ts.axis.spatial(T.int64(10), i0)
+                    Ts.reads(x[v_i0])
+                    Ts.writes(compute[v_i0])
+                    compute[v_i0] = x[v_i0]
+    # fmt: on
+
+    After = LegalizeOps()(Before)
+    tvm_tirx.ir.assert_structural_equal(After, Expected)
+
+
+def test_slice_scatter_full():
+    # fmt: off
+    @I.ir_module
+    class Before:
+        @R.function
+        def main(
+            x: R.Tensor((10,), "float32"),
+            s: R.Tensor((10,), "float32"),
+        ) -> R.Tensor((10,), "float32"):
+            gv: R.Tensor((10,), "float32") = R.slice_scatter(
+                x, s, R.prim_value(0), R.prim_value(10), R.prim_value(1), axis=0
+            )
+            return gv
+
+    @I.ir_module
+    class Expected:
+        @R.function
+        def main(
+            x: R.Tensor((10,), dtype="float32"),
+            s: R.Tensor((10,), dtype="float32"),
+        ) -> R.Tensor((10,), dtype="float32"):
+            gv = R.call_tir(
+                Expected.slice_scatter, (x, s), ty_args=[R.Tensor((10,), dtype="float32")]
+            )
+            return gv
+
+        @Ts.function(private=True)
+        def slice_scatter(
+            x: T.Tensor((T.int64(10),), "float32"),
+            s: T.Tensor((T.int64(10),), "float32"),
+            compute: T.Tensor((T.int64(10),), "float32"),
+        ):
+            T.func_attr({"tirx.noalias": True})
+            for i0 in range(T.int64(10)):
+                with Ts.sblock("compute"):
+                    v_i0 = Ts.axis.spatial(T.int64(10), i0)
+                    Ts.reads(s[v_i0])
+                    Ts.writes(compute[v_i0])
+                    compute[v_i0] = s[v_i0]
+    # fmt: on
+
+    After = LegalizeOps()(Before)
+    tvm_tirx.ir.assert_structural_equal(After, Expected)
+
+
+def test_slice_scatter_symbolic():
+    n = tvm_tirx.tirx.Var("n", "int64")
+    start = tvm_tirx.tirx.Var("start", "int64")
+    end = tvm_tirx.tirx.Var("end", "int64")
+    step = tvm_tirx.tirx.Var("step", "int64")
+    src_len = tvm_tirx.tirx.floordiv(end - start + step - 1, step)
+
+    x = relax.Var("x", relax.TensorType((3, n), "float32"))
+    s = relax.Var("s", relax.TensorType((3, src_len), "float32"))
+    bb = relax.BlockBuilder()
+    with bb.function("main", [x, s, start, end, step]):
+        out = bb.emit(relax.op.slice_scatter(x, s, start, end, step, axis=1))
+        bb.emit_func_output(out)
+
+    After = LegalizeOps()(bb.get())
+    tir_funcs = [v for _, v in After.functions.items() if isinstance(v, tvm_tirx.tirx.Function)]
+    assert len(tir_funcs) == 1
+
+    vm = relax.VirtualMachine(tvm.compile(After, target="llvm"), tvm_tirx.cpu(0))
+    rng = np.random.default_rng(7)
+    for n_val, start_val, end_val, step_val in [
+        (10, 0, 3, 1),
+        (10, 1, 7, 2),
+        (10, 0, 10, 2),
+        (10, 0, 10, 1),
+        (10, 4, 4, 1),
+        (10, 2, 5, 4),
+        (0, 0, 0, 1),
+    ]:
+        s_len = (end_val - start_val + step_val - 1) // step_val if end_val > start_val else 0
+        x_np = rng.standard_normal((3, n_val)).astype("float32")
+        s_np = rng.standard_normal((3, s_len)).astype("float32")
+        res = vm["main"](
+            tvm_tirx.runtime.tensor(x_np),
+            tvm_tirx.runtime.tensor(s_np),
+            start_val,
+            end_val,
+            step_val,
+        ).numpy()
+        expected = x_np.copy()
+        expected[:, start_val:end_val:step_val] = s_np
+        np.testing.assert_array_equal(res, expected)
+
+
+def test_slice_scatter_execution():
+    # Direct TOPI return-type consistency across full, partial, strided, and empty slices.
+    a_te = te.placeholder((10,), dtype="float32", name="a")
+    assert isinstance(
+        topi.slice_scatter(a_te, te.placeholder((10,), dtype="float32"), 0, 10, 1, 0), te.Tensor
+    )
+    assert isinstance(
+        topi.slice_scatter(a_te, te.placeholder((3,), dtype="float32"), 0, 3, 1, 0), te.Tensor
+    )
+    assert isinstance(
+        topi.slice_scatter(a_te, te.placeholder((5,), dtype="float32"), 0, 10, 2, 0), te.Tensor
+    )
+    assert isinstance(
+        topi.slice_scatter(a_te, te.placeholder((0,), dtype="float32"), 3, 3, 1, 0), te.Tensor
+    )
+
+    # Large partial slice regression for out-of-bounds read past src (#21381).
+    x_big = relax.Var("x", relax.TensorType((8_000_000,), "float32"))
+    s_big = relax.Var("s", relax.TensorType((65536,), "float32"))
+    bb = relax.BlockBuilder()
+    with bb.function("main", [x_big, s_big]):
+        out = bb.emit(relax.op.slice_scatter(x_big, s_big, 0, 65536, 1, 0))
+        bb.emit_func_output(out)
+    vm_big = relax.VirtualMachine(tvm.compile(bb.get(), target="llvm"), tvm_tirx.cpu(0))
+    res_big = vm_big["main"](
+        tvm_tirx.runtime.tensor(np.zeros(8_000_000, dtype="float32")),
+        tvm_tirx.runtime.tensor(np.ones(65536, dtype="float32")),
+    ).numpy()
+    assert float(res_big[:65536].sum()) == 65536.0
+    assert float(res_big[65536:].sum()) == 0.0
+
+    # End-to-end numerical parity across partial, strided, empty, full, multi-dim, and negative axes.
+    rng = np.random.default_rng(42)
+    cases = [
+        ((10,), 0, 3, 1, 0, "float32"),
+        ((10,), 4, 9, 1, 0, "float32"),
+        ((10,), 0, 10, 1, 0, "float32"),
+        ((10,), 0, 10, 2, 0, "float32"),
+        ((10,), 1, 7, 2, 0, "float32"),
+        ((10,), 1, 6, 2, 0, "float32"),
+        ((10,), 2, 4, 5, 0, "float32"),
+        ((10,), 3, 3, 1, 0, "float32"),
+        ((10,), 0, 0, 1, 0, "float32"),
+        ((10,), 10, 10, 2, 0, "float32"),
+        ((0,), 0, 0, 1, 0, "float32"),
+        ((3, 8, 5), 1, 6, 2, 1, "float32"),
+        ((3, 8, 5), 2, 5, 1, -1, "float32"),
+        ((3, 8, 5), 0, 2, 1, -3, "float32"),
+        ((2, 4, 6, 3), 1, 5, 3, 2, "int64"),
+        ((2, 4, 6, 3), 2, 2, 1, -2, "float16"),
+        ((4, 0, 6), 1, 5, 2, 2, "float32"),
+    ]
+    for x_shape, start, end, step, axis, dtype in cases:
+        norm_axis = axis if axis >= 0 else axis + len(x_shape)
+        s_dim = (end - start + step - 1) // step if end > start else 0
+        s_shape = list(x_shape)
+        s_shape[norm_axis] = s_dim
+        s_shape = tuple(s_shape)
+
+        x_var = relax.Var("x", relax.TensorType(x_shape, dtype))
+        s_var = relax.Var("s", relax.TensorType(s_shape, dtype))
+        bb = relax.BlockBuilder()
+        with bb.function("main", [x_var, s_var]):
+            out = bb.emit(relax.op.slice_scatter(x_var, s_var, start, end, step, axis))
+            bb.emit_func_output(out)
+        vm = relax.VirtualMachine(tvm.compile(bb.get(), target="llvm"), tvm_tirx.cpu(0))
+
+        if dtype.startswith("int"):
+            x_np = rng.integers(-50, 50, size=x_shape, dtype=dtype)
+            s_np = rng.integers(-50, 50, size=s_shape, dtype=dtype)
+        else:
+            x_np = rng.standard_normal(size=x_shape).astype(dtype)
+            s_np = rng.standard_normal(size=s_shape).astype(dtype)
+
+        res = vm["main"](
+            tvm_tirx.runtime.tensor(x_np),
+            tvm_tirx.runtime.tensor(s_np),
+        ).numpy()
+        expected = x_np.copy()
+        slc = [slice(None)] * len(x_shape)
+        slc[norm_axis] = slice(start, end, step)
+        expected[tuple(slc)] = s_np
+        np.testing.assert_array_equal(res, expected)
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not device_enabled("cuda"), reason="cuda not enabled")
+def test_slice_scatter_gpu():
+    dev = tvm_tirx.cuda(0)
+    target = tvm_tirx.target.Target.from_device(dev)
+    rng = np.random.default_rng(123)
+
+    for x_shape, start, end, step, axis in [
+        ((65536,), 0, 1024, 1, 0),
+        ((10,), 0, 10, 2, 0),
+        ((4, 10), 1, 7, 2, 1),
+        ((3, 8, 5), 2, 5, 1, -1),
+        ((10,), 3, 3, 1, 0),
+        ((10,), 0, 10, 1, 0),
+    ]:
+        norm_axis = axis if axis >= 0 else axis + len(x_shape)
+        s_dim = (end - start + step - 1) // step if end > start else 0
+        s_shape = list(x_shape)
+        s_shape[norm_axis] = s_dim
+        s_shape = tuple(s_shape)
+
+        x_var = relax.Var("x", relax.TensorType(x_shape, "float32"))
+        s_var = relax.Var("s", relax.TensorType(s_shape, "float32"))
+        bb = relax.BlockBuilder()
+        with bb.function("main", [x_var, s_var]):
+            out = bb.emit(relax.op.slice_scatter(x_var, s_var, start, end, step, axis))
+            bb.emit_func_output(out)
+        vm = relax.VirtualMachine(tvm.compile(bb.get(), target=target), dev)
+
+        x_np = rng.standard_normal(size=x_shape).astype("float32")
+        s_np = rng.standard_normal(size=s_shape).astype("float32")
+        res = vm["main"](
+            tvm_tirx.runtime.tensor(x_np, dev),
+            tvm_tirx.runtime.tensor(s_np, dev),
+        ).numpy()
+        dev.sync()
+
+        expected = x_np.copy()
+        slc = [slice(None)] * len(x_shape)
+        slc[norm_axis] = slice(start, end, step)
+        expected[tuple(slc)] = s_np
+        np.testing.assert_array_equal(res, expected)
 
 
 if __name__ == "__main__":
