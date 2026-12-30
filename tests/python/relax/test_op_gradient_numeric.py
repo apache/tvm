@@ -546,6 +546,21 @@ def test_take():
     )
 
 
+@pytest.mark.parametrize("axis", [-1, -2, -3])
+@pytest.mark.skipif(not device_enabled("llvm"), reason="llvm not enabled")
+def test_take_negative_axis(axis):
+    target = "llvm"
+    data_numpy = np.random.uniform(0, 16, size=(2, 3, 4)).astype(np.float32)
+    indices = np.array([1, 0])
+    relax_check_gradients(
+        relax.op.take,
+        [data_numpy, indices],
+        target,
+        axis=axis,
+        ignore_grads=[1],
+    )
+
+
 @pytest.mark.skipif(not device_enabled("llvm"), reason="llvm not enabled")
 def test_take_no_axis():
     target = "llvm"

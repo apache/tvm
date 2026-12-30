@@ -162,6 +162,8 @@ def _grad_take_backward(bb: BlockBuilder, call: Call) -> Expr:
     axis = call.attrs.axis
     if axis is not None:
         axis = int(axis)
+        if axis < 0:
+            axis += call.args[1].ty.ndim
 
     def te_take_backward(output_grad, x, indices):
         def gen_ir(output_grad_ptr, x_ptr, indices_ptr, out_ptr):
