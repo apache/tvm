@@ -158,6 +158,11 @@ Expr TensorToShape(const Call& call_node, const BlockBuilder& builder) {
   Expr expr = call_node->args[0];
   const ShapeTypeObj* ty = GetTypeAs<ShapeTypeObj>(call_node);
   TVM_FFI_ICHECK(ty);
+  if (ty->IsUnknownNdim()) {
+    // Leave the conversion to LowerRuntimeBuiltin when the number of dimensions is unknown.
+    return call_node;
+  }
+
   // call builtin function that converts tensor to shape tuple
   // TODO(@sunggg): Register operator for "vm.builtin.tensor_to_shape"
   static const Op call_pure_packed_op = Op::Get("relax.call_pure_packed");
