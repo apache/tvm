@@ -2178,6 +2178,7 @@ class Schedule(tvm_ffi.Object):
         complete block or reduction block
 
         4) All the producers of the block are under the given loop
+        5) No consumer of the block lies outside the given loop and executes before it
 
         Parameters
         ----------
