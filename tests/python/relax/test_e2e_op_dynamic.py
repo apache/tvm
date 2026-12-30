@@ -49,6 +49,7 @@ def build(mod):
         ([-2, 0, 0, 0], [8, 9, 10, 10], [1, 1, 1, 1]),
         ([-58, 0, 0, 0], [8, 9, 10, 10], [1, 1, 1, 1]),
         ([-1, 0, 0, 0], [-9, 9, 10, 10], [-1, 1, 1, 1]),
+        ([6, 0, 0, 0], [2, 9, 10, 10], [2, 1, 1, 1]),
     ],
 )
 def test_dynamic_strided_slice(begin, end, strides):
@@ -71,6 +72,7 @@ def test_dynamic_strided_slice(begin, end, strides):
     # Reference implementation
     out_npy = tvm.topi.testing.strided_slice_python(x_np, begin, end, strides)
     out_nd = vm["main"](data_nd, begin_nd, end_nd, strides_nd)
+    assert tuple(out_nd.shape) == out_npy.shape
     tvm_tirx.testing.assert_allclose(out_nd.numpy(), out_npy)
 
 
@@ -83,6 +85,7 @@ def test_dynamic_strided_slice(begin, end, strides):
         ([-2, 0, 0, 0], [8, 9, 10, 10], [1, 1, 1, 1]),
         ([-58, 0, 0, 0], [8, 9, 10, 10], [1, 1, 1, 1]),
         ([-1, 0, 0, 0], [-9, 9, 10, 10], [-1, 1, 1, 1]),
+        ([0, 1, 0, 0], [8, 7, 10, 10], [1, -2, 1, 1]),
     ],
 )
 def test_dynamic_strided_slice_symbolic(begin, end, strides):
@@ -108,6 +111,7 @@ def test_dynamic_strided_slice_symbolic(begin, end, strides):
     # Reference implementation
     out_npy = tvm.topi.testing.strided_slice_python(x_np, begin, end, strides)
     out_nd = vm["main"](data_nd, begin_nd, end_nd, strides_nd)
+    assert tuple(out_nd.shape) == out_npy.shape
     tvm_tirx.testing.assert_allclose(out_nd.numpy(), out_npy)
 
 

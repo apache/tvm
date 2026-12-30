@@ -103,7 +103,9 @@ def _dynamic_strided_slice(bb: BlockBuilder, call: Call) -> Expr:
                 end_pos = canonicalize_index(end, length, False)
                 len1 = tirx.ceildiv(begin_neg - end_neg, -strides)
                 len2 = tirx.ceildiv(end_pos - begin_pos, strides)
-                return tirx.Select(strides < 0, len1, len2)
+                # Opposite-direction bounds produce an empty slice.
+                size = tirx.Select(strides < 0, len1, len2)
+                return tirx.Max(size, tirx.const(0, "int64"))
 
             length = tirx.const(-1, "int64")
             for idx in range(data.ndim):

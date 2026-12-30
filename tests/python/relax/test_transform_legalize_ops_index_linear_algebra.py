@@ -572,7 +572,7 @@ def test_dynamic_strided_slice():
                         rxplaceholder_3[v_i], rxplaceholder_1[v_i], rxplaceholder_2[v_i]
                     )
                     Ts.writes(T_shape_func_strided_slice_dynamic[v_i])
-                    T_shape_func_strided_slice_dynamic[v_i] = T.Select(
+                    T_shape_func_strided_slice_dynamic[v_i] = T.max(T.Select(
                         rxplaceholder_3[v_i] < T.int64(0),
                         (
                             T.min(
@@ -754,7 +754,7 @@ def test_dynamic_strided_slice():
                             - T.int64(1)
                         )
                         // rxplaceholder_3[v_i],
-                    )
+                    ), T.int64(0))
 
         @R.function
         def main(
@@ -877,7 +877,7 @@ def test_dynamic_strided_slice_symbolic():
                     v_i = Ts.axis.spatial(T.int64(2), i_index)
                     Ts.reads(rxplaceholder_2[v_i], rxplaceholder[v_i], rxplaceholder_1[v_i])
                     Ts.writes(T_shape_func_strided_slice_dynamic[v_i])
-                    T_shape_func_strided_slice_dynamic[v_i] = T.Select(
+                    T_shape_func_strided_slice_dynamic[v_i] = T.max(T.Select(
                         rxplaceholder_2[v_i] < T.int64(0),
                         (
                             T.min(
@@ -979,7 +979,7 @@ def test_dynamic_strided_slice_symbolic():
                             - T.int64(1)
                         )
                         // rxplaceholder_2[v_i],
-                    )
+                    ), T.int64(0))
 
         @R.function
         def main(
