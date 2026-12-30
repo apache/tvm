@@ -142,39 +142,46 @@ def _serving(sock, addr, opts, load_library):
     os.chdir(work_path.path)  # Avoiding file name conflict between sessions.
     logger.info(f"start serving at {work_path.path}")
 
-    server_proc = multiprocessing.Process(target=_serve_loop, args=(sock, load_library, work_path))
-    server_proc.start()
-    server_proc.join(opts.get("timeout", None))  # Wait until finish or timeout.
-
-    if server_proc.is_alive():
-        logger.info("timeout in RPC session, kill..")
-        _ffi_api.ReturnException(
-            sock.fileno(),
-            f"RPCSessionTimeoutError: Your {opts['timeout']}s session has expired, "
-            f'try to increase the "session_timeout" value.',
+    try:
+        server_proc = multiprocessing.Process(
+            target=_serve_loop, args=(sock, load_library, work_path)
         )
+        server_proc.start()
+        server_proc.join(opts.get("timeout", None))  # Wait until finish or timeout.
 
-        try:
-            import psutil  # pylint: disable=import-outside-toplevel
+        if server_proc.is_alive():
+            logger.info("timeout in RPC session, kill..")
+            _ffi_api.ReturnException(
+                sock.fileno(),
+                f"RPCSessionTimeoutError: Your {opts['timeout']}s session has expired, "
+                f'try to increase the "session_timeout" value.',
+            )
 
-            # Terminate worker children firstly.
-            for child in psutil.Process(server_proc.pid).children(recursive=True):
-                child.terminate()
-        except ImportError:
-            # Don't dependent `psutil` hardly, because it isn't a pure Python
-            # package and maybe hard to be installed on some platforms.
-            pass
-        server_proc.terminate()
-    elif server_proc.exitcode != 0:
-        raise RuntimeError(
-            f"Child process {server_proc.pid} exited unsuccessfully "
-            f"with error code {server_proc.exitcode}"
-        )
+            try:
+                import psutil  # pylint: disable=import-outside-toplevel
 
-    logger.info(f"finish serving {addr}")
-    os.chdir(old_cwd)
-    work_path.remove()
-    sock.close()
+                # Terminate worker children firstly.
+                for child in psutil.Process(server_proc.pid).children(recursive=True):
+                    child.terminate()
+            except ImportError:
+                # Don't dependent `psutil` hardly, because it isn't a pure Python
+                # package and maybe hard to be installed on some platforms.
+                pass
+            server_proc.terminate()
+            server_proc.join()  # Reap the terminated worker.
+        elif server_proc.exitcode != 0:
+            raise RuntimeError(
+                f"Child process {server_proc.pid} exited unsuccessfully "
+                f"with error code {server_proc.exitcode}"
+            )
+
+        logger.info(f"finish serving {addr}")
+    finally:
+        # Always restore the working directory and release the session resources,
+        # also when the worker process fails.
+        os.chdir(old_cwd)
+        work_path.remove()
+        sock.close()
 
 
 def _listen_loop(sock, port, rpc_key, tracker_addr, load_library, custom_addr):
