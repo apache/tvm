@@ -5926,6 +5926,39 @@ class HardSwish(OnnxOpConverter):
         )
 
 
+class SwiGLU(OnnxOpConverter):
+    """Converts an onnx SwiGLU node into an equivalent Relax expression.
+
+    swiglu(a, b) = a * sigmoid(alpha * a) * b
+    """
+
+    @classmethod
+    def _impl_v28(cls, bb, inputs, attr, params):
+        a, b = inputs[0], inputs[1]
+        a_shape, b_shape = a.ty.shape, b.ty.shape
+        # ONNX does not broadcast A and B, but relax.op.multiply would.
+        if a_shape is not None and b_shape is not None:
+            if len(a_shape) != len(b_shape) or any(
+                isinstance(x, tvm_tirx.ir.IntImm)
+                and isinstance(y, tvm_tirx.ir.IntImm)
+                and x.value != y.value
+                for x, y in zip(a_shape, b_shape)
+            ):
+                raise ValueError(
+                    f"SwiGLU requires A and B to have identical shapes, got {a_shape} and {b_shape}."
+                )
+        dtype = a.ty.dtype
+        # The exp inside sigmoid overflows float16, so compute in float32.
+        compute_dtype = "float32" if dtype in ("float16", "bfloat16") else dtype
+        if compute_dtype != dtype:
+            a = bb.emit(relax.op.astype(a, compute_dtype))
+            b = bb.emit(relax.op.astype(b, compute_dtype))
+        alpha = relax.const(attr.get("alpha", 1.0), compute_dtype)
+        gate = relax.op.multiply(a, relax.op.sigmoid(relax.op.multiply(alpha, a)))
+        result = relax.op.multiply(gate, b)
+        return relax.op.astype(result, dtype) if compute_dtype != dtype else result
+
+
 class Sign(OnnxOpConverter):
     """Converts an onnx Sign node into an equivalent Relax expression."""
 
@@ -6943,6 +6976,7 @@ def _get_convert_map():
         "BiasGelu": BiasGelu,
         "HardSigmoid": HardSigmoid,
         "HardSwish": HardSwish,
+        "SwiGLU": SwiGLU,
         "Sign": Sign,
         "Softplus": Softplus,
         "Softsign": Softsign,
