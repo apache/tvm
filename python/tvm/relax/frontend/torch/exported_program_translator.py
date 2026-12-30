@@ -23,7 +23,7 @@
 import contextlib
 from collections import ChainMap, OrderedDict
 from collections.abc import Callable
-from functools import partial
+from functools import cache, partial
 
 import tvm_ffi
 
@@ -37,6 +37,7 @@ except ImportError as err:
 
 import tvm_tirx
 from tvm import relax
+from tvm_tirx.ir.unique_name_supply import UniqueNameSupply
 
 from .base_fx_graph_translator import BaseFXGraphImporter
 
@@ -2100,27 +2101,24 @@ class ExportedProgramImporter(BaseFXGraphImporter):
         }
 
     def _process_derived_symbol(
-        self, symbol, torch_symbol_to_relax_var: dict[str, tvm_tirx.tirx.Var]
+        self, symbol, get_shape_var: Callable[[str], tvm_tirx.tirx.Var]
     ) -> tuple[str, tvm_tirx.tirx.Expr | None]:
         """Process a sympy symbol to generate a descriptive name and TIR expression."""
         import sympy
 
-        if isinstance(symbol, sympy.Symbol):
-            return str(symbol), None
+        # Dim.AUTO may leave a SymInt whose expression has folded to a constant.
+        if isinstance(symbol, sympy.Expr) and symbol.is_number and symbol.is_integer:
+            return str(symbol), tvm_tirx.ir.IntImm("int64", int(symbol))
 
         if not isinstance(symbol, sympy.Add | sympy.Mul):
             return str(symbol), None
 
         tir_expr = None
         for arg in symbol.args:
-            if isinstance(arg, sympy.Integer):
-                term = tvm_tirx.ir.IntImm("int64", int(arg))
-            elif isinstance(arg, sympy.Symbol):
-                term = torch_symbol_to_relax_var.setdefault(
-                    str(arg), tvm_tirx.tirx.Var(str(arg), "int64")
-                )
+            if isinstance(arg, sympy.Symbol):
+                term = get_shape_var(str(arg))
             else:
-                _, term = self._process_derived_symbol(arg, torch_symbol_to_relax_var)
+                _, term = self._process_derived_symbol(arg, get_shape_var)
 
             if term is None:
                 return str(symbol), None
@@ -2150,8 +2148,14 @@ class ExportedProgramImporter(BaseFXGraphImporter):
         """Create relax input vars."""
         parameters_buffers_constants = OrderedDict()
         user_inputs = OrderedDict()
-        torch_symbol_to_relax_var: dict[str, tvm_tirx.tirx.Var] = {}
         range_constraints = {}
+        name_supply = UniqueNameSupply()
+
+        @cache
+        def get_shape_var(name: str):
+            # CUDA emits shape variable names directly in kernel parameter lists.
+            hint = name if name.isascii() and name.isidentifier() else "dim"
+            return tvm_tirx.tirx.Var(name_supply.fresh_name(hint), "int64")
 
         if hasattr(exported_program, "range_constraints"):
             import math
@@ -2166,10 +2170,10 @@ class ExportedProgramImporter(BaseFXGraphImporter):
                         )
 
                         symbol_name, derived_expr = self._process_derived_symbol(
-                            symbol, torch_symbol_to_relax_var
+                            symbol, get_shape_var
                         )
                         if derived_expr is None:
-                            range_constraints[symbol_name] = (lower, upper)
+                            range_constraints[get_shape_var(symbol_name).name] = (lower, upper)
 
                     except (OverflowError, AttributeError, TypeError):
                         continue
@@ -2205,15 +2209,11 @@ class ExportedProgramImporter(BaseFXGraphImporter):
                 if isinstance(s, torch.SymInt):
                     sympy_node = s.node.expr if hasattr(s.node, "expr") else s.node
                     symbol_name, derived_expr = self._process_derived_symbol(
-                        sympy_node, torch_symbol_to_relax_var
+                        sympy_node, get_shape_var
                     )
-                    if derived_expr is not None:
-                        relax_shape.append(derived_expr)
-                    else:
-                        shape_var = torch_symbol_to_relax_var.setdefault(
-                            symbol_name, tvm_tirx.tirx.Var(symbol_name, "int64")
-                        )
-                        relax_shape.append(shape_var)
+                    relax_shape.append(
+                        derived_expr if derived_expr is not None else get_shape_var(symbol_name)
+                    )
                 else:
                     relax_shape.append(s)
             dtype = self._convert_data_type(torch_dtype)

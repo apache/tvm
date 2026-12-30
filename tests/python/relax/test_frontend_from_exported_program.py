@@ -5634,6 +5634,74 @@ def test_slice_with_symbolic_end():
     verify_model(SliceStaticModel(), example_args_static, {}, ExpectedStatic)
 
 
+@pytest.mark.parametrize("target", ["llvm", pytest.param("cuda", marks=pytest.mark.gpu)])
+def test_constant_folded_symint(target):
+    if not device_enabled(target):
+        pytest.skip(f"{target} not enabled")
+
+    class Reshape(Module):
+        def forward(self, x):
+            return x.reshape(5, 1)
+
+    model = Reshape()
+    x = torch.arange(5, dtype=torch.float32)
+    # The literal reshape pins the AUTO dimension, but export can still return a SymInt.
+    ep = export(model, (x,), dynamic_shapes=({0: torch.export.Dim.AUTO},), strict=False)
+    mod = from_exported_program(ep)
+    (extent,) = mod["main"].params[0].ty.shape.values
+    tvm_tirx.ir.assert_structural_equal(extent, tvm_tirx.ir.IntImm("int64", 5))
+
+    def run_and_check():
+        dev = tvm_tirx.device_from_target(target)
+        vm = relax.VirtualMachine(tvm.compile(mod, target=target), dev)
+        result = vm["main"](tvm_tirx.runtime.tensor(x.numpy(), dev))[0]
+        np.testing.assert_array_equal(result.numpy(), model(x).numpy())
+
+    if target == "cuda":
+        tvm_tirx.testing.run_with_gpu_lock(run_and_check)
+    else:
+        run_and_check()
+
+
+def test_shared_folded_symint_without_decomposition():
+    class AddReshape(Module):
+        def forward(self, x, y):
+            return (x + y).reshape(5, x.shape[1])
+
+    x = torch.arange(20, dtype=torch.float32).reshape(5, 4)
+    shape = {0: torch.export.Dim.AUTO, 1: torch.export.Dim.AUTO}
+    ep = export(AddReshape(), (x, x + 1), dynamic_shapes=(shape, shape), strict=False)
+    mod = from_exported_program(ep, run_ep_decomposition=False)
+
+    x_shape, y_shape = (param.ty.shape.values for param in mod["main"].params)
+    for extent in (x_shape[0], y_shape[0]):
+        tvm_tirx.ir.assert_structural_equal(extent, tvm_tirx.ir.IntImm("int64", 5))
+    assert tvm_tirx.ir.is_prim_var(x_shape[1])
+    assert x_shape[1].same_as(y_shape[1])
+
+
+def test_non_identifier_derived_shape_names():
+    class Squares(Module):
+        def forward(self, x, y, z):
+            m, n = x.shape
+            return y.reshape(m, m), z.reshape(n, n)
+
+    # Export can express the input lengths as powers such as s0**2 and s1**2.
+    auto = torch.export.Dim.AUTO
+    ep = export(
+        Squares(),
+        (torch.zeros(3, 4), torch.zeros(9), torch.zeros(16)),
+        dynamic_shapes=({0: auto, 1: auto}, {0: auto}, {0: auto}),
+        strict=False,
+    )
+    main = from_exported_program(ep)["main"]
+    names = [param.ty.shape.values[0].name for param in main.params[1:]]
+    assert names[0] != names[1]
+    for name in names:
+        assert name.isascii() and name.isidentifier()
+        assert name in main.attrs["tir_var_lower_bound"]
+
+
 def test_derived_input_dimension_without_exported_program_decomposition():
     class IdentityPair(torch.nn.Module):
         def forward(self, x, y):
