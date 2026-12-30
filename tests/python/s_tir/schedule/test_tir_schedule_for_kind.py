@@ -573,6 +573,43 @@ def test_bind2():
     verify_trace_roundtrip(s, mod=element_wise_compute_at_split)
 
 
+def test_bind_rejects_inplace_dependences():
+    @Ts.function(private=True)
+    def shifted(A: T.Tensor((129,), "float32")):
+        for i in range(128):
+            with Ts.sblock("update"):
+                vi = Ts.axis.spatial(128, i)
+                A[vi] = A[vi + 1] + T.float32(1)
+
+    @Ts.function(private=True)
+    def repeated(A: T.Tensor((64,), "float32")):
+        for i, j in T.grid(64, 2):
+            with Ts.sblock("update"):
+                vi, _vj = Ts.axis.remap("SS", [i, j])
+                A[vi] = A[vi] + T.float32(1)
+
+    @Ts.function(private=True)
+    def constant(A: T.Tensor((1,), "float32")):
+        for i in range(128):
+            with Ts.sblock("update"):
+                _vi = Ts.axis.spatial(128, i)
+                A[0] = A[0] + T.float32(1)
+
+    @Ts.function(private=True)
+    def lossy_cast(A: T.Tensor((128,), "float32")):
+        for i in range(T.int64(128)):
+            with Ts.sblock("update"):
+                # All indices become zero when narrowed to int32.
+                vi = Ts.axis.spatial(128, T.Cast("int32", i * T.int64(1 << 32)))
+                A[vi] = A[vi] + T.float32(1)
+
+    for func in (shifted, repeated, constant, lossy_cast):
+        sch = tvm.s_tir.Schedule(func, debug_mask="all")
+        loop = sch.get_loops(sch.get_sblock("update"))[-1]
+        with pytest.raises(tvm.s_tir.ScheduleError, match="compact dataflow"):
+            sch.bind(loop, "threadIdx.x")
+
+
 def test_bind_cross_thread_reduction():
     s = tvm.s_tir.Schedule(rowsum, debug_mask="all")
     _, k = s.get_loops(s.get_sblock("B"))

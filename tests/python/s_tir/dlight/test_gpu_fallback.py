@@ -267,6 +267,27 @@ def test_gpu_fallback_ignores_non_gpu_functions():
     assert_structural_equal(mod, After)
 
 
+@pytest.mark.parametrize(("m", "n"), [(1, 1), (3, 7), (5, 205), (T.dynamic("m", "int64"), 3)])
+def test_fallback_pointwise_inplace(m, n):
+    """Cover unit, partial, multi-block, and mixed-width symbolic loop nests."""
+
+    @Ts.function(private=True)
+    def update(A: T.Tensor((m, n), "float32"), B: T.Tensor((n,), "float32")):
+        for i, j in T.grid(m, n):
+            with Ts.sblock("update"):
+                vi, vj = Ts.axis.remap("SS", [i, j])
+                A[vi, vj] = B[vj] - A[vi, vj]
+
+    sch = dl.gpu.Fallback().apply(update, Target("nvidia/geforce-rtx-3090-ti"), False)
+    block = sch.get_sblock("update")
+    loops = sch.get_loops(block)
+    assert [sch.get(loop).annotations["thread_binding"] for loop in loops] == [
+        "blockIdx.x",
+        "threadIdx.x",
+    ]
+    s_tir.analysis.check_well_formed(sch.mod["main"])
+
+
 def test_schedule_error_propagates_from_rule():
     # ScheduleError indicates a broken rule and must propagate.
     @I.ir_module
