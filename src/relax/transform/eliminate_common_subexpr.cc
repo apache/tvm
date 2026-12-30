@@ -36,6 +36,8 @@
 #include <tvm/relax/utils.h>
 #include <tvm/runtime/logging.h>
 
+#include <unordered_set>
+
 namespace tvm {
 namespace relax {
 namespace {
@@ -92,7 +94,8 @@ namespace {
 
 class CommonSubexprEliminator : public ExprMutator {
  public:
-  explicit CommonSubexprEliminator(bool call_only = false) : call_only_(call_only) {}
+  CommonSubexprEliminator(bool call_only, const std::unordered_set<const VarObj*>& killed_vars)
+      : call_only_(call_only), killed_vars_(killed_vars) {}
 
   BindingBlock VisitBindingBlock_(const DataflowBlockObj* block) override {
     auto cache_vars = var_remap_;
@@ -125,7 +128,9 @@ class CommonSubexprEliminator : public ExprMutator {
 
     ReplacementKey lookup_key(output_binding);
 
-    if (call_only_ && !bound_value->IsInstance<tvm::CallObj>()) {
+    if (killed_vars_.count(binding->var.get())) {
+      VLOG(1) << "Preserve the explicit lifetime of " << binding->var;
+    } else if (call_only_ && !bound_value->IsInstance<tvm::CallObj>()) {
       VLOG(1) << "Since call_only_ is true, it is forbidden to de-duplicate " << bound_value;
 
     } else if (ContainsImpureCall(bound_value)) {
@@ -188,7 +193,7 @@ class CommonSubexprEliminator : public ExprMutator {
   }
 
   Expr VisitWithCleanScope(Expr expr) {
-    CommonSubexprEliminator clean_mutator(call_only_);
+    CommonSubexprEliminator clean_mutator(call_only_, killed_vars_);
     return clean_mutator.VisitExpr(expr);
   }
 
@@ -206,13 +211,29 @@ class CommonSubexprEliminator : public ExprMutator {
   }
 
   bool call_only_{false};
+  const std::unordered_set<const VarObj*>& killed_vars_;
   std::unordered_map<ReplacementKey, std::vector<Var>> expr_replacements_;
 };
 
 }  // namespace
 
 Expr EliminateCommonSubexpr(const Expr& expr, bool call_only) {
-  CommonSubexprEliminator mutator(call_only);
+  // A killed variable cannot replace a later value or be replaced by a live
+  // value, since the latter would redirect the kill to the live variable.
+  static const Op kill_tensor = Op::Get("relax.memory.kill_tensor");
+  static const Op kill_storage = Op::Get("relax.memory.kill_storage");
+  static const Op kill_object = Op::Get("relax.vm.kill_object");
+  std::unordered_set<const VarObj*> killed_vars;
+  PostOrderVisit(expr, [&](const Expr& e) {
+    const auto* call = e.as<CallObj>();
+    if (call && (call->op.same_as(kill_tensor) || call->op.same_as(kill_storage) ||
+                 call->op.same_as(kill_object))) {
+      if (const auto* var = call->args[0].as<VarObj>()) {
+        killed_vars.insert(var);
+      }
+    }
+  });
+  CommonSubexprEliminator mutator(call_only, killed_vars);
   return mutator(expr);
 }
 

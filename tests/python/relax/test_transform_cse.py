@@ -633,6 +633,25 @@ def test_keep_duplicate_after_branch():
     verify(Before, Expected)
 
 
+def test_keep_explicitly_killed_tensors():
+    @I.ir_module
+    class Before:
+        @R.function(pure=False)
+        def foo(x: R.Tensor((4,), "float32")):
+            a = R.add(x, x)
+            b = R.negative(a)
+            _ = R.memory.kill_tensor(a)
+            # Reusing a here would read a dead tensor.
+            c = R.add(x, x)
+            # Replacing d with c would kill c before the multiply.
+            d = R.add(x, x)
+            _ = R.memory.kill_tensor(d)
+            return R.multiply(b, c)
+
+    verify(Before, Before)
+    verify(Before, Before, call_only=True)
+
+
 def test_keep_alloc_tensor():
     @I.ir_module
     class Before:
