@@ -26,16 +26,34 @@ echo "BUILD_NUMBER=$BUILD_NUMBER"
 echo "WORKSPACE=$WORKSPACE"
 
 echo "===== EC2 INFO ====="
+# Read only the requested field from cloud-init's boot cache, without contacting IMDS.
 function ec2_metadata() {
-    # See https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/instancedata-data-retrieval.html
-    curl -w '\n' -fsSL "http://169.254.169.254/latest/meta-data/$1" || echo failed
+    local value
+    value=$(jq -er --arg key "$1" '
+        (.ds.meta_data // .ds["meta-data"]) as $meta
+        | ($meta[$key] // $meta[($key | gsub("-"; "_"))] //
+           if $key == "instance-id" then .v1.instance_id
+           elif $key == "hostname" then
+               $meta["local-hostname"] // $meta.local_hostname // .v1.local_hostname
+           else null end)
+        | select(type == "string" and test("^[a-zA-Z0-9._-]+$"))
+    ' /run/cloud-init/instance-data.json 2>/dev/null) || value=""
+
+    if [[ "$1" == instance-type && -z "$value" ]] &&
+        [[ "$(cat /sys/class/dmi/id/sys_vendor 2>/dev/null)" == "Amazon EC2" ]]; then
+        value=$(cat /sys/class/dmi/id/product_name 2>/dev/null) || value=""
+    fi
+    [[ "$value" =~ ^[a-zA-Z0-9._-]+$ ]] || value=unavailable
+    printf '%s=%s\n' "$1" "$value"
 }
 
+set +x
 ec2_metadata ami-id
 ec2_metadata instance-id
 ec2_metadata instance-type
 ec2_metadata hostname
 ec2_metadata public-hostname
+set -x
 
 echo "===== RUNNER INFO ====="
 df --human-readable
