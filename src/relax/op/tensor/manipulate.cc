@@ -1494,22 +1494,19 @@ InferLayoutOutput InferLayoutSqueeze(
   const auto* shape = tensor_ty->shape.as<ShapeExprObj>();
   TVM_FFI_ICHECK(shape != nullptr) << "Only support static shape for now";
 
-  ffi::Array<int64_t> axis;
+  std::string axis_str(ndim, '0');
   if (attrs->axis.has_value()) {
-    axis = attrs->axis.value();
+    for (int axis : NormalizeAxes(call, ndim, attrs->axis.value())) {
+      axis_str[axis] = '1';
+    }
   } else {
-    axis.reserve(ndim);
     for (int i = 0; i < ndim; ++i) {
       if (tvm::prim::IsOne(shape->values[i])) {
-        axis.push_back(i);
+        axis_str[i] = '1';
       }
     }
   }
 
-  std::string axis_str(ndim, '0');
-  for (int64_t iter : axis) {
-    axis_str[iter] = '1';
-  }
   for (int i = 0, j = 0; i < ndim; ++i) {
     if (axis_str[i] != '1') {
       axis_str[i] = 'A' + j++;

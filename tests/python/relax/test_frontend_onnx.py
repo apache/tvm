@@ -5805,27 +5805,56 @@ def test_squeeze_axes_attribute():
     tvm_tirx.ir.assert_structural_equal(tvm_model, Expected)
 
 
-def test_squeeze_non_unit_axis_raises():
-    # Per the ONNX spec, squeezing an axis whose length is not 1 must raise an error
+@pytest.mark.parametrize("opset", [11, 13])
+def test_squeeze_negative_axes(opset):
+    axes = [0, -2]
+    x = np.arange(6, dtype="float32").reshape(1, 1, 2, 1, 3)
+    if opset < 13:
+        node = helper.make_node("Squeeze", ["x"], ["y"], axes=axes)
+        initializer = []
+    else:
+        node = helper.make_node("Squeeze", ["x", "axes"], ["y"])
+        initializer = [helper.make_tensor("axes", TensorProto.INT64, [len(axes)], axes)]
+
+    graph = helper.make_graph(
+        [node],
+        "squeeze_negative_axes",
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT, x.shape)],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 2, 3])],
+        initializer=initializer,
+    )
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", opset)])
+    mod = from_onnx(model)
+    squeeze = mod["main"].body.blocks[0].bindings[0].value
+    assert squeeze.op.name == "relax.squeeze"
+    assert list(squeeze.attrs.axis) == [0, 3]
+    tvm_tirx.ir.assert_structural_equal(relax.transform.ConvertLayout({})(mod), mod)
+    check_correctness(model, {"x": x}, opset=opset, rtol=0, atol=0, check_dtypes=True)
+
+
+@pytest.mark.parametrize(
+    "axis, error", [(0, "has size 2"), (-3, "out of range"), (2, "out of range")]
+)
+def test_squeeze_invalid_axis_raises(axis, error):
     squeeze_node = helper.make_node("Squeeze", ["x", "axes"], ["y"])
     shape = [2, 3]
 
     graph = helper.make_graph(
         [squeeze_node],
-        "squeeze_non_unit_axis_test",
+        "squeeze_invalid_axis_test",
         inputs=[
             helper.make_tensor_value_info("x", TensorProto.FLOAT, shape),
         ],
-        initializer=[helper.make_tensor("axes", TensorProto.INT64, [1], [0])],
+        initializer=[helper.make_tensor("axes", TensorProto.INT64, [1], [axis])],
         outputs=[helper.make_tensor_value_info("y", TensorProto.FLOAT, [3])],
     )
 
     model = helper.make_model(
         graph,
-        producer_name="squeeze_non_unit_axis_test",
+        producer_name="squeeze_invalid_axis_test",
         opset_imports=[helper.make_opsetid("", 13)],
     )
-    with pytest.raises(ValueError, match="has size 2"):
+    with pytest.raises(ValueError, match=error):
         from_onnx(model, opset=13, keep_params_in_input=True)
 
 
