@@ -25,11 +25,13 @@
 #include <tvm/ffi/reflection/registry.h>
 #include <tvm/relax/analysis.h>
 #include <tvm/relax/expr_functor.h>
+#include <tvm/relax/op/op.h>
 #include <tvm/relax/transform.h>
 #include <tvm/sym/analyzer.h>
 #include <tvm/tirx/analysis.h>
 #include <tvm/tirx/function.h>
 
+#include <unordered_set>
 #include <vector>
 
 #include "../op/tensor/manipulate.h"
@@ -61,9 +63,27 @@ class DataflowReshapeRewriter : public ExprMutator {
  private:
   using ExprMutator::VisitExpr_;
 
+  // Vars overwritten by call_tir_inplace in the current dataflow block.
+  std::unordered_set<const VarObj*> inplace_vars_;
+
   BindingBlock VisitBindingBlock(const BindingBlock& block) final {
     // We only rewrite the bindings inside dataflow blocks.
     if (const auto* dataflow_block = block.as<DataflowBlockObj>()) {
+      // relax.reshape is a view of its input, so a reshape whose input or result is written
+      // in-place must stay a call_tir. Collect them up front: the write may follow the reshape.
+      inplace_vars_.clear();
+      static const Op call_tir_inplace_op = Op::Get("relax.call_tir_inplace");
+      for (const auto& binding : dataflow_block->bindings) {
+        const auto* var_binding = binding.as<VarBindingObj>();
+        const auto* call = var_binding ? var_binding->value.as<CallObj>() : nullptr;
+        if (!call || !call->op.same_as(call_tir_inplace_op)) continue;
+        auto args = call->args[1].as_or_throw<Tuple>()->fields;
+        for (int64_t idx : call->attrs.as<CallTIRInplaceAttrs>()->inplace_indices) {
+          // -1 marks a freshly allocated output.
+          if (idx == -1) continue;
+          if (const auto* var = args[idx].as<VarObj>()) inplace_vars_.insert(var);
+        }
+      }
       return VisitBindingBlock_(dataflow_block);
     } else {
       return block;
@@ -72,8 +92,8 @@ class DataflowReshapeRewriter : public ExprMutator {
 
   void VisitBinding_(const VarBindingObj* binding) final {
     // We only rewrite the bindings that are not dataflow output (which means they are not
-    // externally referenced)
-    if (!binding->var->IsInstance<DataflowVarObj>()) {
+    // externally referenced) or overwritten in-place.
+    if (!binding->var->IsInstance<DataflowVarObj>() || inplace_vars_.count(binding->var.get())) {
       this->builder_->EmitNormalized(ffi::GetRef<VarBinding>(binding));
     } else {
       ExprMutator::VisitBinding_(binding);
@@ -104,6 +124,10 @@ class DataflowReshapeRewriter : public ExprMutator {
     }
 
     auto arg = arg_tuple[used_tensor_arg_indices[0]];
+
+    if (const auto* var = arg.as<VarObj>(); var && inplace_vars_.count(var)) {
+      return ffi::GetRef<Call>(call);
+    }
 
     if (!IsCallingTIRReshape(call, arg)) {
       return ffi::GetRef<Call>(call);
