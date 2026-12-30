@@ -875,7 +875,9 @@ class ReverseComputeInliner : public BaseInliner {
             .as_or_throw<PrimExpr>();
     auto n = producer_block_realize.CopyOnWrite();
     n->block = producer_block;
-    n->predicate = analyzer_->Simplify(outer_predicate);
+    if (!ffi::StructuralEqual()(n->predicate, outer_predicate)) {
+      n->predicate = analyzer_->Simplify(n->predicate && outer_predicate);
+    }
     return ffi::GetRef<SBlockRealize>(n);
   }
 
@@ -933,6 +935,17 @@ class ReverseComputeInliner : public BaseInliner {
    * \param producer_indices The TensorStore indices of the producer.
    */
   void CreateInverseMapping(const ffi::Array<PrimExpr> producer_indices) {
+    // Constant load indices have no consumer iterator to invert. Restrict the
+    // producer to the coordinates actually read by the inlined consumer.
+    for (size_t i = 0; i < tensor_load_indices_.size(); ++i) {
+      const PrimExpr& index = tensor_load_indices_[i];
+      if (IsConstInt(index)) {
+        // Use bounds instead of equality so DetectIterMap can parse the predicate.
+        const PrimExpr& written = producer_indices[i];
+        consumer_iter_in_bound_ =
+            consumer_iter_in_bound_ && index < written + 1 && written < index + 1;
+      }
+    }
     auto inverse_iter_map = sym::InverseAffineIterMap(tensor_load_iter_map_, producer_indices);
     for (const auto& pair : inverse_iter_map) {
       VarRemapSet(pair.first, pair.second);

@@ -23,6 +23,7 @@ import tvm_tirx
 import tvm_tirx.testing
 from tvm import relax
 from tvm.relax import script as R
+from tvm.testing import device_enabled
 from tvm_tirx.script import tirx as T
 from tvm_tirx.testing import env
 
@@ -245,6 +246,59 @@ def test_power_cuda_build_and_run():
     x_np = np.random.rand(1, 2, 1, 1).astype(np.float32)
     out = vm["main"](tvm_tirx.runtime.tensor(x_np, dev))
     tvm_tirx.testing.assert_allclose(out.numpy(), x_np**2, rtol=1e-6, atol=1e-6)
+
+
+@pytest.mark.parametrize("target", ["llvm", pytest.param("cuda", marks=pytest.mark.gpu)])
+@pytest.mark.parametrize(
+    "shape, factor, axis, begin, end, stride",
+    [
+        ((2, 4, 26, 26), 2, 0, 0, 1, 1),
+        ((3, None, 12, 20), 2, 0, 0, 1, 1),
+        ((2, 3, 16, 12), 2, 2, 0, 1, 1),
+        ((3, 2, 8, 16), 2, 3, 1, 8, 2),
+        ((3, 4, 12, 20), 1, 0, 0, 1, 1),
+    ],
+    ids=["batch", "dynamic_channels", "height", "strided_width", "unit_pool"],
+)
+def test_adaptive_avg_pool2d_strided_slice(target, shape, factor, axis, begin, end, stride):
+    """A fused slice must only write from blocks that produce the selected pool values."""
+    if not device_enabled(target):
+        pytest.skip(f"{target} not enabled")
+
+    n, c, h, w = shape
+    oh, ow = h // factor, w // factor
+    channels = T.dynamic("c", "int64") if c is None else c
+
+    @tvm_tirx.script.ir_module
+    class Module:
+        @R.function
+        def main(x: R.Tensor((n, channels, h, w), "float32")):
+            with R.dataflow():
+                pooled = R.nn.adaptive_avg_pool2d(x, output_size=[oh, ow], layout="NCHW")
+                sliced = R.strided_slice(pooled, [axis], [begin], [end], [stride])
+                R.output(sliced)
+            return sliced
+
+    ex = tvm.compile(Module, target=target)
+
+    def run_and_check():
+        dev = tvm_tirx.device_from_target(target)
+        vm = relax.VirtualMachine(ex, dev)
+        rng = np.random.default_rng(7)
+        indices = [slice(None)] * 4
+        indices[axis] = slice(begin, end, stride)
+        channel_counts = [1, 5] if c is None else [c]
+        for count in channel_counts:
+            # Small integers make these averages exactly representable in float32.
+            data = rng.integers(-128, 128, size=(n, count, h, w)).astype("float32")
+            avg = data.reshape(n, count, oh, factor, ow, factor).mean(axis=(3, 5))
+            result = vm["main"](tvm_tirx.runtime.tensor(data, dev)).numpy()
+            np.testing.assert_array_equal(result, avg[tuple(indices)])
+
+    if target == "cuda":
+        tvm_tirx.testing.run_with_gpu_lock(run_and_check)
+    else:
+        run_and_check()
 
 
 if __name__ == "__main__":
