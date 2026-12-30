@@ -36,7 +36,7 @@ except ImportError as err:
     ) from err
 
 import tvm_tirx
-from tvm import relax
+from tvm import relax, topi
 
 from .base_fx_graph_translator import BaseFXGraphImporter
 
@@ -1182,6 +1182,28 @@ class ExportedProgramImporter(BaseFXGraphImporter):
         stride = [step]
         return self.block_builder.emit(relax.op.strided_slice(x, axes, begin, end, stride))
 
+    def _unfold(self, node: fx.Node) -> relax.Var:
+        x, dim, size, step = self.retrieve_args(node)
+        ndim = len(self.shape_of(x))
+        if ndim == 0:
+            # A scalar has one implicit element and no window-position axis.
+            x = self.block_builder.emit(relax.op.reshape(x, [1]))
+            return self.block_builder.emit(relax.op.strided_slice(x, [0], [0], [size]))
+
+        if dim < 0:
+            dim += ndim
+        # TOPI slides over every axis from dim onwards. Unit windows preserve
+        # trailing axes, leaving only the requested window dimension to append.
+        trailing = ndim - dim - 1
+        units = [1] * trailing
+        windows = self.block_builder.emit_te(
+            topi.sliding_window, x, dim, [size, *units], [step, *units]
+        )
+        if trailing:
+            axes = list(range(ndim + 1, ndim + 1 + trailing))
+            windows = self.block_builder.emit(relax.op.squeeze(windows, axis=axes))
+        return windows
+
     def _unflatten(self, node: fx.Node) -> relax.Var:
         args = self.retrieve_args(node)
         x = args[0]
@@ -2019,6 +2041,7 @@ class ExportedProgramImporter(BaseFXGraphImporter):
             "topk.default": self._topk,
             "transpose.int": self._transpose,
             "unflatten.int": self._unflatten,
+            "unfold.default": self._unfold,
             "unsqueeze.default": lambda node: self.block_builder.emit(
                 relax.op.expand_dims(self.env[node.args[0]], node.args[1])
             ),
