@@ -9333,5 +9333,66 @@ def test_masked_scatter_empty(x_shape, source_shape):
     verify_model_numerically(MaskedScatter(), (x, mask, source))
 
 
+def test_scatter_add():
+    class ScatterAdd(Module):
+        def forward(self, x, index, src):
+            return torch.scatter_add(x, 0, index, src)
+
+    @I.ir_module
+    class expected:
+        @R.function
+        def main(
+            x: R.Tensor((5, 3), dtype="float32"),
+            index: R.Tensor((2, 3), dtype="int64"),
+            src: R.Tensor((2, 3), dtype="float32"),
+        ) -> R.Tuple(R.Tensor((5, 3), dtype="float32")):
+            with R.dataflow():
+                lv: R.Tensor((5, 3), dtype="float32") = R.scatter_elements(
+                    x, index, src, axis=0, reduction="add"
+                )
+                gv: R.Tuple(R.Tensor((5, 3), dtype="float32")) = (lv,)
+                R.output(gv)
+            return gv
+
+    example_args = (
+        torch.randn(5, 3, dtype=torch.float32),
+        torch.randint(0, 5, (2, 3), dtype=torch.int64),
+        torch.randn(2, 3, dtype=torch.float32),
+    )
+    verify_model(ScatterAdd(), example_args, {}, expected)
+
+
+@pytest.mark.parametrize(
+    "dim, x_shape, index_shape, src_shape",
+    [
+        (0, (5, 3), (2, 3), (4, 3)),
+        (1, (4, 6), (4, 3), (4, 5)),
+    ],
+)
+def test_scatter_add_src_larger_than_index(dim, x_shape, index_shape, src_shape):
+    class ScatterAdd(Module):
+        def forward(self, x, index, src):
+            return torch.scatter_add(x, dim, index, src)
+
+    x = torch.randn(*x_shape)
+    index = torch.randint(0, x_shape[dim], index_shape, dtype=torch.int64)
+    src = torch.randn(*src_shape)
+    verify_model_numerically(ScatterAdd(), (x, index, src))
+
+
+def test_scatter_add_dynamic_batch():
+    class ScatterAdd(Module):
+        def forward(self, x, index, src):
+            return torch.scatter_add(x, 1, index, src)
+
+    x = torch.randn(4, 6, dtype=torch.float32)
+    index = torch.randint(0, 6, (4, 2), dtype=torch.int64)
+    src = torch.randn(4, 5, dtype=torch.float32)
+
+    batch = torch.export.Dim("batch", min=1, max=64)
+    dynamic_shapes = {"x": {0: batch}, "index": {0: batch}, "src": {0: batch}}
+    verify_model_numerically(ScatterAdd(), (x, index, src), dynamic_shapes=dynamic_shapes)
+
+
 if __name__ == "__main__":
     tvm_tirx.testing.main()

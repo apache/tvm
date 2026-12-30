@@ -1025,6 +1025,7 @@ class TorchFXImporter(BaseFXGraphImporter):
             "masked_fill_": self._inplace_masked_fill,
             "masked_fill": self._masked_fill,
             "masked_scatter": self._masked_scatter,
+            "scatter_add": self._scatter_add,
             "new_ones": self._new_ones,
             "new_zeros": self._new_zeros,
             "ones": self._ones,
