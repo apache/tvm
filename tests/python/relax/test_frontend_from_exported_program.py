@@ -5566,6 +5566,65 @@ def test_slice_scatter():
     verify_model(SliceScatterNegative(), example_args, {}, expected_slice_scatter)
 
 
+@pytest.mark.parametrize(
+    "input_dtype, src_dtype",
+    [
+        ("float32", "float16"),
+        ("float32", "float64"),
+        ("int32", "int64"),
+        ("int32", "float32"),
+    ],
+)
+@pytest.mark.parametrize("run_ep_decomposition", [False, True])
+def test_slice_scatter_mixed_dtypes(input_dtype, src_dtype, run_ep_decomposition):
+    class SliceScatter(Module):
+        def forward(self, x, src):
+            return torch.slice_scatter(x, src, dim=0, start=1, end=3)
+
+    a = relax.Var("a", relax.TensorType((6,), input_dtype))
+    b = relax.Var("b", relax.TensorType((2,), src_dtype))
+    bb = relax.BlockBuilder()
+    with bb.function("main", [a, b]):
+        with bb.dataflow():
+            cast = bb.emit(relax.op.astype(b, input_dtype))
+            lv = bb.emit(
+                relax.op.slice_scatter(
+                    a, cast, relax.prim_value(1), relax.prim_value(3), relax.prim_value(1), axis=0
+                )
+            )
+            gv = bb.emit_output(relax.Tuple([lv]))
+        bb.emit_func_output(gv)
+    expected = bb.get()
+
+    example_args = (
+        torch.arange(6, dtype=getattr(torch, input_dtype)),
+        torch.tensor([1.5, -2.5], dtype=getattr(torch, src_dtype)),
+    )
+    verify_model(
+        SliceScatter(), example_args, {}, expected, run_ep_decomposition=run_ep_decomposition
+    )
+
+
+@pytest.mark.skipif(not device_enabled("llvm"), reason="llvm not enabled")
+@pytest.mark.parametrize("dynamic", [False, True])
+@pytest.mark.parametrize(
+    "input_dtype, src_dtype",
+    [(torch.float32, torch.float16), (torch.float32, torch.float64), (torch.int32, torch.float32)],
+)
+def test_slice_scatter_mixed_dtypes_numerically(dynamic, input_dtype, src_dtype):
+    class SliceScatter(Module):
+        def forward(self, x, src):
+            return torch.slice_scatter(x, src, dim=1, start=1, end=3)
+
+    example_args = (
+        torch.arange(18, dtype=input_dtype).reshape(3, 6),
+        torch.tensor([[1.5, -2.5], [3.25, -4.25], [5.5, -6.5]], dtype=src_dtype),
+    )
+    batch = torch.export.Dim("batch", min=1, max=8)
+    dynamic_shapes = {"x": {0: batch}, "src": {0: batch}} if dynamic else None
+    verify_model_numerically(SliceScatter(), example_args, dynamic_shapes=dynamic_shapes)
+
+
 def test_slice_with_symbolic_end():
     """_slice correctly handles symbolic end values from dynamic shapes."""
 
