@@ -28,6 +28,7 @@
 
 #include <optional>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "../op/nn/nn.h"
@@ -78,9 +79,40 @@ struct SplitInfo {
   Var rhs;
   ffi::Optional<Var> bias;
   PrimExpr split_size;
-  DFPattern pattern_to_replace;
+  Var output;
   DLDataType out_dtype;
 };
+
+// The combined matmul and its fused ops must not consume any output they replace.
+bool HasBranchDependency(const Var& lhs, const std::vector<SplitInfo>& splits,
+                         const ffi::Map<Var, Expr>& bindings,
+                         const ffi::Map<Var, Expr>& prior_rewrites) {
+  std::unordered_set<Var> outputs;
+  std::vector<Var> pending;
+  // A previous fusion can introduce new dependencies even on the shared input.
+  if (!prior_rewrites.empty()) pending.push_back(lhs);
+  for (const auto& split : splits) {
+    outputs.insert(split.output);
+    pending.push_back(split.rhs);
+    if (split.bias) pending.push_back(split.bias.value());
+  }
+
+  std::unordered_set<Var> visited;
+  while (!pending.empty()) {
+    Var var = pending.back();
+    pending.pop_back();
+    if (outputs.count(var)) return true;
+    if (!visited.insert(var).second) continue;
+    auto value = prior_rewrites.Get(var);
+    if (!value) value = bindings.Get(var);
+    if (value) {
+      for (const auto& dep : FreeVars(value.value())) {
+        pending.push_back(dep);
+      }
+    }
+  }
+  return false;
+}
 
 Patterns CreatePatterns(const BranchInfo& branch_info) {
   Patterns patterns;
@@ -115,9 +147,8 @@ Patterns CreatePatterns(const BranchInfo& branch_info) {
   return patterns;
 }
 
-/*! \brief Create a rewriter for the given parallel matmul branches. */
-ffi::TypedFunction<ffi::Map<Var, Expr>(ffi::Map<DFPattern, Var>, ffi::Map<Var, Expr>)> GetRewriter(
-    const Patterns& patterns, const BranchInfo& branch_info, FCheck check) {
+Function Rewrite(Function f, const BranchInfo& branch_info, FCheck check) {
+  auto patterns = CreatePatterns(branch_info);
   auto batch_dims_compatible = [](size_t rhs_dim, const std::vector<size_t>& indices,
                                   const std::vector<ffi::Array<PrimExpr>>& rhs_shapes) {
     sym::Analyzer ana;
@@ -133,7 +164,9 @@ ffi::TypedFunction<ffi::Map<Var, Expr>(ffi::Map<DFPattern, Var>, ffi::Map<Var, E
     return true;
   };
 
-  return [=](ffi::Map<DFPattern, Var> matchings, ffi::Map<Var, Expr> bindings) {
+  // Groups can be matched separately in the same block before any rewrites are applied.
+  ffi::Map<Var, Expr> prior_rewrites;
+  auto rewriter = [&](ffi::Map<DFPattern, Var> matchings, ffi::Map<Var, Expr> bindings) {
     std::vector<ffi::Array<PrimExpr>> rhs_shapes;
     for (const auto& rhs_pat : patterns.rhs) {
       auto rhs_shape_opt = GetTensorType(matchings[rhs_pat])->GetShape();
@@ -164,10 +197,10 @@ ffi::TypedFunction<ffi::Map<Var, Expr>(ffi::Map<DFPattern, Var>, ffi::Map<Var, E
           bias = matchings[patterns.bias[index]];
         }
         PrimExpr split_size = GetTensorType(rhs)->GetShape().value()[rhs_dim - 1];
-        DFPattern pattern_to_replace = patterns_to_replace[index];
+        Var output = matchings[patterns_to_replace[index]];
         DLDataType out_dtype =
             GetTensorType(matchings[patterns.matmul[index]])->dtype.value()->dtype;
-        splits.push_back(SplitInfo{rhs, bias, split_size, pattern_to_replace, out_dtype});
+        splits.push_back(SplitInfo{rhs, bias, split_size, output, out_dtype});
       }
       // At most one dynamic output shape can be part of the combined
       // matmul, and it must be the last item in the split.  Use
@@ -188,7 +221,7 @@ ffi::TypedFunction<ffi::Map<Var, Expr>(ffi::Map<DFPattern, Var>, ffi::Map<Var, E
         splits.erase(it + 1, splits.end());
       }
 
-      if (splits.size() == 1) {
+      if (splits.size() == 1 || HasBranchDependency(lhs, splits, bindings, prior_rewrites)) {
         continue;
       }
 
@@ -250,18 +283,14 @@ ffi::TypedFunction<ffi::Map<Var, Expr>(ffi::Map<DFPattern, Var>, ffi::Map<Var, E
 
       for (size_t i = 0; i < splits.size(); i++) {
         const auto& split = splits[i];
-        auto bound_var = matchings[split.pattern_to_replace];
-        replacements.Set(bound_var, TupleGetItem(chunks, i));
+        auto replacement = TupleGetItem(chunks, i);
+        replacements.Set(split.output, replacement);
+        prior_rewrites.Set(split.output, replacement);
       }
     }
 
     return replacements;
   };
-}
-
-Function Rewrite(Function f, const BranchInfo& branch_info, FCheck check) {
-  auto patterns = CreatePatterns(branch_info);
-  auto rewriter = GetRewriter(patterns, branch_info, check);
   return RewriteBindings(patterns.ctx, rewriter, f);
 }
 

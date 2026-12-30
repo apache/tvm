@@ -743,5 +743,86 @@ def test_skip_matmuls_with_different_output_dtypes(float32_branch):
     tvm_tirx.ir.assert_structural_equal(after, before)
 
 
+def test_skip_dependent_rhs():
+    @R.function(private=True)
+    def before(
+        x: R.Tensor((2, 4), "float32"),
+        w0: R.Tensor((4, 4), "float32"),
+        w1: R.Tensor((4, 4), "float32"),
+    ):
+        with R.dataflow():
+            y0 = R.matmul(x, w0)
+            scale = R.sum(y0)
+            weight = R.add(w1, scale)
+            y1 = R.matmul(x, weight)
+            out = (y0, y1)
+            R.output(out)
+        return out
+
+    after = CombineParallelMatmul()(tvm_tirx.IRModule.from_expr(before))["main"]
+    tvm_tirx.ir.assert_structural_equal(after, before)
+
+
+def test_skip_dependent_bias():
+    @R.function(private=True)
+    def before(
+        x: R.Tensor((2, 4), "float32"),
+        w0: R.Tensor((4, 4), "float32"),
+        w1: R.Tensor((4, 4), "float32"),
+        b0: R.Tensor((4,), "float32"),
+    ):
+        with R.dataflow():
+            y0 = R.matmul(x, w0)
+            z0 = R.add(y0, b0)
+            b1 = R.sum(z0, axis=0)
+            y1 = R.matmul(x, w1)
+            z1 = R.add(y1, b1)
+            out = (z0, z1)
+            R.output(out)
+        return out
+
+    after = CombineParallelMatmul()(tvm_tirx.IRModule.from_expr(before))["main"]
+    tvm_tirx.ir.assert_structural_equal(after, before)
+
+
+@pytest.mark.parametrize("same_lhs", [True, False])
+def test_skip_cycle_between_groups(same_lhs):
+    # Separate the groups by weight rank or by their left operand.
+    shape = (3, 4, 4) if same_lhs else (4, 4)
+
+    @R.function(private=True)
+    def before(
+        x: R.Tensor((2, 4), "float32"),
+        x1: R.Tensor((2, 4), "float32"),
+        w0: R.Tensor((4, 4), "float32"),
+        w1: R.Tensor((4, 4), "float32"),
+        v0: R.Tensor(shape, "float32"),
+        v1: R.Tensor(shape, "float32"),
+    ):
+        with R.dataflow():
+            a0 = R.matmul(x, w0)
+            b0 = R.matmul(x if same_lhs else x1, v0)
+            w = R.add(w1, R.sum(b0))
+            v = R.add(v1, R.sum(a0))
+            a1 = R.matmul(x, w)
+            b1 = R.matmul(x if same_lhs else x1, v)
+            out = (a0, b0, a1, b1)
+            R.output(out)
+        return out
+
+    after = CombineParallelMatmul()(tvm_tirx.IRModule.from_expr(before))
+    relax.analysis.check_well_formed(after)
+
+    # Either group can be combined, but combining both would create a cycle.
+    matmuls = []
+
+    def collect(expr):
+        if isinstance(expr, relax.Call) and expr.op.name == "relax.matmul":
+            matmuls.append(expr)
+
+    relax.analysis.post_order_visit(after["main"], collect)
+    assert len(matmuls) == 3
+
+
 if __name__ == "__main__":
     tvm_tirx.testing.main()
