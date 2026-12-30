@@ -247,5 +247,40 @@ def test_power_cuda_build_and_run():
     tvm_tirx.testing.assert_allclose(out.numpy(), x_np**2, rtol=1e-6, atol=1e-6)
 
 
+@pytest.mark.parametrize("target", ["llvm", pytest.param("cuda", marks=pytest.mark.gpu)])
+@pytest.mark.parametrize(
+    "shape, axis, dtype",
+    [
+        ((1, 2, 1), 1, "float32"),
+        ((1, 3, 1, 1), 1, "float16"),
+        ((1, 1, 4), 2, "float64"),
+        ((2, 2, 1), 1, "float32"),
+    ],
+)
+def test_batch_norm_unit_extents(target, shape, axis, dtype):
+    """The normalized output and running statistics share the reductions even at extent one."""
+    if not tvm_tirx.testing.device_enabled(target):
+        pytest.skip(f"{target} not enabled")
+    dev = tvm_tirx.device_from_target(target)
+    x = relax.Var("x", relax.TensorType(shape, dtype))
+    ones = relax.op.ones((shape[axis],), dtype)
+    zeros = relax.op.zeros((shape[axis],), dtype)
+    bb = relax.BlockBuilder()
+    with bb.function("main", [x]):
+        bn = bb.emit(relax.op.nn.batch_norm(x, ones, zeros, zeros, ones, axis=axis, momentum=0.5))
+        bb.emit_func_output(bn)
+
+    vm = relax.VirtualMachine(relax.build(bb.get(), target=target), dev)
+    data = np.arange(np.prod(shape), dtype=dtype).reshape(shape) - 3
+    output, moving_mean, moving_var = vm["main"](tvm_tirx.runtime.tensor(data, dev))
+
+    axes = tuple(i for i in range(len(shape)) if i != axis)
+    mean = data.mean(axis=axes, keepdims=True)
+    var = data.var(axis=axes, keepdims=True)
+    np.testing.assert_array_equal(output.numpy(), (data - mean) / np.sqrt(var + 1e-5))
+    np.testing.assert_array_equal(moving_mean.numpy(), mean.reshape(-1) * 0.5)
+    np.testing.assert_array_equal(moving_var.numpy(), (1 + var.reshape(-1)) * 0.5)
+
+
 if __name__ == "__main__":
     tvm_tirx.testing.main()

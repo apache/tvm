@@ -1085,6 +1085,17 @@ def test_reverse_compute_inline_fail_multi_producer(use_block_name):
         sch.reverse_compute_inline(block_d)
 
 
+def test_reverse_compute_inline_fail_multi_consumer(use_block_name):
+    # Inlining C into B would remove the tensor still read by D.
+    sch = tvm.s_tir.Schedule(elementwise_multi_producer_consumer, debug_mask="all")
+    block_c = "C" if use_block_name else sch.get_sblock("C")
+    with pytest.raises(tvm.s_tir.ScheduleError, match="single consumer"):
+        sch.reverse_compute_inline(block_c)
+    assert_structural_equal_ignore_global_symbol(
+        elementwise_multi_producer_consumer, sch.mod["main"]
+    )
+
+
 def test_reverse_compute_inline_fail_multi_reader(use_block_name):
     sch = tvm.s_tir.Schedule(fail_multi_reader_writer, debug_mask="all")
     block_c = "C" if use_block_name else sch.get_sblock("C")
