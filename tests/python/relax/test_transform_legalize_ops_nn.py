@@ -3417,6 +3417,81 @@ def test_rms_norm():
     tvm_tirx.ir.assert_structural_equal(mod, Expected)
 
 
+def test_rms_norm_all_axes():
+    # fmt: off
+    @tvm_tirx.script.ir_module
+    class RMSNorm:
+        @R.function
+        def main(x: R.Tensor((3, 4), "float32"), weight: R.Tensor((3, 4), "float32")) -> R.Tensor((3, 4), "float32"):
+            gv: R.Tensor((3, 4), "float32") = R.nn.rms_norm(x, weight, axes=[0, 1])
+            return gv
+
+    @tvm_tirx.script.ir_module
+    class Expected:
+        @Ts.function(private=True)
+        def rms_norm(A: T.Tensor((T.int64(3), T.int64(4)), "float32"), B: T.Tensor((T.int64(3), T.int64(4)), "float32"), T_cast: T.Tensor((T.int64(3), T.int64(4)), "float32")):
+            T.func_attr({"tirx.noalias": True})
+            # with Ts.sblock("root"):
+            T_cast_1 = Ts.sblock_alloc_tensor((T.int64(3), T.int64(4)))
+            T_multiply = Ts.sblock_alloc_tensor((T.int64(3), T.int64(4)))
+            T_multiply_red = Ts.sblock_alloc_tensor(())
+            rsqrt = Ts.sblock_alloc_tensor(())
+            T_cast_2 = Ts.sblock_alloc_tensor((T.int64(3), T.int64(4)))
+            T_rms_norm = Ts.sblock_alloc_tensor((T.int64(3), T.int64(4)))
+            for ax0, ax1 in T.grid(T.int64(3), T.int64(4)):
+                with Ts.sblock("T_cast"):
+                    v_ax0, v_ax1 = Ts.axis.remap("SS", [ax0, ax1])
+                    Ts.reads(A[v_ax0, v_ax1])
+                    Ts.writes(T_cast_1[v_ax0, v_ax1])
+                    T_cast_1[v_ax0, v_ax1] = A[v_ax0, v_ax1]
+            for ax0, ax1 in T.grid(T.int64(3), T.int64(4)):
+                with Ts.sblock("T_multiply"):
+                    v_ax0, v_ax1 = Ts.axis.remap("SS", [ax0, ax1])
+                    Ts.reads(T_cast_1[v_ax0, v_ax1])
+                    Ts.writes(T_multiply[v_ax0, v_ax1])
+                    T_multiply[v_ax0, v_ax1] = T_cast_1[v_ax0, v_ax1] * T_cast_1[v_ax0, v_ax1]
+            for k0, k1 in T.grid(T.int64(3), T.int64(4)):
+                with Ts.sblock("T_multiply_red"):
+                    v_k0, v_k1 = Ts.axis.remap("RR", [k0, k1])
+                    Ts.reads(T_multiply[v_k0, v_k1])
+                    Ts.writes(T_multiply_red[()])
+                    with Ts.init():
+                        T_multiply_red[()] = T.float32(0)
+                    T_multiply_red[()] = T_multiply_red[()] + T_multiply[v_k0, v_k1]
+            with Ts.sblock("rsqrt"):
+                vi = Ts.axis.spatial(T.int64(1), T.int64(0))
+                Ts.reads(T_multiply_red[()])
+                Ts.writes(rsqrt[()])
+                rsqrt[()] = T.rsqrt(T_multiply_red[()] / T.float32(12) + T.float32(1.0000000000000001e-05))
+            for ax0, ax1 in T.grid(T.int64(3), T.int64(4)):
+                with Ts.sblock("T_cast_1"):
+                    v_ax0, v_ax1 = Ts.axis.remap("SS", [ax0, ax1])
+                    Ts.reads(B[v_ax0, v_ax1])
+                    Ts.writes(T_cast_2[v_ax0, v_ax1])
+                    T_cast_2[v_ax0, v_ax1] = B[v_ax0, v_ax1]
+            for ax0, ax1 in T.grid(T.int64(3), T.int64(4)):
+                with Ts.sblock("T_rms_norm"):
+                    v_ax0, v_ax1 = Ts.axis.remap("SS", [ax0, ax1])
+                    Ts.reads(rsqrt[()], T_cast_1[v_ax0, v_ax1], T_cast_2[v_ax0, v_ax1])
+                    Ts.writes(T_rms_norm[v_ax0, v_ax1])
+                    T_rms_norm[v_ax0, v_ax1] = rsqrt[()] * T_cast_1[v_ax0, v_ax1] * T_cast_2[v_ax0, v_ax1]
+            for ax0, ax1 in T.grid(T.int64(3), T.int64(4)):
+                with Ts.sblock("T_cast_2"):
+                    v_ax0, v_ax1 = Ts.axis.remap("SS", [ax0, ax1])
+                    Ts.reads(T_rms_norm[v_ax0, v_ax1])
+                    Ts.writes(T_cast[v_ax0, v_ax1])
+                    T_cast[v_ax0, v_ax1] = T_rms_norm[v_ax0, v_ax1]
+
+        @R.function
+        def main(x: R.Tensor((3, 4), dtype="float32"), weight: R.Tensor((3, 4), dtype="float32")) -> R.Tensor((3, 4), dtype="float32"):
+            cls = Expected
+            gv = R.call_tir(cls.rms_norm, (x, weight), ty_args=[R.Tensor((3, 4), dtype="float32")])
+            return gv
+    # fmt: on
+    mod = LegalizeOps()(RMSNorm)
+    tvm_tirx.ir.assert_structural_equal(mod, Expected)
+
+
 def test_rms_norm_fp16():
     # fmt: off
     @tvm_tirx.script.ir_module
