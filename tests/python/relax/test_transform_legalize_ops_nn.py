@@ -3341,6 +3341,40 @@ def test_group_norm_symbolic():
     tvm_tirx.ir.assert_structural_equal(mod, Expected)
 
 
+@pytest.mark.skipif(not tvm_tirx.runtime.enabled("llvm"), reason="LLVM is required")
+@pytest.mark.parametrize("symbolic", [False, True])
+@pytest.mark.parametrize("size", [47, 256])
+def test_instance_norm_fp16_reduce_extent(size, symbolic):
+    # In float16, 47 * 47 rounds to 2208 and 256 * 256 overflows.
+    h = T.dynamic("h", "int64") if symbolic else size
+    w = T.dynamic("w", "int64") if symbolic else size
+
+    @tvm_tirx.script.ir_module
+    class InstanceNorm:
+        @R.function
+        def main(
+            x: R.Tensor((1, 2, h, w), "float16"),
+            gamma: R.Tensor((2,), "float16"),
+            beta: R.Tensor((2,), "float16"),
+        ):
+            return R.nn.instance_norm(x, gamma, beta, channel_axis=1, axes=[2, 3])
+
+    # A nonzero mean makes even a small error in the divisor visible in the variance.
+    x = np.full((1, 2, size, size), 4, dtype="float16")
+    x[..., ::2] = 5
+    gamma = np.ones(2, dtype="float16")
+    beta = np.zeros(2, dtype="float16")
+    x32 = x.astype("float32")
+    mean = x32.mean(axis=(2, 3), keepdims=True)
+    var = x32.var(axis=(2, 3), keepdims=True)
+    expected = ((x32 - mean) / np.sqrt(var + 1e-5)).astype("float16")
+
+    vm = relax.VirtualMachine(tvm.compile(InstanceNorm, target="llvm"), tvm_tirx.cpu())
+    actual = vm["main"](*(tvm_tirx.runtime.tensor(arg) for arg in (x, gamma, beta))).numpy()
+    assert actual.dtype == expected.dtype
+    tvm_tirx.testing.assert_allclose(actual, expected, rtol=1e-3, atol=1e-3)
+
+
 def test_rms_norm():
     # fmt: off
     @tvm_tirx.script.ir_module
