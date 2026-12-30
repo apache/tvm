@@ -100,7 +100,7 @@ def test_alias_analysis_tuple():
         @R.function
         def main(x: R.Tensor((), "int32")) -> R.Tensor((), "int32"):
             with R.dataflow():
-                y = R.const(1, dtype="int32")
+                y = R.negative(x)
                 t = (x, y)
                 a = t[0]
                 b = t[1]
@@ -262,8 +262,8 @@ def test_mystery_calls():
                 cls = AliasChaosCalls
                 y = cls.identity(x)
                 z = cls.identity(y)
-                m = R.const(1, dtype="int32")
-                n = R.const(2, dtype="int32")
+                m = R.negative(x)
+                n = R.abs(x)
                 t = (m, n)
                 a = R.call_pure_packed(
                     "chaos", t, ty_args=R.Tuple(R.Tensor((), "int32"), R.Tensor((), "int32"))
@@ -306,7 +306,7 @@ def test_alias_external_value():
             t1 = (y, y)  # not in DF block, treated as external
             with R.dataflow():
                 z = y  # mystery value
-                a = R.const(2, dtype="int32")
+                a = R.negative(x)
                 t2 = (z, a)
                 b = t2[0]
                 c = t1[1]  # tuple index into external value
@@ -329,6 +329,24 @@ def test_alias_external_value():
     assert len(tuple_map) == 1
     assert 2 in tuple_map
     assert tuple_map[2] == [{-1}, {1}]
+
+
+@pytest.mark.parametrize("use_view", [False, True])
+def test_no_inplace_on_constant(use_view):
+    x = relax.Var("x", relax.TensorType((4,), "float32"))
+    bb = relax.BlockBuilder()
+    with bb.function("main", [x]):
+        with bb.dataflow():
+            values = np.arange(4, dtype="float32")
+            c = bb.emit(relax.const(values.reshape(2, 2) if use_view else values))
+            if use_view:
+                c = bb.emit(relax.op.reshape(c, (4,)))
+            out = bb.emit_output(relax.op.add(x, c))
+        bb.emit_func_output(out)
+    mod = bb.finalize()
+
+    # Reusing the constant's storage would change its value on subsequent calls.
+    tvm_tirx.ir.assert_structural_equal(DataflowUseInplaceCalls()(mod), mod)
 
 
 def test_inplace_simple_case():
