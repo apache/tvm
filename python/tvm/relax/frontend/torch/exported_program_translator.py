@@ -243,24 +243,12 @@ class ExportedProgramImporter(BaseFXGraphImporter):
         return self._cross_entropy_loss(preds, targets, weight, reduction, ignore_index)
 
     def _group_norm(self, node: fx.Node) -> relax.Var:
-        x = self.env[node.args[0]]
-        num_groups = node.args[1]
-        gamma = self.env[node.args[2]] if len(node.args) > 2 else None
-        beta = self.env[node.args[3]] if len(node.args) > 3 else None
-        eps = node.args[4] if len(node.args) > 4 else 1e-05
-
-        dim = len(self.shape_of(x))
-        return self.block_builder.emit(
-            relax.op.nn.group_norm(
-                x,
-                gamma,
-                beta,
-                num_groups=num_groups,
-                channel_axis=1,
-                axes=list(range(2, dim)),
-                epsilon=eps,
-            )
-        )
+        args = self.retrieve_args(node)
+        x, num_groups = args[:2]
+        gamma = args[2] if len(args) > 2 else None
+        beta = args[3] if len(args) > 3 else None
+        eps = args[4] if len(args) > 4 else 1e-05
+        return self._group_norm_impl(x, gamma, beta, num_groups, eps)
 
     def _native_group_norm(self, node: fx.Node) -> relax.Var:
         # native_group_norm signature: (input, weight, bias, N, C, HxW, group, eps)
@@ -271,16 +259,23 @@ class ExportedProgramImporter(BaseFXGraphImporter):
         num_groups = node.args[6] if len(node.args) > 6 else 1
         eps = node.args[7] if len(node.args) > 7 else 1e-05
 
-        dim = len(self.shape_of(x))
+        return self._group_norm_impl(x, gamma, beta, num_groups, eps)
+
+    def _group_norm_impl(self, x, gamma, beta, num_groups, eps) -> relax.Var:
+        shape = self.shape_of(x)
+        # Relax requires both channel vectors even when scaling or centering is disabled.
+        channels = (shape[1],)
         return self.block_builder.emit(
             relax.op.nn.group_norm(
                 x,
-                gamma,
-                beta,
+                gamma if gamma is not None else relax.op.ones(channels, x.ty.dtype.dtype),
+                beta if beta is not None else relax.op.zeros(channels, x.ty.dtype.dtype),
                 num_groups=num_groups,
                 channel_axis=1,
-                axes=list(range(2, dim)),
+                axes=list(range(2, len(shape))),
                 epsilon=eps,
+                scale=gamma is not None,
+                center=beta is not None,
             )
         )
 
