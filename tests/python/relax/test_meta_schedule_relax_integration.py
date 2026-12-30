@@ -80,6 +80,8 @@ def test_extracting_tasks():
             module_equality=module_equality,
         )
         assert len(extracted_tasks) == count
+        # Module0 calls conv2d three times, regardless of how the tasks are grouped.
+        assert sum(task.weight for task in extracted_tasks) == 3
 
 
 def test_compile_relax_with_database():
