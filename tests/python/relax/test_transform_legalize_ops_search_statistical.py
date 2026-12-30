@@ -16,11 +16,16 @@
 # under the License.
 # ruff: noqa: E501, F841
 
+import numpy as np
+import pytest
+
+import tvm
 import tvm_tirx
 import tvm_tirx.testing
 from tvm.relax import script as R
 from tvm.relax.transform import LegalizeOps
 from tvm.s_tir import script as Ts
+from tvm.testing import device_enabled
 from tvm_tirx.ir import TupleType as _TupleType
 from tvm_tirx.script import ir as I
 from tvm_tirx.script import tirx as T
@@ -774,6 +779,78 @@ def test_mean():
 
     mod = LegalizeOps()(Mean)
     tvm_tirx.ir.assert_structural_equal(mod, Expected)
+
+
+def test_mean_int32():
+    # fmt: off
+    @tvm_tirx.script.ir_module
+    class Mean:
+        @R.function
+        def main(x: R.Tensor((2, 3, 4, 5), "int32")) -> R.Tensor((3, 4), "int32"):
+            gv: R.Tensor((3, 4), "int32") = R.mean(x, [0, 3])
+            return gv
+
+    @tvm_tirx.script.ir_module
+    class Expected:
+        @R.function
+        def main(x: R.Tensor((2, 3, 4, 5), "int32")) -> R.Tensor((3, 4), "int32"):
+            gv = R.call_tir(Expected.mean, (x,), ty_args=[R.Tensor((3, 4), dtype="int32")])
+            return gv
+
+        @Ts.function(private=True)
+        def mean(rxplaceholder: T.Tensor((T.int64(2), T.int64(3), T.int64(4), T.int64(5)), "int32"), compute: T.Tensor((T.int64(3), T.int64(4)), "int32")):
+            T.func_attr({"tirx.noalias": True})
+            rxplaceholder_red = Ts.sblock_alloc_tensor([T.int64(3), T.int64(4)], dtype="int32")
+            T_divide = Ts.sblock_alloc_tensor([T.int64(3), T.int64(4)], dtype="int64")
+            for i0, i1, i2, i3 in T.grid(T.int64(3), T.int64(4), T.int64(2), T.int64(5)):
+                with Ts.sblock("rxplaceholder_red"):
+                    ax0, ax1, k0, k3 = Ts.axis.remap("SSRR", [i0, i1, i2, i3])
+                    Ts.reads(rxplaceholder[k0, ax0, ax1, k3])
+                    Ts.writes(rxplaceholder_red[ax0, ax1])
+                    with Ts.init():
+                        rxplaceholder_red[ax0, ax1] = 0
+                    rxplaceholder_red[ax0, ax1] = rxplaceholder_red[ax0, ax1] + rxplaceholder[k0, ax0, ax1, k3]
+            for i0, i1 in T.grid(T.int64(3), T.int64(4)):
+                with Ts.sblock("T_divide"):
+                    ax0, ax1 = Ts.axis.remap("SS", [i0, i1])
+                    Ts.reads(rxplaceholder_red[ax0, ax1])
+                    Ts.writes(T_divide[ax0, ax1])
+                    T_divide[ax0, ax1] = T.Div(T.Cast("int64", rxplaceholder_red[ax0, ax1]), T.int64(10))
+            for i0, i1 in T.grid(T.int64(3), T.int64(4)):
+                with Ts.sblock("compute"):
+                    ax0, ax1 = Ts.axis.remap("SS", [i0, i1])
+                    Ts.reads(T_divide[ax0, ax1])
+                    Ts.writes(compute[ax0, ax1])
+                    compute[ax0, ax1] = T.Cast("int32", T_divide[ax0, ax1])
+    # fmt: on
+
+    mod = LegalizeOps()(Mean)
+    tvm_tirx.ir.assert_structural_equal(mod, Expected)
+
+
+@pytest.mark.skipif(not device_enabled("llvm"), reason="llvm not enabled")
+def test_variance_std_int8_no_overflow():
+    # Squared deviations (up to 60 * 60) do not fit in int8, so variance and std must keep
+    # a wider intermediate than the input dtype.
+    @I.ir_module
+    class Module:
+        @R.function
+        def main(x: R.Tensor((3, 4), "int8")):
+            var = R.variance(x, axis=[1])
+            std = R.std(x, axis=[1])
+            return (var, std)
+
+    dev = tvm_tirx.cpu()
+    vm = tvm.relax.VirtualMachine(tvm.compile(Module, target="llvm"), dev)
+    x = np.array([[-30, 30, -30, 30], [-30, -30, 30, 30], [1, 2, 3, 4]], dtype="int8")
+    var, std = vm["main"](tvm_tirx.runtime.tensor(x, dev))
+
+    count = x.shape[1]
+    wide = x.astype("int64")
+    mean = np.trunc(wide.sum(axis=1, keepdims=True) / count).astype("int64")
+    expected_var = np.trunc(((wide - mean) ** 2).sum(axis=1) / count)
+    np.testing.assert_array_equal(var.numpy(), expected_var)
+    np.testing.assert_allclose(std.numpy(), np.sqrt(expected_var), rtol=1e-6)
 
 
 def test_mean_symbolic():
