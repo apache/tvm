@@ -45,6 +45,7 @@ from tvm import relax
 from tvm.relax import script as R
 from tvm.relax.frontend.onnx import from_onnx
 from tvm.s_tir import script as Ts
+from tvm.testing import device_enabled
 from tvm_tirx import tirx
 from tvm_tirx.script import ir as I
 from tvm_tirx.script import tirx as T
@@ -8116,8 +8117,104 @@ def test_constant_value_attributes(attribute, value, dtype, tensor_type):
     check_correctness(model, opset=13, check_dtypes=True)
 
 
-# TODO(jwfromm) Current approach to dynamic expand is technically not well formed. Reenable once fixed.
-@pytest.mark.skip("Produces ill-formed IR")
+@pytest.mark.parametrize("target", ["llvm", pytest.param("cuda", marks=pytest.mark.gpu)])
+@pytest.mark.parametrize(
+    "dtype, value, shape_length, shapes",
+    [
+        ("float32", None, 1, [[3], [0]]),
+        # A symbolic input length leaves the output declaration to supply the rank.
+        ("float32", None, "rank", [[2, 3], [0, 1]]),
+        ("float32", 1.5, 3, [[2, 3, 4], [1, 5, 2], [2, 0, 3]]),
+        ("float16", -2.5, 2, [[2, 3], [3, 1]]),
+        ("int64", 2**40 + 1, 2, [[3, 2], [1, 4]]),
+        ("bool", True, 1, [[2], [4]]),
+        ("int64", -7, 0, [[]]),
+    ],
+)
+def test_constant_of_shape_runtime(target, dtype, value, shape_length, shapes):
+    """Reuse one VM for different values of the same shape tensor."""
+    if not device_enabled(target):
+        pytest.skip(f"{target} not enabled")
+
+    ndim = len(shapes[0])
+    attrs = {} if value is None else {"value": numpy_helper.from_array(np.array([value], dtype))}
+    out_type = helper.np_dtype_to_tensor_dtype(np.dtype(dtype))
+    graph = helper.make_graph(
+        [helper.make_node("ConstantOfShape", ["shape"], ["y"], **attrs)],
+        "constant_of_shape_runtime",
+        inputs=[helper.make_tensor_value_info("shape", TensorProto.INT64, [shape_length])],
+        outputs=[helper.make_tensor_value_info("y", out_type, [None] * ndim)],
+    )
+    model = helper.make_model(graph, ir_version=8, opset_imports=[helper.make_opsetid("", 17)])
+    session = onnxruntime.InferenceSession(
+        model.SerializeToString(), providers=["CPUExecutionProvider"]
+    )
+    mod = relax.transform.LegalizeOps()(from_onnx(model))
+    assert "relax.broadcast_to" not in collect_relax_call_ops(mod["main"])
+    ex = tvm.compile(mod, target=target)
+
+    def run_and_check():
+        dev = tvm_tirx.device_from_target(target)
+        vm = relax.VirtualMachine(ex, dev)
+        for dims in shapes:
+            shape = np.array(dims, dtype="int64")
+            expected = session.run(None, {"shape": shape})[0]
+            actual = vm["main"](tvm_tirx.runtime.tensor(shape, dev)).numpy()
+            np.testing.assert_array_equal(actual, expected, strict=True)
+
+    if target == "cuda":
+        tvm_tirx.testing.run_with_gpu_lock(run_and_check)
+    else:
+        run_and_check()
+
+
+@pytest.mark.parametrize("shape, input_shape", [([], ()), (["batch", 3], (2, 3))])
+def test_constant_of_shape_from_shape(shape, input_shape):
+    """Use the symbolic or empty ShapeExpr produced by Shape."""
+    graph = helper.make_graph(
+        [
+            helper.make_node("Shape", ["x"], ["shape"]),
+            helper.make_node(
+                "ConstantOfShape",
+                ["shape"],
+                ["y"],
+                value=helper.make_tensor("value", TensorProto.INT64, [1], [-7]),
+            ),
+        ],
+        "constant_of_shape_from_shape",
+        inputs=[helper.make_tensor_value_info("x", TensorProto.FLOAT, shape)],
+        outputs=[helper.make_tensor_value_info("y", TensorProto.INT64, shape)],
+    )
+    data = np.zeros(input_shape, dtype="float32")
+    check_correctness(helper.make_model(graph), {"x": data}, check_dtypes=True)
+
+
+@pytest.mark.parametrize("cond", [True, False])
+def test_constant_of_shape_after_if(cond):
+    """Different branch shapes force Shape to compute the dimensions at runtime."""
+
+    def branch(n):
+        return helper.make_graph(
+            [],
+            f"branch_{n}",
+            inputs=[],
+            outputs=[helper.make_tensor_value_info("data", TensorProto.FLOAT, [n])],
+            initializer=[numpy_helper.from_array(np.zeros(n, dtype="float32"), "data")],
+        )
+
+    graph = helper.make_graph(
+        [
+            helper.make_node("If", ["cond"], ["x"], then_branch=branch(2), else_branch=branch(3)),
+            helper.make_node("Shape", ["x"], ["shape"]),
+            helper.make_node("ConstantOfShape", ["shape"], ["y"]),
+        ],
+        "constant_of_shape_after_if",
+        inputs=[helper.make_tensor_value_info("cond", TensorProto.BOOL, [])],
+        outputs=[helper.make_tensor_value_info("y", TensorProto.FLOAT, [None])],
+    )
+    check_correctness(helper.make_model(graph), {"cond": np.array(cond)}, check_dtypes=True)
+
+
 def test_constantofshape():
     def verify_constantofshape(input_dim, value, dtype):
         fill_node = helper.make_node(
