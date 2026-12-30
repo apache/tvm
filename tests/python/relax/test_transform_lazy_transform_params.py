@@ -16,6 +16,7 @@
 # under the License.
 # ruff: noqa: F841
 import numpy as np
+import pytest
 import tvm_ffi
 
 import tvm
@@ -677,6 +678,139 @@ def test_output():
         tvm_tirx.testing.assert_allclose(expected_i, transformed_i)
 
 
+@pytest.mark.parametrize("target", ["llvm", pytest.param("cuda", marks=pytest.mark.gpu)])
+def test_lazy_shared_transform_params(target):
+    """No preprocessing is shared, so the lifted transform returns its input tuple."""
+    if not tvm_tirx.testing.device_enabled(target):
+        pytest.skip(f"{target} not enabled")
+
+    matrix = R.Tensor((2, 2), "float32")
+
+    @I.ir_module
+    class Module:
+        @R.function
+        def f1(x: matrix, w1: matrix, w2: matrix):
+            R.func_attr({"num_input": 1})
+            with R.dataflow():
+                y = x * R.permute_dims(w1) + w2
+                R.output(y)
+            return y
+
+        @R.function
+        def f2(x: matrix, w1: matrix, w2: matrix):
+            R.func_attr({"num_input": 1})
+            with R.dataflow():
+                y = x * w1 + R.permute_dims(w2)
+                R.output(y)
+            return y
+
+    lifted = relax.transform.LiftTransformParams(shared_transform=True)(Module)
+    relax.analysis.check_well_formed(lifted)
+    get_name = "test.lazy_shared_get_item"
+    set_name = "test.lazy_shared_set_item"
+    lazy = LazyTransformParams(fget_item=get_name, fset_item=set_name)(lifted)
+    relax.analysis.check_well_formed(lazy)
+
+    def run():
+        dev = tvm_tirx.device_from_target(target)
+        data = np.arange(12, dtype="float32").reshape(3, 2, 2)
+        x, w1, w2 = [tvm_tirx.runtime.tensor(a, dev) for a in data]
+        params = [w1, w2]
+        saved = {}
+        events = []
+
+        @tvm_ffi.register_global_func(get_name)
+        def get_item(i):
+            events.append(("get", i))
+            return params[i]
+
+        @tvm_ffi.register_global_func(set_name)
+        def set_item(i, value):
+            events.append(("set", i))
+            saved[i] = value
+
+        try:
+            vm = relax.VirtualMachine(tvm.compile(lazy, target=target), dev)
+            assert len(vm["transform_params"]()) == 0
+            assert events == [("get", 0), ("set", 0), ("get", 1), ("set", 1)]
+            original = relax.VirtualMachine(tvm.compile(Module, target=target), dev)
+            for name in ["f1", "f2"]:
+                expected = original[name](x, *params)
+                actual = vm[name](x, saved[0], saved[1])
+                np.testing.assert_array_equal(actual.numpy(), expected.numpy())
+        finally:
+            tvm_ffi.remove_global_func(get_name)
+            tvm_ffi.remove_global_func(set_name)
+
+    if target == "cuda":
+        tvm_tirx.testing.run_with_gpu_lock(run)
+    else:
+        run()
+
+
+@pytest.mark.parametrize("fset_item", ["set_item", None])
+def test_lazy_singleton_tuple_output(fset_item):
+    """Reuse an existing projection and preserve the nested weight as one output."""
+    weights = R.Tuple(R.Tuple(R.Tensor((2,), "float32"), R.Tensor((3,), "float32")))
+
+    @I.ir_module
+    class Identity:
+        @R.function(pure=False)
+        def transform_params(params: weights):
+            weight = params[0]
+            _ = R.call_packed("test.consume", weight, ty_args=[R.Any])
+            return params
+
+    @I.ir_module
+    class Explicit:
+        @R.function(pure=False)
+        def transform_params(params: weights):
+            weight = params[0]
+            _ = R.call_packed("test.consume", weight, ty_args=[R.Any])
+            output = (weight,)
+            return output
+
+    transform = LazyTransformParams(fset_item=fset_item)
+    after = transform(Identity)
+    relax.analysis.check_well_formed(after)
+    tvm_tirx.ir.assert_structural_equal(after, transform(Explicit))
+
+
+def test_lazy_literal_tuple_output():
+    @I.ir_module
+    class Before:
+        @R.function
+        def transform_params(params: R.Tuple(R.Tensor((2,), "float32"))):
+            weight = params[0]
+            return (weight, weight, (weight,))
+
+    @I.ir_module
+    class Bound:
+        @R.function
+        def transform_params(params: R.Tuple(R.Tensor((2,), "float32"))):
+            weight = params[0]
+            output = (weight, weight, (weight,))
+            return output
+
+    @I.ir_module
+    class Expected:
+        @R.function(pure=False)
+        def transform_params():
+            item = R.call_packed("get_item", R.prim_value(0), ty_args=[R.Any])
+            value = R.match_cast(item, R.Tensor((2,), "float32"))
+            weight = value
+            nested = (weight,)
+            _ = R.call_packed("set_item", R.prim_value(0), weight, ty_args=[R.Any])
+            _ = R.call_packed("set_item", R.prim_value(1), weight, ty_args=[R.Any])
+            _ = R.vm.kill_object(weight)
+            _ = R.call_packed("set_item", R.prim_value(2), nested, ty_args=[R.Any])
+            output = ()
+            return output
+
+    for mod in [Before, Bound]:
+        tvm_tirx.ir.assert_structural_equal(LazyTransformParams()(mod), Expected)
+
+
 def test_duplicate_outputs():
     """A tensor may be repeated in the output
 
@@ -901,6 +1035,27 @@ def test_set_output_callback_of_param():
 
     After = relax.transform.LazySetOutput()(Before)
     tvm_tirx.ir.assert_structural_equal(After, Expected)
+
+
+def test_set_output_callback_of_tuple_var():
+    @I.ir_module
+    class Before:
+        @R.function
+        def transform_params(params: R.Tuple(R.Tensor((2,), "float32"), R.Tensor((3,), "float32"))):
+            return params
+
+    @I.ir_module
+    class Expected:
+        @R.function(pure=False)
+        def transform_params(
+            params: R.Tuple(R.Tensor((2,), "float32"), R.Tensor((3,), "float32")),
+            fset_output: R.Callable([T.int64, R.Any], R.Tuple([]), purity=False),
+        ):
+            fset_output(R.prim_value(0), params[0])
+            fset_output(R.prim_value(1), params[1])
+            return ()
+
+    tvm_tirx.ir.assert_structural_equal(relax.transform.LazySetOutput()(Before), Expected)
 
 
 def test_set_output_callback_num_input():
