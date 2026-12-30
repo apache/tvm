@@ -119,6 +119,13 @@ def test_sample_categorical():
     verify_trace_roundtrip(sch, mod=elementwise)
 
 
+@pytest.mark.parametrize("decision", [-1, 4, -(1 << 32), 1 << 32])
+def test_sample_categorical_invalid_decision(decision):
+    sch = tvm.s_tir.Schedule(elementwise, seed=42, debug_mask="all")
+    with pytest.raises(ValueError, match=f"but decision is: {decision}"):
+        sch.sample_categorical([5, 2, 7, 1], [0.15, 0.55, 0.05, 0.25], decision=decision)
+
+
 def test_sample_categorical_copy():
     """Check the random variable sampling results after schedule copy"""
     n = 100
