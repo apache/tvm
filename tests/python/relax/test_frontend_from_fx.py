@@ -20,6 +20,7 @@ import operator
 import pytest
 import torch
 import torch.nn.functional as F
+import tvm_ffi
 from torch import fx
 from torch.nn import Module
 
@@ -2255,6 +2256,89 @@ def test_binary1(op, relax_op):
 
     verify_model(Binary1(op), input_info1, {}, expected_binary1)
     verify_model(Binary2(op), input_info2, {}, expected_binary2)
+
+
+def _check_binary_scalars(model, x):
+    mod = from_fx(fx.symbolic_trace(model), [(x.shape, x.dtype)])
+    vm = relax.VirtualMachine(relax.build(mod, target="llvm"), tvm_tirx.cpu())
+    # DLPack preserves bfloat16, which PyTorch cannot convert to NumPy.
+    actual = vm["main"](tvm_ffi.from_dlpack(x))
+    torch.testing.assert_close(
+        tuple(torch.from_dlpack(y) for y in actual), model(x), rtol=0, atol=0
+    )
+
+
+@pytest.mark.skipif(not tvm_tirx.testing.env.has_llvm(), reason="need llvm")
+@pytest.mark.parametrize(
+    "dtype",
+    [
+        torch.bool,
+        torch.uint8,
+        torch.int32,
+        torch.int64,
+        torch.float16,
+        torch.bfloat16,
+        torch.float32,
+        torch.float64,
+    ],
+    ids=str,
+)
+@pytest.mark.parametrize("scalar", [0.5, 2, True])
+def test_binary_python_scalar_promotion(dtype, scalar):
+    class BinaryScalars(Module):
+        def forward(self, x):
+            return x * scalar, scalar * x, x + scalar, scalar + x, x < scalar, scalar <= x
+
+    _check_binary_scalars(BinaryScalars(), torch.tensor([0, 1, 2], dtype=dtype))
+
+
+@pytest.mark.skipif(not tvm_tirx.testing.env.has_llvm(), reason="need llvm")
+def test_binary_python_scalar_bool_power():
+    class BoolPower(Module):
+        def forward(self, x):
+            return x**2, 2**x, x**0, x**True, x**0.5, 0.5**x
+
+    _check_binary_scalars(BoolPower(), torch.tensor([False, True]))
+
+
+@pytest.mark.skipif(not tvm_tirx.testing.env.has_llvm(), reason="need llvm")
+@pytest.mark.parametrize("dtype", [torch.int32, torch.float16, torch.bfloat16], ids=str)
+def test_binary_float_scalar_operand_order(dtype):
+    class BinaryScalars(Module):
+        def forward(self, x):
+            return (
+                x - 0.5,
+                0.5 - x,
+                torch.rsub(x, 1.5),
+                x / 2,
+                0.5 / x,
+                torch.div(x, 1.5, rounding_mode="trunc"),
+                torch.fmod(x, 1.5),
+                x**0.5,
+                0.5**x,
+            )
+
+    _check_binary_scalars(BinaryScalars(), torch.tensor([1, 4, 16], dtype=dtype))
+
+
+@pytest.mark.skipif(not tvm_tirx.testing.env.has_llvm(), reason="need llvm")
+def test_binary_float_scalar_tensor_constant():
+    # Build the graph directly so FX does not fold the constant expression.
+    graph = fx.Graph()
+    x = graph.get_attr("x")
+    graph.output(graph.call_function(operator.sub, (0.5, x)))
+    model = fx.GraphModule({"x": torch.tensor([1, 2, 3])}, graph)
+
+    original_dtype = torch.get_default_dtype()
+    try:
+        torch.set_default_dtype(torch.float64)
+        expected = model()
+        mod = from_fx(model, [])
+    finally:
+        torch.set_default_dtype(original_dtype)
+
+    vm = relax.VirtualMachine(relax.build(mod, target="llvm"), tvm_tirx.cpu())
+    torch.testing.assert_close(torch.from_dlpack(vm["main"]()), expected, rtol=0, atol=0)
 
 
 operator_binary_2 = [

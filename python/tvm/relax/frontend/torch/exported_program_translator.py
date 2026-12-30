@@ -100,10 +100,6 @@ class ExportedProgramImporter(BaseFXGraphImporter):
         one = relax.const(1, x.ty.dtype.dtype)
         return self.block_builder.emit(relax.op.log(relax.op.add(x, one)))
 
-    def _reciprocal(self, node: fx.Node) -> relax.Var:
-        x = self.env[node.args[0]]
-        return self.block_builder.emit(relax.op.divide(relax.const(1.0, x.ty.dtype.dtype), x))
-
     def _sqrt(self, node: fx.Node) -> relax.Var:
         x = self.env[node.args[0]]
         dtype = x.ty.dtype.dtype
@@ -1859,8 +1855,8 @@ class ExportedProgramImporter(BaseFXGraphImporter):
             "eq.Tensor": self._binary_op(relax.op.equal, operator.eq),
             "floor_divide.default": self._binary_op(relax.op.floor_divide, operator.floordiv),
             "floordiv": self._binary_op(relax.op.floor_divide, operator.floordiv),
-            "fmod.Scalar": self._fmod,
-            "fmod.Tensor": self._fmod,
+            "fmod.Scalar": self._binary_op(relax.op.mod, torch.fmod),
+            "fmod.Tensor": self._binary_op(relax.op.mod, torch.fmod),
             "logaddexp.default": self._binary_op(relax.op.log_add_exp, torch.logaddexp),
             "ge.Scalar": self._binary_op(relax.op.greater_equal, operator.ge),
             "ge.Tensor": self._binary_op(relax.op.greater_equal, operator.ge),
@@ -1884,6 +1880,7 @@ class ExportedProgramImporter(BaseFXGraphImporter):
             "minimum.default": self._binary_op(relax.op.minimum, torch.minimum),
             "remainder.Tensor": self._binary_op(relax.op.floor_mod, operator.mod),
             "remainder.Scalar": self._binary_op(relax.op.floor_mod, operator.mod),
+            "remainder.Scalar_Tensor": self._binary_op(relax.op.floor_mod, operator.mod),
             "mod": self._binary_op(relax.op.floor_mod, operator.mod),
             "mul": self._binary_op(relax.op.multiply, operator.mul),
             "mul.Tensor": self._binary_op(relax.op.multiply, operator.mul),
@@ -1894,7 +1891,7 @@ class ExportedProgramImporter(BaseFXGraphImporter):
             "outer.default": lambda node: self.block_builder.emit(
                 relax.op.outer(self.env[node.args[0]], self.env[node.args[1]])
             ),
-            "pow.Scalar": self._binary_op(relax.op.power, operator.pow),
+            "pow.Scalar": self._pow,
             "pow.Tensor_Scalar": self._pow,
             "pow.Tensor_Tensor": self._binary_op(relax.op.power, operator.pow),
             "sub": self._binary_op(relax.op.subtract, operator.sub),
