@@ -1375,9 +1375,9 @@ class SymbolicVarCollector : public relax::ExprVisitor, public relax::TypeVisito
   }
 
   void VisitBinding_(const MatchCastObj* binding) final {
-    WithMode(VisitMode(VisitMode::kProvideDefinition | VisitMode::kRequireDefinition),
-             [&]() { this->VisitType(binding->ty); });
-
+    // Collect definitions before the normal visit checks uses. A later
+    // tuple field can define a dimension used by an earlier field.
+    WithMode(VisitMode::kProvideDefinition, [&]() { this->VisitType(binding->ty); });
     relax::ExprVisitor::VisitBinding_(binding);
   }
 
