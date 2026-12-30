@@ -2298,6 +2298,56 @@ class Conv(OnnxOpConverter):
         return conv_out
 
 
+class ConvInteger(OnnxOpConverter):
+    """Convert an ONNX ConvInteger node into an int32 convolution."""
+
+    @classmethod
+    def _impl_v10(cls, bb, inputs, attr, params):
+        data = relax.op.astype(inputs[0], "int32")
+        weight = relax.op.astype(inputs[1], "int32")
+        x_zero_point, w_zero_point = inputs[2], inputs[3]
+
+        if x_zero_point is not None:
+            if x_zero_point.ty.ndim != 0:
+                raise ValueError("ConvInteger input zero point must be a scalar.")
+            data = relax.op.subtract(data, relax.op.astype(x_zero_point, "int32"))
+
+        if w_zero_point is not None:
+            w_zero_point = bb.normalize(relax.op.astype(w_zero_point, "int32"))
+            if w_zero_point.ty.ndim == 1:
+                weight_shape = inputs[1].ty.shape
+                # Reshape to the output channel count so a vector of the wrong length
+                # cannot silently broadcast as a scalar.
+                w_zero_point = relax.op.reshape(
+                    w_zero_point, [weight_shape.values[0]] + [1] * (inputs[1].ty.ndim - 1)
+                )
+            elif w_zero_point.ty.ndim != 0:
+                raise ValueError("ConvInteger weight zero point must be a scalar or a vector.")
+            weight = relax.op.subtract(weight, w_zero_point)
+
+        # Padding the centered input with zero represents the input zero point.
+        # Both operands are int32, so the convolution also accumulates in int32.
+        data = bb.normalize(data)
+        weight = bb.normalize(weight)
+        if attr.get("auto_pad") in (b"SAME_UPPER", b"SAME_LOWER"):
+            mode = attr.pop("auto_pad")
+            spatial = data.ty.shape.values[2:]
+            kernel = attr.get("kernel_shape", weight.ty.shape.values[2:])
+            strides = attr.get("strides", [1] * len(spatial))
+            dilations = attr.get("dilations", [1] * len(spatial))
+            before, after = [0, 0], [0, 0]
+            for size, k, stride, dilation in zip(spatial, kernel, strides, dilations):
+                # Keep the last window's extent symbolic, including exact stride multiples.
+                remaining = (size - 1) % stride + 1
+                total = tirx.max((k - 1) * dilation + 1 - remaining, 0)
+                before.append(total // 2)
+                after.append(total - total // 2)
+            if mode == b"SAME_LOWER":
+                before, after = after, before
+            data = bb.emit_te(topi.nn.pad, data, before, after, 0)
+        return Conv._impl_v11(bb, [data, weight, None], attr, params)
+
+
 class QLinearConv(OnnxOpConverter):
     """Converts an onnx QLinearConv node into an equivalent Relax expression."""
 
@@ -7025,6 +7075,7 @@ def _get_convert_map():
         "GlobalLpPool": GlobalLpPool,
         "MaxUnpool": MaxUnpool,
         "Conv": Conv,
+        "ConvInteger": ConvInteger,
         "ConvTranspose": ConvTranspose,
         "QLinearConv": QLinearConv,
         "Flatten": Flatten,

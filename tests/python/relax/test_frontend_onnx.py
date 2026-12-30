@@ -5301,6 +5301,125 @@ def test_conv_numerical(nd, groups, auto_pad, stride, dilation, pad, bias):
     check_correctness(model, opset=14, atol=1e-4)
 
 
+def _make_conv_integer_model(
+    data, weight, data_zero_point, weight_zero_point, output_shape, **attrs
+):
+    names = ["x", "w", "x_zero_point", "w_zero_point"]
+    values = [data, weight, data_zero_point, weight_zero_point]
+    inputs = [name if value is not None else "" for name, value in zip(names, values)]
+    while not inputs[-1]:
+        inputs.pop()
+    graph = helper.make_graph(
+        [helper.make_node("ConvInteger", inputs, ["y"], **attrs)],
+        "conv_integer_test",
+        [
+            helper.make_tensor_value_info(
+                "x", helper.np_dtype_to_tensor_dtype(data.dtype), data.shape
+            )
+        ],
+        [helper.make_tensor_value_info("y", TensorProto.INT32, output_shape)],
+        initializer=[
+            numpy_helper.from_array(value, name)
+            for name, value in zip(names[1:], values[1:])
+            if value is not None
+        ],
+    )
+    return helper.make_model(graph, opset_imports=[helper.make_opsetid("", 10)], ir_version=8)
+
+
+def _check_conv_integer(model, data, expected):
+    mod = from_onnx(model)
+    executable = tvm.compile(relax.transform.LegalizeOps()(mod), target="llvm")
+    vm = relax.VirtualMachine(executable, tvm_tirx.cpu())
+    actual = vm["main"](tvm_tirx.runtime.tensor(data)).numpy()
+    assert actual.dtype == np.dtype("int32")
+    np.testing.assert_array_equal(actual, expected)
+
+
+@pytest.mark.parametrize("with_padding", [False, True])
+def test_conv_integer_onnx_examples(with_padding):
+    data = np.arange(2, 11, dtype="uint8").reshape(1, 1, 3, 3)
+    data_zero_point = np.array(1, dtype="uint8")
+    if with_padding:
+        weight = np.ones((2, 1, 2, 2), dtype="uint8")
+        weight_zero_point = np.array([0, 1], dtype="uint8")
+        attrs = {"pads": [1, 1, 1, 1]}
+        expected = np.array(
+            [[[[1, 3, 5, 3], [5, 12, 16, 9], [11, 24, 28, 15], [7, 15, 17, 9]], [[0] * 4] * 4]],
+            dtype="int32",
+        )
+    else:
+        weight = np.ones((1, 1, 2, 2), dtype="uint8")
+        weight_zero_point = None
+        attrs = {}
+        expected = np.array([[[[12, 16], [24, 28]]]], dtype="int32")
+    model = _make_conv_integer_model(
+        data, weight, data_zero_point, weight_zero_point, expected.shape, **attrs
+    )
+    _check_conv_integer(model, data, expected)
+
+
+def test_conv_integer_grouped():
+    data = np.array([[[2, 5, 8], [7, 3, 1]]], dtype="uint8")
+    weight = np.array([[[-4, 2]], [[5, -2]], [[-128, 2]], [[3, 127]]], dtype="int8")
+    data_zero_point = np.array(5, dtype="uint8")
+    weight_zero_point = np.array([-3, 2, -1, 4], dtype="int8")
+    expected = np.array([[[3, 15], [-9, -12], [-260, 242], [-248, -490]]], dtype="int32")
+    model = _make_conv_integer_model(
+        data, weight, data_zero_point, weight_zero_point, expected.shape, group=2
+    )
+    _check_conv_integer(model, data, expected)
+
+
+@pytest.mark.parametrize("mode", ["SAME_UPPER", "SAME_LOWER"])
+def test_conv_integer_symbolic_same(mode):
+    data = np.arange(110, 146, dtype="uint8").reshape(1, 4, 9)
+    weight = np.arange(-12, 12, dtype="int8").reshape(6, 2, 2)
+    x_zero = np.array(127, dtype="uint8")
+    w_zero = np.array([-3, 2, -1, 4, 5, -6], dtype="int8")
+    model = _make_conv_integer_model(
+        data, weight, x_zero, w_zero, [1, 6, "Y"], group=2, strides=[4], auto_pad=mode
+    )
+    model.graph.input[0].type.tensor_type.shape.dim[2].dim_param = "W"
+    mod = from_onnx(model)
+    executable = tvm.compile(relax.transform.LegalizeOps()(mod), target="llvm")
+    vm = relax.VirtualMachine(executable, tvm_tirx.cpu())
+
+    # Widths 5 and 9 need one extra element. Widths 6 and 8 need no padding.
+    for width in (5, 6, 8, 9):
+        x = data[:, :, :width].copy()
+        centered = x.astype("int32") - x_zero
+        if width in (5, 9):
+            padding = (0, 1) if mode == "SAME_UPPER" else (1, 0)
+            centered = np.pad(centered, [(0, 0), (0, 0), padding])
+        expected = np.empty((1, 6, (width + 3) // 4), dtype="int32")
+        for channel in range(6):
+            start = (channel // 3) * 2
+            kernel = weight[channel].astype("int32") - w_zero[channel]
+            for i in range(expected.shape[2]):
+                window = centered[0, start : start + 2, i * 4 : i * 4 + 2]
+                expected[0, channel, i] = np.sum(window * kernel)
+        actual = vm["main"](tvm_tirx.runtime.tensor(x)).numpy()
+        assert actual.dtype == np.dtype("int32")
+        np.testing.assert_array_equal(actual, expected)
+
+
+@pytest.mark.parametrize(
+    ("data_zero_point", "weight_zero_point", "message"),
+    [
+        (np.array([0], dtype="uint8"), None, "input zero point must be a scalar"),
+        (None, np.array([0], dtype="uint8"), "Reshape expects the new shape"),
+        (None, np.array([[0, 1]], dtype="uint8"), "weight zero point must be a scalar or a vector"),
+    ],
+)
+def test_conv_integer_invalid_zero_points(data_zero_point, weight_zero_point, message):
+    data = np.ones((1, 1, 3), dtype="uint8")
+    weight = np.ones((2, 1, 2), dtype="uint8")
+    model = _make_conv_integer_model(data, weight, data_zero_point, weight_zero_point, (1, 2, 2))
+    with pytest.raises(ValueError, match=message):
+        from_onnx(model)
+
+
 def _make_conv_transpose_model(
     nd, groups, auto_pad, stride, dilation, pad, bias, output_pad, spatial_extent=8
 ):
