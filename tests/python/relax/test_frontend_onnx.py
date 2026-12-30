@@ -4875,6 +4875,29 @@ def test_prelu():
     _assert_prelu_ir([4, 5], ExpectedMultiAxisSlope, input_shape=(2, 3, 4, 5))
 
 
+@pytest.mark.parametrize("value", [-2.0, 2.0])
+@pytest.mark.parametrize("slope_as_input", [False, True], ids=["initializer", "runtime"])
+def test_prelu_scalar_input(value, slope_as_input):
+    graph_inputs = [helper.make_tensor_value_info("x", TensorProto.FLOAT, [])]
+    inputs = {"x": np.array(value, dtype="float32")}
+    initializers = []
+    if slope_as_input:
+        graph_inputs.append(helper.make_tensor_value_info("slope", TensorProto.FLOAT, []))
+        inputs["slope"] = np.array(0.5, dtype="float32")
+    else:
+        initializers.append(helper.make_tensor("slope", TensorProto.FLOAT, [], [0.5]))
+
+    graph = helper.make_graph(
+        [helper.make_node("PRelu", ["x", "slope"], ["y"])],
+        "prelu_scalar_input",
+        graph_inputs,
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT, [])],
+        initializer=initializers,
+    )
+    model = helper.make_model(graph)
+    check_correctness(model, inputs=inputs, opset=13, check_dtypes=True)
+
+
 def test_prelu_lower_rank_slope():
     input_shape = (1, 4, 3, 3)
     slope_shape = (4, 1, 1)
