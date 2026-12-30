@@ -16,6 +16,7 @@
 # under the License.
 # ruff: noqa: F841
 import numpy as np
+import pytest
 
 import tvm
 import tvm_tirx
@@ -24,6 +25,7 @@ import tvm_tirx.testing
 from tvm import relax
 from tvm.relax import script as R
 from tvm.s_tir import script as Ts
+from tvm.testing import device_enabled
 from tvm_tirx.ir import TupleType as _TupleType
 from tvm_tirx.script import ir as I
 from tvm_tirx.script import tirx as T
@@ -389,6 +391,106 @@ def test_fold_multiple_relax_ops_with_data_dependent_reshape():
 
     after = relax.transform.FoldConstant()(before)
     tvm_tirx.ir.assert_structural_equal(after, expected)
+
+
+@pytest.mark.parametrize("target", ["llvm", pytest.param("cuda", marks=pytest.mark.gpu)])
+def test_fold_dynamic_strided_slice(target):
+    """Speculative legalization must discard the shape function and its bindings."""
+    if not device_enabled(target):
+        pytest.skip(f"{target} not enabled")
+
+    @I.ir_module
+    class Module:
+        @R.function
+        def main(
+            x: R.Tensor((8, 8), "float32"),
+            begin: R.Tensor((2,), "int64"),
+            end: R.Tensor((2,), "int64"),
+            strides: R.Tensor((2,), "int64"),
+        ):
+            with R.dataflow():
+                gv = R.dynamic_strided_slice(x, begin, end, strides)
+                R.output(gv)
+            return gv
+
+    after = relax.transform.FoldConstant()(Module)
+    relax.analysis.check_well_formed(after)
+    assert [gv.name_hint for gv in after.functions] == ["main"]
+    tvm_tirx.ir.assert_structural_equal(after, Module)
+
+    def run_and_check():
+        dev = tvm_tirx.device_from_target(target)
+        x = np.arange(64, dtype="float32").reshape(8, 8)
+        indices = [np.array(v, dtype="int64") for v in ([1, 0], [8, 7], [2, 3])]
+        args = [tvm_tirx.runtime.tensor(v, dev) for v in [x, *indices]]
+        for mod in (Module, after):
+            vm = relax.VirtualMachine(tvm.compile(mod, target=target), dev)
+            np.testing.assert_array_equal(vm["main"](*args).numpy(), x[1:8:2, 0:7:3])
+
+    if target == "cuda":
+        tvm_tirx.testing.run_with_gpu_lock(run_and_check)
+    else:
+        run_and_check()
+
+
+def test_fold_discards_bindings_on_success():
+    """Even a foldable call_tir can be accompanied by unrelated bindings."""
+    from tvm import topi
+
+    @I.ir_module
+    class Module:
+        @R.function
+        def main():
+            with R.dataflow():
+                gv = R.nn.relu(R.const([-3, 2], "float32"))
+                R.output(gv)
+            return gv
+
+    @Ts.function(private=True)
+    def auxiliary(x: T.Tensor((2,), "float32"), y: T.Tensor((2,), "float32")):
+        for i in range(2):
+            y[i] = x[i]
+
+    op = tvm_tirx.ir.Op.get("relax.nn.relu")
+    original = op.get_attr("FLegalize")
+
+    def legalize(bb, call):
+        # Write directly to the context module before emit_te triggers copy-on-write.
+        bb.get()["auxiliary"] = auxiliary
+        tmp = bb.emit_te(topi.identity, *call.args)
+        bb.match_cast(tmp, tmp.ty)
+        return original(bb, call)
+
+    op.set_attr("FLegalize", legalize, override=True)
+    try:
+        after = relax.transform.FoldConstant()(Module)
+    finally:
+        op.set_attr("FLegalize", original, override=True)
+
+    relax.analysis.check_well_formed(after)
+    assert [gv.name_hint for gv in after.functions] == ["main"]
+    assert not after["main"].body.blocks
+    tvm_tirx.ir.assert_structural_equal(after["main"].body.body, relax.const([0, 2], "float32"))
+
+
+def test_fold_concat_bound_tuple():
+    """A legalizer can look through bindings of its arguments."""
+
+    @I.ir_module
+    class Module:
+        @R.function
+        def main():
+            with R.dataflow():
+                values = (R.const([1, 2], "float32"), R.const([3, 4], "float32"))
+                alias = values
+                gv = R.concat(alias, axis=0)
+                R.output(gv)
+            return gv
+
+    after = relax.transform.FoldConstant()(Module)
+    tvm_tirx.ir.assert_structural_equal(
+        after["main"].body.body, relax.const([1, 2, 3, 4], "float32")
+    )
 
 
 def test_unsupported_fold_ops_legalized_to_multiple_calls():
