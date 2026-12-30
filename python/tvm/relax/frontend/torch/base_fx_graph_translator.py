@@ -927,6 +927,12 @@ class BaseFXGraphImporter(metaclass=abc.ABCMeta):
             else:
                 bias = x
             res = bias if res is None else self.block_builder.emit(relax.op.add(bias, res))
+        if alpha == 0:
+            shape = [self.shape_of(y)[0], self.shape_of(z)[1]]
+            if res is None:
+                res = self.block_builder.emit(relax.op.zeros(shape, x.ty.dtype))
+            else:
+                res = self.block_builder.emit(relax.op.broadcast_to(res, shape))
         return res
 
     def _avg_pool1d_impl(
