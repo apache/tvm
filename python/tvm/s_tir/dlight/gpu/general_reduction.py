@@ -21,15 +21,41 @@ import tvm_ffi
 
 from tvm import s_tir
 from tvm_tirx import sym, tirx
-from tvm_tirx.ir import Range
+from tvm_tirx.ir import IntImm, Range
 from tvm_tirx.runtime import MemoryScope
 from tvm_tirx.target import Target
 
-from ..analysis import get_root_block, normalize_function
-from ..base import try_inline_contiguous_spatial
+from ..analysis import (
+    SBlockInfo,
+    collect_vars_used_in_prim_expr,
+    get_root_block,
+    normalize_function,
+)
+from ..base import get_extent, try_inline_contiguous_spatial
 from .base import GPUScheduleRule
 
 _SCOPE_GLOBAL = MemoryScope("global")
+_is_reduction_block = tvm_ffi.get_global_func("s_tir.schedule.IsReductionBlock")
+
+
+def _has_symbolic_row_reshape(sch: s_tir.Schedule, block_infos: list[SBlockInfo]) -> bool:
+    """Check whether the output reshape mixes axes in a symbolic row index."""
+    if len(block_infos) < 3 or not block_infos[-2].is_injective():
+        return False
+    reduction = next((block for block in block_infos[:-2] if block.is_reduction()), None)
+    last = block_infos[-1]
+    if reduction is None or not last.is_layout_transform(sch):
+        return False
+    dom_kind = reduction.dom_kind()
+    num_leading_s = len(dom_kind) - len(dom_kind.lstrip("S"))
+    block = sch.get(last.block_rv)
+    iters = {it.var for it in block.iter_vars}
+    return any(
+        isinstance(axis.begin, tirx.FloorDiv | tirx.FloorMod)
+        and not isinstance(axis.begin.b, IntImm)
+        and len(collect_vars_used_in_prim_expr(axis.begin) & iters) > 1
+        for axis in block.reads[0].region[:num_leading_s]
+    )
 
 
 class GeneralReduction(GPUScheduleRule):
@@ -56,8 +82,24 @@ class GeneralReduction(GPUScheduleRule):
 
         sch = s_tir.Schedule(func)
         block_infos = normalize_function(sch)
+        if not block_infos:
+            return None
+        if _has_symbolic_row_reshape(sch, block_infos):
+            # Folding a non-unit group axis into the channels changes the
+            # normalized iteration space of the epilogue.
+            if len(block_infos[-2].iters) != len(block_infos[-1].iters):
+                return None
+            # Preserve the epilogue's row index. Forward inlining can turn i
+            # into (i * c + j) // c, which spans extra rows when compute_at
+            # considers the padded thread tile.
+            try:
+                sch.reverse_compute_inline(block_infos[-1].block_rv)
+            except s_tir.schedule.ScheduleError:
+                return None
+            block_infos.pop()
+
         block_infos = try_inline_contiguous_spatial(sch, block_infos)
-        if block_infos is None or len(block_infos) == 0:
+        if not block_infos:
             return None
 
         dom_kind = block_infos[0].dom_kind()
@@ -216,7 +258,14 @@ class GeneralReduction(GPUScheduleRule):
             for i, _ in enumerate(sch.get(block).writes):
                 sch.set_scope(block, tensor_index=i, storage_scope="shared")
             sch.compute_at(block, bx, preserve_unit_loops=True)
-            r_loop = sch.fuse(*sch.get_loops(block)[-num_trailing_r:])
+            # An already inlined reshape can make the new bindings non-affine.
+            # Only spatial loops inside blockIdx.x size the shared tile.
+            loops = sch.get_loops(block)
+            if not _is_reduction_block(sch, block, get_root_block(sch)) or any(
+                not isinstance(get_extent(sch, loop), int) for loop in loops[1:-num_trailing_r]
+            ):
+                return None
+            r_loop = sch.fuse(*loops[-num_trailing_r:])
             r_loop, tx = sch.split(r_loop, [None, len_tx])
             sch.reorder(tx, r_loop)
             sch.bind(tx, "threadIdx.x")

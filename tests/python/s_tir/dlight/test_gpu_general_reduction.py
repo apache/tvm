@@ -17,14 +17,20 @@
 # pylint: disable=missing-docstring
 # ruff: noqa: E501, F841
 
+import pytest
+import tvm_ffi
+
+import tvm
 import tvm_tirx
 import tvm_tirx.testing
+from tvm import s_tir, te, topi
 from tvm.s_tir import dlight as dl
 from tvm.s_tir import script as Ts
 from tvm_tirx.ir import IRModule, assert_structural_equal
 from tvm_tirx.script import ir as I
 from tvm_tirx.script import tirx as T
 from tvm_tirx.target import Target
+from tvm_tirx.testing import env
 
 
 def _check(mod_before: IRModule, mod_after: IRModule):
@@ -596,6 +602,105 @@ def test_group_norm():
                             Ts.writes(T_reshape[0, v1])
                             T_reshape[0, v1] = (A[0, v1] - A_red_temp_v0_shared[0, v1 // 64] * T.float32(0.015625)) * T.rsqrt(A_red_temp_v1_shared[0, v1 // 64] * T.float32(0.015625) - A_red_temp_v0_shared[0, v1 // 64] * T.float32(0.015625) * (A_red_temp_v0_shared[0, v1 // 64] * T.float32(0.015625)) + T.float32(1.0000000000000001e-05)) * B[v1] + C[v1]
     _check(Before, After)
+
+
+def _make_group_norm(n, c, num_groups):
+    x = te.placeholder((n, c), "float16", name="x")
+    w = te.placeholder((c,), "float16", name="w")
+    b = te.placeholder((c,), "float16", name="b")
+    y = topi.nn.group_norm(x, w, b, num_groups=num_groups, channel_axis=1, axes=[])
+    return te.create_function([x, w, b, y])
+
+
+def test_dynamic_group_norm():
+    target = Target("nvidia/geforce-rtx-3090-ti")
+    n, c = te.var("n", "int64"), te.var("c", "int64")
+    sch = dl.gpu.GeneralReduction().apply(_make_group_norm(n, c, 1), target, False)
+    assert sch is not None
+    reduction, epilogue = sch.get_child_blocks(sch.get_sblock("root"))
+    bx, row, tx, _ = sch.get_loops(reduction)
+    assert sch.get(bx).annotations["thread_binding"] == "blockIdx.x"
+    assert sch.get(tx).annotations["thread_binding"] == "threadIdx.x"
+    # The padded channel tile must not make a block reduce additional rows.
+    assert sch.get(row).end == 1
+    assert sch.get(sch.get_loops(epilogue)[0]).same_as(sch.get(bx))
+
+
+def test_group_norm_fixed_batch_dynamic_channels():
+    # The original inline order is still valid when the row index wraps at a constant.
+    func = _make_group_norm(16, te.var("c", "int64"), 1)
+    target = Target("nvidia/geforce-rtx-3090-ti")
+    assert dl.gpu.GeneralReduction().apply(func, target, False) is not None
+
+
+def test_group_norm_mixed_index_types():
+    # The unit loop from layout alignment is int64, while the batch axis is int32.
+    # A cast in the computed row binding can make the reduction non-affine.
+    mod = IRModule({"main": _make_group_norm(16, 24, 2)})
+    target = Target("nvidia/geforce-rtx-3090-ti")
+    scheduled = dl.ApplyDefaultSchedule(
+        dl.gpu.GeneralReduction(), dl.gpu.Fallback(), target=target
+    )(mod)
+    assert scheduled["main"].attrs["tirx.is_scheduled"]
+
+
+def test_dynamic_group_norm_folded_group_axis():
+    n, c = te.var("n", "int64"), te.var("c", "int64")
+    func = _make_group_norm(n, 2 * c, 2)
+    target = Target("nvidia/geforce-rtx-3090-ti")
+    assert dl.gpu.GeneralReduction().apply(func, target, False) is None
+    assert dl.gpu.Fallback().apply(func, target, False) is not None
+
+
+@pytest.mark.parametrize("dynamic_channels", [True, False])
+def test_group_norm_inlined_epilogue(dynamic_channels):
+    n = te.var("n", "int64")
+    c = te.var("c", "int64") if dynamic_channels else 11
+    # Once the epilogue is inlined, compute_at can produce a non-affine
+    # binding (symbolic c) or require 2 * n - 1 rows in shared memory (c = 11).
+    sch = s_tir.Schedule(_make_group_norm(n, c, 1))
+    sch.compute_inline(sch.get_sblock("T_group_norm"))
+    func = sch.mod["main"]
+    target = Target("nvidia/geforce-rtx-3090-ti")
+    assert dl.gpu.GeneralReduction().apply(func, target, False) is None
+    assert dl.gpu.Fallback().apply(func, target, False) is not None
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not env.has_cuda(), reason="need cuda")
+@pytest.mark.parametrize("num_groups", [1, 2])
+@pytest.mark.parametrize("dtype", ["float16", "float32"])
+def test_dynamic_group_norm_cuda(num_groups, dtype):
+    torch = pytest.importorskip("torch")
+    if not torch.cuda.is_available():
+        pytest.skip("need PyTorch with CUDA")
+    from tvm.relax.frontend.torch import from_exported_program
+
+    class GroupNorm(torch.nn.Module):
+        def forward(self, x, w, b):
+            return torch.nn.functional.group_norm(x, num_groups, weight=w, bias=b)
+
+    generator = torch.Generator(device="cuda").manual_seed(21345)
+    torch_dtype = getattr(torch, dtype)
+
+    def inputs(batch, channels):
+        return tuple(
+            torch.randn(shape, dtype=torch_dtype, device="cuda", generator=generator)
+            for shape in ((batch, channels), (channels,), (channels,))
+        )
+
+    model = GroupNorm()
+    example = inputs(16, 11 * num_groups)
+    d = torch.export.Dim.AUTO
+    ep = torch.export.export(
+        model, example, dynamic_shapes=({0: d, 1: d}, {0: d}, {0: d}), strict=False
+    )
+    exe = tvm.compile(from_exported_program(ep), target="cuda")
+    vm = tvm.relax.VirtualMachine(exe, tvm_tirx.cuda(0))
+    tol = 2e-3 if dtype == "float16" else 1e-5
+    for args in (example, inputs(3, 7 * num_groups), inputs(5, 257 * num_groups)):
+        result = vm["main"](*(tvm_ffi.from_dlpack(arg) for arg in args))
+        torch.testing.assert_close(torch.from_dlpack(result[0]), model(*args), rtol=tol, atol=tol)
 
 
 def test_logsumexp():
