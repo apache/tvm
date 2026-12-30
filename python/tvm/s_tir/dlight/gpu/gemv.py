@@ -57,7 +57,7 @@ class GEMV(GPUScheduleRule):
             epilogue = None
         elif len(block_infos) == 2:
             epilogue = block_infos[1]
-            if not epilogue.is_injective():
+            if not epilogue.is_supported_reduction_epilogue(sch):
                 return None
         else:
             return None
