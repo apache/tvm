@@ -191,7 +191,14 @@ Type InferTypeTopK(const CallObj* call_node) {
 
   std::vector<Type> output_tys;
   output_tys.reserve(2);
-  if (data_shape == nullptr) {
+  if (ndim == 0) {
+    if (axis != 0 && axis != -1) {
+      TVM_FFI_VISIT_THROW(ValueError, call) << "Scalar topk expects axis 0 or -1, got " << axis;
+    }
+    ShapeExpr scalar_shape(ffi::Array<PrimExpr>{});
+    output_tys.push_back(TensorType(scalar_shape, data_ty->dtype, data_ty->vdevice));
+    output_tys.push_back(TensorType(scalar_shape, indices_type, data_ty->vdevice));
+  } else if (data_shape == nullptr) {
     output_tys.push_back(TensorType(data_ty->dtype, data_ty->ndim, data_ty->vdevice));
     output_tys.push_back(TensorType(indices_type, data_ty->ndim, data_ty->vdevice));
   } else {

@@ -126,6 +126,15 @@ class SortScanDispatcher(BackendDispatcher):
                 **kwargs,
             )
         if call.op.name == "relax.topk":
+            data = call.args[0]
+            if data.ty.ndim == 0:
+                # A scalar has a single element and no axis for TOPI to sort.
+                if call.attrs.ret_type == "values":
+                    return data
+                indices = relax.op.zeros_like(data, dtype=call.attrs.dtype)
+                if call.attrs.ret_type == "indices":
+                    return indices
+                return relax.Tuple([data, self.builder_.emit(indices)])
             tgt = self._get_target(call.ty)
             te_func = topi.topk
             kwargs = {"target": tgt} if self.is_gpu_target(tgt) else {}
@@ -136,7 +145,7 @@ class SortScanDispatcher(BackendDispatcher):
                 te_func = topi.gpu.topk
             tir_call = self.builder_.call_te(
                 te_func,
-                call.args[0],
+                data,
                 k=call.attrs.k,
                 axis=call.attrs.axis,
                 ret_type=call.attrs.ret_type,

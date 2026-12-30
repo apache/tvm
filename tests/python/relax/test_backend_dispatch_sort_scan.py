@@ -335,6 +335,26 @@ def test_dispatch_topk():
     assert_structural_equal(mod, expected_mod)
 
 
+@pytest.mark.skipif(not tvm_tirx.testing.env.has_llvm(), reason="need llvm for the host module")
+@pytest.mark.parametrize("axis, ret_type", [(0, "both"), (-1, "values"), (-1, "indices")])
+def test_dispatch_topk_scalar(axis, ret_type):
+    x = relax.Var("x", relax.TensorType((), "float32"))
+    bb = relax.BlockBuilder()
+    with bb.function("main", [x]):
+        out = relax.op.topk(x, k=1, axis=axis, ret_type=ret_type, dtype="int64")
+        bb.emit_func_output(bb.emit(out))
+
+    vm = relax.VirtualMachine(tvm.compile(bb.get(), target="llvm"), tvm_tirx.cpu())
+    data = np.array(-3.5, dtype="float32")
+    result = vm["main"](tvm_tirx.runtime.tensor(data))
+    if ret_type != "indices":
+        values = result[0] if ret_type == "both" else result
+        np.testing.assert_array_equal(values.numpy(), data, strict=True)
+    if ret_type != "values":
+        indices = result[1] if ret_type == "both" else result
+        np.testing.assert_array_equal(indices.numpy(), np.array(0, dtype="int64"), strict=True)
+
+
 def test_dispatch_topk_cuda():
     @I.ir_module
     class Before:
