@@ -6048,6 +6048,10 @@ def test_std():
         def forward(self, x):
             return torch.std(x)
 
+    class StdEmptyDim(Module):
+        def forward(self, x):
+            return torch.std(x, dim=(), unbiased=False)
+
     @tvm_tirx.script.ir_module
     class Expected:
         @R.function
@@ -6061,12 +6065,17 @@ def test_std():
             return gv
 
     verify_model(Std(), [([5, 3], "float32")], {}, Expected)
+    verify_model(StdEmptyDim(), [([5, 3], "float32")], {}, Expected)
 
 
 def test_var():
     class Var(Module):
         def forward(self, x):
             return torch.var(x)
+
+    class VarEmptyDim(Module):
+        def forward(self, x):
+            return torch.var(x, dim=[], unbiased=False)
 
     @tvm_tirx.script.ir_module
     class Expected:
@@ -6081,6 +6090,7 @@ def test_var():
             return gv
 
     verify_model(Var(), [([5, 3], "float32")], {}, Expected)
+    verify_model(VarEmptyDim(), [([5, 3], "float32")], {}, Expected)
 
 
 @pytest.mark.parametrize(

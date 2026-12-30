@@ -1954,19 +1954,25 @@ class BaseFXGraphImporter(metaclass=abc.ABCMeta):
         keepdim = args[2] if len(node.args) > 2 else node.kwargs.get("keepdim", False)
         return self.block_builder.emit(relax.op.prod(x, dim, keepdims=keepdim))
 
+    @staticmethod
+    def _reduction_dim(args, kwargs):
+        """PyTorch treats an empty list or tuple of axes as a reduction over all axes."""
+        dim = args[1] if len(args) > 1 else kwargs.get("dim")
+        if isinstance(dim, list | tuple) and len(dim) == 0:
+            return None
+        return dim
+
     def _std(self, node: fx.Node) -> relax.Var:
         args = self.retrieve_args(node)
         x = args[0]
-        dim = args[1] if len(node.args) > 1 else node.kwargs.get("dim", None)
+        dim = self._reduction_dim(args, node.kwargs)
         keepdim = args[2] if len(node.args) > 2 else node.kwargs.get("keepdim", False)
         return self.block_builder.emit(relax.op.std(x, dim, keepdims=keepdim))
 
     def _sum(self, node: fx.Node) -> relax.Var:
         args = self.retrieve_args(node)
         x = args[0]
-        dim = args[1] if len(node.args) > 1 else node.kwargs.get("dim", None)
-        if isinstance(dim, list | tuple) and len(dim) == 0:
-            dim = None
+        dim = self._reduction_dim(args, node.kwargs)
         keepdim = args[2] if len(node.args) > 2 else node.kwargs.get("keepdim", False)
         dtype = node.kwargs.get("dtype", None)
         if dtype is not None:
@@ -1997,14 +2003,14 @@ class BaseFXGraphImporter(metaclass=abc.ABCMeta):
             return self._var_correction(node)
         args = self.retrieve_args(node)
         x = args[0]
-        dim = args[1] if len(node.args) > 1 else node.kwargs.get("dim", None)
+        dim = self._reduction_dim(args, node.kwargs)
         keepdim = args[2] if len(node.args) > 2 else node.kwargs.get("keepdim", False)
         return self.block_builder.emit(relax.op.variance(x, dim, keepdims=keepdim))
 
     def _var_correction(self, node: fx.Node) -> relax.Var:
         args = self.retrieve_args(node)
         x = args[0]
-        dim = args[1] if len(node.args) > 1 else node.kwargs.get("dim", None)
+        dim = self._reduction_dim(args, node.kwargs)
         keepdim = node.kwargs.get("keepdim", False)
         correction = node.kwargs.get("correction", None)
         if correction is None:

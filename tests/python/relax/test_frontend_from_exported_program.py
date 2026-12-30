@@ -7619,6 +7619,18 @@ def test_var():
     verify_model(Var(), example_args, {}, Expected)
 
 
+@pytest.mark.skipif(not env.has_llvm(), reason="need llvm")
+@pytest.mark.parametrize("op", [torch.var, torch.std])
+@pytest.mark.parametrize("kwargs", [{}, {"correction": 0, "keepdim": True}, {"correction": 2}])
+def test_var_std_empty_dim(op, kwargs):
+    class Reduction(Module):
+        def forward(self, x):
+            return op(x, dim=(), **kwargs)
+
+    x = torch.tensor([[1.0, 2.0], [3.0, 4.0]])
+    verify_model_numerically(Reduction(), (x,), rtol=1e-6)
+
+
 def test_var_correction():
     class VarCorrection2(Module):
         def forward(self, x):
