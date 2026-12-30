@@ -17,6 +17,8 @@
 # pylint: disable=missing-docstring
 """A fallback schedule rule for GPU operators."""
 
+from math import prod
+
 import tvm_ffi
 
 import tvm_tirx
@@ -26,7 +28,7 @@ from tvm_tirx.ir import Range
 from tvm_tirx.target import Target
 
 from .. import base
-from ..analysis import normalize_function
+from ..analysis import SBlockInfo, collect_block_iter_vars_used_in_access_region, normalize_function
 from ..base import try_inline
 from .base import GPUScheduleRule
 
@@ -72,10 +74,97 @@ def _has_zero_extent_loop(stmt: tvm_tirx.ir.Stmt) -> bool:
     return found
 
 
+def _is_expensive(block: s_tir.SBlock) -> bool:
+    """Check the current scalar value after earlier blocks have been inlined."""
+    if len(block.body) != 1 or not isinstance(block.body[0], tvm_tirx.ir.TensorStore):
+        return False
+    # Count arithmetic in the value only. Stop early on expensive intrinsics or
+    # a chain longer than a multiply-add and one other simple operation.
+    operations = 0
+
+    def visit_arithmetic(expr):
+        nonlocal operations
+        operations += 1
+        if operations >= 4:
+            return tvm_ffi.VisitInterrupt(expr)
+        return None
+
+    def visit_call(call: tvm_tirx.ir.Call):
+        if isinstance(call.op, tvm_tirx.ir.Op) and call.op.name in {
+            "prim.exp",
+            "prim.exp2",
+            "prim.exp10",
+            "prim.log",
+            "prim.log2",
+            "prim.log10",
+            "prim.log1p",
+            "prim.pow",
+            "prim.sqrt",
+            "prim.rsqrt",
+            "prim.sin",
+            "prim.cos",
+            "prim.tan",
+            "prim.sinh",
+            "prim.cosh",
+            "prim.tanh",
+            "prim.sigmoid",
+            "prim.erf",
+        }:
+            return tvm_ffi.VisitInterrupt(call)
+        return None
+
+    result = tvm_ffi.structural_walk(
+        block.body[0].value,
+        [
+            (tvm_tirx.ir.TensorLoad, lambda _: tvm_ffi.WalkResult.SKIP),
+            (tvm_tirx.ir.Call, visit_call),
+            ((tirx.Add, tirx.Sub, tirx.Mul, tirx.Div, tirx.Min, tirx.Max), visit_arithmetic),
+        ],
+        order="pre",
+    )
+    return result is not None
+
+
+def _large_broadcasts(
+    sch: s_tir.Schedule, blocks: list[SBlockInfo], min_reuse: int
+) -> dict[SBlockInfo, set[SBlockInfo]]:
+    """Map producers to spatial consumers with at least a thread block of reuse."""
+    sizes = {}
+    for info in blocks:
+        shape = info.dom()
+        if info.is_injective() and all(isinstance(extent, int) for extent in shape):
+            sizes[info] = prod(shape)
+
+    # Avoid inspecting reads in the common case of a same-size elementwise chain.
+    if len(sizes) < 2 or max(sizes.values()) < min_reuse * min(sizes.values()):
+        return {}
+
+    writers = {}
+    result = {}
+    for info, size in sizes.items():
+        block = sch.get(info.block_rv)
+        for read in block.reads:
+            producer = writers.get(read.source)
+            if producer is None or size < min_reuse * sizes[producer]:
+                continue
+            # Only point reads can be classified by the missing iteration variables.
+            if not all(
+                isinstance(r.extent, tvm_tirx.ir.IntImm) and r.extent.value == 1
+                for r in read.region
+            ):
+                continue
+            used = collect_block_iter_vars_used_in_access_region(block, read.region)
+            if len(used) < len(info.iters):
+                result.setdefault(producer, set()).add(info)
+        for write in block.writes:
+            writers[write.source] = info
+    return result
+
+
 class Fallback(GPUScheduleRule):
     """
-    A fallback schedule rule for all GPU operators. It will try to inline all the blocks first,
-    and then apply a simple block/grid mapping to the spatial loops on top of the remaining blocks.
+    Inline blocks unless this would duplicate expensive work across a large broadcast,
+    then map the remaining spatial loops to GPU blocks and threads.
     """
 
     def apply(  # pylint: disable=too-many-locals,missing-docstring
@@ -96,12 +185,27 @@ class Fallback(GPUScheduleRule):
         if block_infos is None:
             return None
 
-        block_infos = try_inline(sch, block_infos)
+        # Find broadcast edges before fusion, but estimate producer cost at each attempt.
+        broadcasts = _large_broadcasts(sch, block_infos, max_threads_per_block)
+        broadcast_consumers = set()
+
+        def skip_compute_inline(info: SBlockInfo) -> bool:
+            if info not in broadcasts or not _is_expensive(sch.get(info.block_rv)):
+                return False
+            broadcast_consumers.update(broadcasts[info])
+            return True
+
+        block_infos = try_inline(sch, block_infos, skip_compute_inline=skip_compute_inline)
         reduction_blocks: list[tuple[s_tir.schedule.SBlockRV, s_tir.schedule.LoopRV]] = []
         for block in block_infos:
             s_loops: list[s_tir.schedule.LoopRV] = []
             r_loops: list[s_tir.schedule.LoopRV] = []
             o_loops: list[s_tir.schedule.LoopRV] = []
+            num_threads = max_threads_per_block
+            if block in broadcast_consumers and target.kind.name == "cuda":
+                # A full 1024-thread block can limit occupancy for the bandwidth-bound
+                # consumer after its expensive producer is materialized.
+                num_threads = min(num_threads, 256)
             dom_kind = block.dom_kind()
             block = block.block_rv
 
@@ -124,7 +228,7 @@ class Fallback(GPUScheduleRule):
             sch.reorder(*s_loops, *r_loops, *o_loops)
             bx, tx = sch.split(  # pylint: disable=invalid-name
                 sch.fuse(*s_loops),
-                factors=[None, max_threads_per_block],
+                factors=[None, num_threads],
             )
             sch.bind(bx, "blockIdx.x")
             sch.bind(tx, "threadIdx.x")

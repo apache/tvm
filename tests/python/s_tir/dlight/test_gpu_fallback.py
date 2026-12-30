@@ -69,6 +69,79 @@ def test_fallback():
     assert_structural_equal(mod, After)
 
 
+def _let_exp(x):
+    tmp = tvm_tirx.tirx.Var("tmp", "float16")
+    return tvm_tirx.tirx.Let(tmp, x, tvm_tirx.tirx.exp(tmp))
+
+
+@pytest.mark.parametrize(
+    "columns, compute, expected",
+    [
+        (4096, T.exp, ["producer", "add"]),
+        (4096, T.tanh, ["producer", "add"]),
+        (4096, _let_exp, ["producer", "add"]),
+        (4096, lambda x: (x * x + x) * (x - x * x), ["producer", "add"]),
+        (4096, T.abs, ["add"]),
+        (4096, lambda x: x + x, ["add"]),
+        (4096, lambda x: x, ["add"]),
+        (T.dynamic("n", "int32"), T.exp, ["add"]),
+        (2, T.exp, ["add"]),
+        (1, T.exp, ["add"]),
+    ],
+)
+def test_fallback_broadcast_inline(columns, compute, expected):
+    @Ts.function
+    def main(
+        X: T.Tensor((4096, 1), "float16"),
+        B: T.Tensor((4096, columns), "float16"),
+        Y: T.Tensor((4096, columns), "float16"),
+    ):
+        P = Ts.sblock_alloc_tensor((4096, 1), "float16")
+        for i, j in T.grid(4096, 1):
+            with Ts.sblock("producer"):
+                vi, vj = Ts.axis.remap("SS", [i, j])
+                P[vi, vj] = compute(X[vi, vj])
+        for i, j in T.grid(4096, columns):
+            with Ts.sblock("add"):
+                vi, vj = Ts.axis.remap("SS", [i, j])
+                Y[vi, vj] = P[vi, 0] + B[vi, vj]
+
+    sch = dl.gpu.Fallback().apply(main, Target("nvidia/geforce-rtx-3090-ti"), False)
+    blocks = sch.get_child_blocks(sch.get_sblock("root"))
+    assert [sch.get(block).name_hint for block in blocks] == expected
+    threads = sch.get(sch.get_loops(blocks[-1])[-1])
+    assert threads.annotations["thread_binding"] == "threadIdx.x"
+    assert threads.end == (256 if len(expected) == 2 else 1024)
+
+
+def test_fallback_inline_up_to_broadcast():
+    # The final multiply is cheap until the previous block is inlined into it.
+    @Ts.function
+    def main(
+        X: T.Tensor((4096,), "float16"),
+        B: T.Tensor((4096, 4096), "float16"),
+        Y: T.Tensor((4096, 4096), "float16"),
+    ):
+        E = Ts.sblock_alloc_tensor((4096,), "float16")
+        P = Ts.sblock_alloc_tensor((4096,), "float16")
+        for i in range(4096):
+            with Ts.sblock("exp"):
+                vi = Ts.axis.spatial(4096, i)
+                E[vi] = T.exp(X[vi])
+        for i in range(4096):
+            with Ts.sblock("scale"):
+                vi = Ts.axis.spatial(4096, i)
+                P[vi] = E[vi] * T.float16(0.5)
+        for i, j in T.grid(4096, 4096):
+            with Ts.sblock("add"):
+                vi, vj = Ts.axis.remap("SS", [i, j])
+                Y[vi, vj] = P[vj] + B[vi, vj]
+
+    sch = dl.gpu.Fallback().apply(main, Target("nvidia/geforce-rtx-3090-ti"), False)
+    blocks = sch.get_child_blocks(sch.get_sblock("root"))
+    assert [sch.get(block).name_hint for block in blocks] == ["scale", "add"]
+
+
 def test_fallback_skips_zero_extent_spatial():
     @I.ir_module
     class Module:
