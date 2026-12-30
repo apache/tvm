@@ -15749,6 +15749,105 @@ def test_qlinearmatmul_singleton_scales_output_shape():
     np.testing.assert_array_equal(tvm_val_vv, ref_vv)
 
 
+def _stft_model(shape, step, window_size=None, length=None, onesided=None):
+    inputs = [helper.make_tensor_value_info("signal", TensorProto.FLOAT, shape)]
+    initializers = []
+    names = ["signal", "frame_step"]
+    if step is None:
+        inputs.append(helper.make_tensor_value_info("frame_step", TensorProto.INT64, []))
+    else:
+        initializers.append(helper.make_tensor("frame_step", TensorProto.INT64, [], [step]))
+    if window_size is not None:
+        inputs.append(helper.make_tensor_value_info("window", TensorProto.FLOAT, [window_size]))
+        names.append("window")
+    if length is not None:
+        if window_size is None:
+            names.append("")
+        names.append("frame_length")
+        initializers.append(helper.make_tensor("frame_length", TensorProto.INT64, [], [length]))
+
+    attrs = {} if onesided is None else {"onesided": onesided}
+    node = helper.make_node("STFT", names, ["y"], **attrs)
+    output = helper.make_tensor_value_info("y", TensorProto.FLOAT, [shape[0], None, None, 2])
+    graph = helper.make_graph([node], "stft", inputs, [output], initializer=initializers)
+    return helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)])
+
+
+@pytest.mark.parametrize(
+    "channels, step, window_size, length, onesided",
+    [
+        (1, 2, None, 4, None),
+        (1, 3, 5, None, 1),
+        (1, 2, None, None, 0),
+        (2, 3, 4, 4, 0),
+    ],
+)
+def test_stft(channels, step, window_size, length, onesided):
+    """Compare windowed and rectangular transforms with an independent NumPy FFT."""
+    signal = np.random.default_rng(0).standard_normal((2, 13, channels)).astype("float32")
+    model = _stft_model(signal.shape, step, window_size, length, onesided)
+    inputs = {"signal": signal}
+    samples = signal[..., 0]
+    if channels == 2:
+        samples = samples + 1j * signal[..., 1]
+    size = length or window_size or signal.shape[1]
+    frames = np.lib.stride_tricks.sliding_window_view(samples, size, axis=1)[:, ::step]
+    if window_size is not None:
+        inputs["window"] = np.hamming(window_size).astype("float32")
+        frames = frames * inputs["window"]
+    spectrum = np.fft.fft(frames) if onesided == 0 else np.fft.rfft(frames)
+    expected = np.stack([spectrum.real, spectrum.imag], axis=-1)
+    actual = run_in_tvm(model, inputs=inputs, opset=17).numpy()
+    np.testing.assert_allclose(actual, expected, rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.parametrize("window", [None, [1.0, 0.0, 1.0, 0.0]])
+def test_stft_reference_case(window):
+    signal = np.arange(7, dtype="float32").reshape(1, 7, 1)
+    model = _stft_model(signal.shape, 2, window_size=None if window is None else 4, length=4)
+    inputs = {"signal": signal}
+    if window is None:
+        expected = [[[6, 0], [-2, 2], [-2, 0]], [[14, 0], [-2, 2], [-2, 0]]]
+    else:
+        inputs["window"] = np.asarray(window, dtype="float32")
+        expected = [[[2, 0], [-2, 0], [2, 0]], [[6, 0], [-2, 0], [6, 0]]]
+    actual = run_in_tvm(model, inputs=inputs, opset=17).numpy()
+    assert actual.shape == (1, 2, 3, 2)
+    np.testing.assert_allclose(actual, [expected], rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.parametrize(
+    "shape",
+    [("batch", 1025, 2), (2, "samples", 2), ("batch", "samples", 2)],
+)
+def test_stft_symbolic_complex(shape):
+    signal = np.random.default_rng(0).standard_normal((2, 1025, 2)).astype("float32")
+    size, step = 255, 96
+    window = np.hanning(size).astype("float32")
+    model = _stft_model(shape, step, window_size=size, length=size, onesided=0)
+    samples = signal[..., 0] + 1j * signal[..., 1]
+    frames = np.lib.stride_tricks.sliding_window_view(samples, size, axis=1)[:, ::step]
+    spectrum = np.fft.fft(frames * window)
+    expected = np.stack([spectrum.real, spectrum.imag], axis=-1)
+    actual = run_in_tvm(model, inputs={"signal": signal, "window": window}, opset=17).numpy()
+    np.testing.assert_allclose(actual, expected, rtol=1e-5, atol=3e-5)
+
+
+def test_stft_validation():
+    with pytest.raises(ValueError, match="STFT signal must have shape"):
+        from_onnx(_stft_model([1, 8], 2, length=4))
+    with pytest.raises(ValueError, match="STFT signal must have one or two components"):
+        from_onnx(_stft_model([1, 8, 3], 2, length=4))
+    with pytest.raises(NotImplementedError, match="frame_step"):
+        from_onnx(_stft_model([1, 8, 1], None))
+    with pytest.raises(ValueError, match="frame_step"):
+        from_onnx(_stft_model([1, 8, 1], 0))
+    with pytest.raises(ValueError, match="frame_length"):
+        from_onnx(_stft_model([1, 8, 1], 2, window_size=4, length=5))
+    with pytest.raises(ValueError, match="onesided"):
+        from_onnx(_stft_model([1, 8, 2], 2))
+
+
 def test_dft():
     """Verify numerical correctness of DFT against ONNX Runtime."""
 
