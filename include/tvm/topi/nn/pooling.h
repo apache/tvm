@@ -578,7 +578,7 @@ inline Tensor pool_impl_nd(const Tensor& x, const ffi::Array<PrimExpr>& kernel_s
       // If not, we skip the last window as it would start in the bottom padded region,
       // we need to minus 1 to get the correct output shape.
       auto invalid_last = (raw_out - 1) * stride[i] >= data_shape[ii] + pad_head[i];
-      auto out_dim = analyzer->Simplify(if_then_else(invalid_last, raw_out - 1, raw_out));
+      auto out_dim = analyzer->Simplify(prim::Select(invalid_last, raw_out - 1, raw_out));
       out_shape.Set(ii, out_dim);
     } else {
       auto out_dim = analyzer->Simplify(raw_out);

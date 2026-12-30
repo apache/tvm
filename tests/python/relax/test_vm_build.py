@@ -593,6 +593,28 @@ def test_vm_relax_symbolic_shape():
     tvm_tirx.testing.assert_allclose(res.numpy(), expected_output(), rtol=1e-7, atol=1e-7)
 
 
+def test_vm_dynamic_max_pool2d_ceil_mode():
+    h = T.dynamic("h", "int64")
+    w = T.dynamic("w", "int64")
+    x = relax.Var("x", R.Tensor([1, 1, h, w], "float32"))
+    bb = relax.BlockBuilder()
+    with bb.function("main", [x]):
+        bb.emit_func_output(relax.op.nn.max_pool2d(x, pool_size=2, strides=3, ceil_mode=True))
+
+    target = tvm_tirx.target.Target("llvm", host="llvm")
+    vm = relax.VirtualMachine(relax.build(bb.get(), target), tvm_tirx.cpu())
+    for height, width in [(9, 11), (10, 12)]:
+        data = np.arange(-height * width, 0, dtype="float32").reshape(height, width)
+        expected = np.array(
+            [
+                [data[i : i + 2, j : j + 2].max() for j in range(0, width, 3)]
+                for i in range(0, height, 3)
+            ]
+        )
+        result = vm["main"](tvm_tirx.runtime.tensor(data[None, None]))
+        np.testing.assert_array_equal(result.numpy(), expected[None, None])
+
+
 def test_vm_relax_symbolic_shape_tuple():
     m = T.dynamic("m", "int64")
     n = T.dynamic("n", "int64")
