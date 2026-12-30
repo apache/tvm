@@ -3456,6 +3456,26 @@ class Slice(OnnxOpConverter):
     """Converts an onnx Slice node into an equivalent Relax expression."""
 
     @classmethod
+    def _impl_v1(cls, bb, inputs, attr, params):
+        # Models without a default-domain opset import also land here, with inputs, not attributes.
+        if "starts" in attr:
+            inputs = onnx_input(
+                [
+                    inputs[0],
+                    *(
+                        relax.const(list(attr[name]), "int64") if name in attr else None
+                        for name in ("starts", "ends", "axes")
+                    ),
+                ]
+            )
+        return cls._impl_v13(bb, inputs, attr, params)
+
+    @classmethod
+    def _impl_v10(cls, bb, inputs, attr, params):
+        # Opset 10 changed Slice from attribute-based starts/ends/axes to input-based.
+        return cls._impl_v13(bb, inputs, attr, params)
+
+    @classmethod
     def _impl_v13(cls, bb, inputs, attr, params):
         data = inputs[0]
         starts = get_constant(inputs[1], params)
