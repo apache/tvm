@@ -3943,6 +3943,59 @@ def test_maxpool3d():
     verify_model(MaxPool3d3(), example_args3, {}, expected3)
 
 
+@pytest.mark.parametrize("pool, ndim", [(nn.MaxPool1d, 1), (nn.MaxPool2d, 2), (nn.MaxPool3d, 3)])
+@pytest.mark.parametrize("run_ep_decomposition", [True, False])
+def test_maxpool_return_indices(pool, ndim, run_ep_decomposition):
+    example_args = (torch.randn((1, 1) + (4,) * ndim),)
+    exported_program = export(pool(2, return_indices=True), example_args)
+    with pytest.raises(NotImplementedError, match="MaxPool indices"):
+        from_exported_program(exported_program, run_ep_decomposition=run_ep_decomposition)
+
+
+def test_maxpool_consume_indices():
+    class ConsumeIndices(Module):
+        def forward(self, x):
+            _, indices = nn.functional.max_pool2d(x, 2, return_indices=True)
+            return indices.float() + 1
+
+    exported_program = export(ConsumeIndices(), (torch.randn(1, 1, 4, 4),))
+    with pytest.raises(NotImplementedError, match="MaxPool indices"):
+        from_exported_program(exported_program)
+
+
+@pytest.mark.skipif(not env.has_llvm(), reason="need llvm")
+@pytest.mark.parametrize("pool, ndim", [(nn.MaxPool1d, 1), (nn.MaxPool2d, 2), (nn.MaxPool3d, 3)])
+def test_maxpool_values_only(pool, ndim):
+    class ValuesOnly(Module):
+        def __init__(self):
+            super().__init__()
+            self.pool = pool(2, return_indices=True)
+
+        def forward(self, x):
+            return self.pool(x)[0]
+
+    example_args = (torch.randn((1, 1) + (4,) * ndim),)
+    verify_model_numerically(pool(2), example_args)
+    verify_model_numerically(ValuesOnly(), example_args)
+
+
+def test_maxpool_tuple_index():
+    # Export canonicalizes negative tuple indices, so exercise them on the decomposed graph.
+    ep = export(nn.MaxPool2d(2), (torch.randn(1, 1, 4, 4),)).run_decompositions()
+    getitem = next(node for node in ep.graph.nodes if node.target is operator.getitem)
+    pool = getitem.args[0]
+    expected = from_exported_program(ep, run_ep_decomposition=False)
+    getitem.args = (pool, -2)
+    actual = from_exported_program(ep, run_ep_decomposition=False)
+    tvm_tirx.ir.assert_structural_equal(actual, expected)
+
+    # Selecting a nested pool tuple exposes both outputs, even at index zero.
+    for args in ((pool, -1), (pool, slice(None)), ((pool,), 0)):
+        getitem.args = args
+        with pytest.raises(NotImplementedError, match="MaxPool indices"):
+            from_exported_program(ep, run_ep_decomposition=False)
+
+
 def test_scaled_dot_product_attention():
     class Attention1(Module):
         def forward(self, q, k, v):

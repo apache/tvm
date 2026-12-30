@@ -1951,6 +1951,7 @@ class ExportedProgramImporter(BaseFXGraphImporter):
             "gru.input": self._gru,
             "rnn_tanh.input": self._rnn_tanh,
             "max_pool1d.default": self._max_pool1d,
+            "max_pool1d_with_indices.default": self._max_pool1d_with_indices,
             "max_pool2d.default": self._max_pool2d,
             "max_pool2d_with_indices.default": self._max_pool2d_with_indices,
             "max_pool3d.default": self._max_pool3d,
