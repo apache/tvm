@@ -244,10 +244,9 @@ def should_skip_ci(pr_number) {
   return git_skip_ci_code == 0
 }
 
-// Fork PRs from new contributors run CI only with approval (see
-// ci/jenkins/APPROVERS); returns the failure message, or null when the build may run.
+// All PRs require a listed author or approval from a listed committer.
 def check_ci_approval() {
-  if (!env.CHANGE_FORK) {
+  if (!env.CHANGE_ID) {
     return null
   }
   def approved
@@ -264,9 +263,8 @@ def check_ci_approval() {
   if (approved) {
     return null
   }
-  return "CI needs approval from a committer: this is the author's first contribution, so a " +
-    "committer listed in ${ci_approvers} must comment 'approve ci' on the pull request, " +
-    'then rerun CI.'
+  return "Ask a committer listed in ${ci_approvers} to comment 'approve ci' " +
+    'on this pull request, then rerun CI.'
 }
 
 def prepare(node_type) {
