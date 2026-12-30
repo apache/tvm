@@ -175,13 +175,16 @@ class SymbolicMatcher : ExprFunctor<void(const Expr& n, const PrimExpr& other)> 
  */
 class FuseTIRTensorSubstitutor : public s_tir::StmtExprMutator {
  public:
-  explicit FuseTIRTensorSubstitutor(const ffi::Map<TensorVar, TensorVar>& tensor_map,
-                                    const ffi::Map<Var, PrimExpr>& var_map) {
+  explicit FuseTIRTensorSubstitutor(const ffi::Map<Var, PrimExpr>& var_map) {
     for (const auto& [var, value] : var_map) {
       VarRemapSet(var, value);
     }
+  }
+
+  void RemapTensors(const ffi::Map<TensorVar, TensorVar>& tensor_map) {
     for (const auto& [src, tgt] : tensor_map) {
-      VarRemapSet(src, tgt);
+      // Substituting a symbolic shape may have replaced the allocated tensor.
+      VarRemapSet(src, VarRemapGet(tgt).as<TensorVar>().value_or(tgt));
     }
   }
 
@@ -866,8 +869,7 @@ class FusedTIRConstructor : public ExprVisitor {
     ffi::Map<ffi::String, Any> attr_map;
     attr_map.Set(tvm::tirx::attr::kNoAlias.name, true);
     attr_map.Set(tvm::attr::kScriptNamespace.name, ffi::String("s_tir"));
-    auto subst = ffi::make_object<tirx::FuseTIRTensorSubstitutor>(func_info_.tensor_subst_map,
-                                                                  func_info_.symbolic_var_remap);
+    auto subst = ffi::make_object<tirx::FuseTIRTensorSubstitutor>(func_info_.symbolic_var_remap);
     TVM_FFI_ICHECK(func_info_.global_name != "fused");
     // Remove output tensors from func_info_.alloc_tensors
     ffi::Array<tirx::TensorVar> alloc_tensors;
@@ -876,6 +878,7 @@ class FusedTIRConstructor : public ExprVisitor {
         alloc_tensors.push_back(subst->SubstituteAllocatedTensor(buf));
       }
     }
+    subst->RemapTensors(func_info_.tensor_subst_map);
     tvm::Stmt body = tvm::SeqStmt(func_info_.bodies);
     body = ffi::make_object<tirx::SBlockNameDeduplicator>()->Mutate(body).ValueOrUnchanged(body);
 

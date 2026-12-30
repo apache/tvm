@@ -1955,6 +1955,33 @@ def test_gather():
     _check(Before, After)
 
 
+def test_inplace_with_symbolic_slice():
+    n = T.dynamic("n", "int64")
+
+    @I.ir_module
+    class Before:
+        @R.function
+        def main(
+            x: R.Tensor((n, 4), "float32"),
+            y: R.Tensor((n, 1), "float32"),
+            z: R.Tensor((n + 2, 1), "float32"),
+        ):
+            with R.dataflow():
+                diff = R.subtract(x, y)
+                scale = R.strided_slice(z, axes=[0], begin=[1], end=[-1])
+                ratio = R.divide(diff, scale)
+                out = R.tanh(ratio)
+                R.output(out)
+            return out
+
+    mod = relax.transform.DataflowUseInplaceCalls()(Before)
+    mod = relax.transform.LegalizeOps()(mod)
+    mod = relax.transform.AnnotateTIROpPattern()(mod)
+    mod = relax.transform.FuseOps()(mod)
+    mod = relax.transform.FuseTIR()(mod)
+    tvm.s_tir.analysis.check_well_formed(mod)
+
+
 def test_inplace_simple():
     @I.ir_module
     class Module:
