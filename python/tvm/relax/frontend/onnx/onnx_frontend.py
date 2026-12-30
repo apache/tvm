@@ -42,7 +42,7 @@ import math
 import operator
 import re
 import warnings
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from typing import Any
 
 import numpy as _np
@@ -6879,6 +6879,13 @@ class DFT(OnnxOpConverter):
         return relax.op.concat([y_re, y_im], axis=-1)
 
 
+def _get_op_name(node: onnx.NodeProto) -> str:
+    """Look up non-standard operators only under their own domain."""
+    if node.domain in ("", "ai.onnx"):
+        return node.op_type
+    return f"{node.domain}::{node.op_type}"
+
+
 def _get_convert_map():
     return {
         # defs/experimental
@@ -7060,7 +7067,127 @@ def _get_convert_map():
         "QuantizeLinear": QuantizeLinear,
         "DequantizeLinear": DequantizeLinear,
         "DynamicQuantizeLinear": DynamicQuantizeLinear,
+        # ONNX Runtime contrib operators
+        "com.microsoft::Attention": Attention,
+        "com.microsoft::BiasGelu": BiasGelu,
+        "com.microsoft::DequantizeLinear": DequantizeLinear,
+        "com.microsoft::EmbedLayerNormalization": EmbedLayerNormalization,
+        "com.microsoft::FastGelu": FastGelu,
+        "com.microsoft::GatherND": GatherND,
+        "com.microsoft::Gelu": Gelu,
+        "com.microsoft::GridSample": GridSample,
+        "com.microsoft::MatMulInteger16": MatMulInteger16,
+        "com.microsoft::Pad": Pad,
+        "com.microsoft::QLinearConv": QLinearConv,
+        "com.microsoft::QuantizeLinear": QuantizeLinear,
+        "com.microsoft::Range": Range,
+        "com.microsoft::SkipLayerNormalization": SkipLayerNormalization,
+        "com.microsoft::Trilu": Trilu,
     }
+
+
+def _iter_nodes(graph):
+    """Visit nodes in a graph or function, including its nested subgraphs."""
+    for node in graph.node:
+        yield node
+        for attr in node.attribute:
+            if attr.HasField("g"):
+                yield from _iter_nodes(attr.g)
+            for subgraph in attr.graphs:
+                yield from _iter_nodes(subgraph)
+
+
+def _default_opset(proto):
+    """Get the default-domain opset import of a model or function."""
+    return next(
+        (op for op in getattr(proto, "opset_import", ()) if op.domain in ("", "ai.onnx")), None
+    )
+
+
+def _inline_local_functions(model: onnx.ModelProto) -> onnx.ModelProto:
+    """Expand reachable functions without serializing the model's initializers."""
+
+    def function_id(proto, name):
+        # The overload field was added in ONNX IR version 10.
+        domain = "" if proto.domain == "ai.onnx" else proto.domain
+        return domain, name, getattr(proto, "overload", "")
+
+    functions = {function_id(f, f.name): f for f in model.functions}
+
+    def calls(scope):
+        for node in _iter_nodes(scope):
+            key = function_id(node, node.op_type)
+            if key in functions:
+                yield node, key
+
+    if not any(calls(model.graph)):
+        return model
+
+    try:
+        from onnx.inliner import inline_local_functions
+    except ImportError as err:
+        raise ImportError("Model-local functions require onnx.inliner (ONNX >= 1.15)") from err
+
+    work = onnx.ModelProto(ir_version=model.ir_version, opset_import=model.opset_import)
+    visiting = set()
+    visited = set()
+
+    def visit(scope):
+        for node, key in calls(scope):
+            func = functions[key]
+            # ONNX 1.20's inliner binds explicit attributes but ignores defaults.
+            if func.attribute_proto:
+                supplied = {a.name for a in node.attribute}
+                node.attribute.extend(a for a in func.attribute_proto if a.name not in supplied)
+            # Older ONNX inliners recurse unconditionally on cyclic calls.
+            if key in visiting:
+                raise ValueError(f"Recursive ONNX function: {func.domain}::{func.name}")
+            if key not in visited:
+                visiting.add(key)
+                work.functions.append(func)
+                visit(work.functions[-1])
+                visiting.remove(key)
+                visited.add(key)
+
+    work.graph.name = model.graph.name
+    work.graph.node.extend(model.graph.node)
+    work.graph.input.extend(model.graph.input)
+    work.graph.output.extend(model.graph.output)
+    visit(work.graph)
+
+    # A model may import the default opset only in its functions. Different
+    # versions are compatible if they select the same operator schemas. Avoid
+    # version conversion, which needs type information for every intermediate.
+    default = _default_opset(work)
+    for func in work.functions:
+        source = _default_opset(func)
+        if source is None:
+            continue
+        if default is None:
+            work.opset_import.append(source)
+            default = source
+        elif source.version != default.version:
+            low, high = sorted((source.version, default.version))
+            for node in _iter_nodes(func):
+                if node.domain not in ("", "ai.onnx"):
+                    continue
+                try:
+                    compatible = onnx.defs.get_schema(node.op_type, high).since_version <= low
+                except onnx.defs.SchemaError:
+                    compatible = False
+                if not compatible:
+                    raise NotImplementedError(
+                        f"Incompatible opsets for {func.domain}::{func.name}: {low} and {high}"
+                    )
+            source.version = default.version
+
+    inlined = inline_local_functions(work)
+    # Some inliners skip calls with incompatible opsets or calls inside subgraphs.
+    unresolved = {_get_op_name(node) for node, _ in calls(inlined.graph)}
+    if unresolved:
+        names = ", ".join(sorted(unresolved))
+        raise NotImplementedError(f"Could not inline ONNX local functions: {names}")
+    return inlined
 
 
 class ONNXGraphImporter:
@@ -7102,7 +7229,12 @@ class ONNXGraphImporter:
         self.bb: relax.BlockBuilder = relax.BlockBuilder()  # pylint: disable=invalid-name
         self._params = {}
 
-    def from_onnx(self, graph: onnx.onnx_ml_pb2.ModelProto, opset: int) -> IRModule:
+    def from_onnx(
+        self,
+        graph: onnx.GraphProto,
+        opset: int,
+        initializers: Iterable[onnx.TensorProto] | None = None,
+    ) -> IRModule:
         """Construct Relax expressions from the ONNX graph.
         Onnx graph is a python protobuf object.
 
@@ -7111,15 +7243,17 @@ class ONNXGraphImporter:
         graph : onnx protobuf object
             The loaded onnx graph
         opset : opset version
+        initializers : optional sequence of onnx.TensorProto
+            Original weights when importing an inlined graph.
         Returns
         -------
         mod : tvm_tirx.IRModule
             The returned relax module
         """
-        has_if = any(node.op_type == "If" for node in graph.node)
+        has_if = any(_get_op_name(node) == "If" for node in graph.node)
 
         self.opset = opset
-        self._parse_graph_initializers(graph)
+        self._parse_graph_initializers(graph.initializer if initializers is None else initializers)
         self._parse_graph_input(graph)
         self._check_for_unsupported_ops(graph)
 
@@ -7166,9 +7300,9 @@ class ONNXGraphImporter:
         relax_mod["main"] = relax_mod["main"].with_attrs(func_attrs)
         return relax_mod
 
-    def _parse_graph_initializers(self, graph: onnx.onnx_ml_pb2.GraphProto):
+    def _parse_graph_initializers(self, initializers: Iterable[onnx.TensorProto]):
         """Parse network inputs to relax, aka parameters."""
-        for init_tensor in graph.initializer:
+        for init_tensor in initializers:
             # There are two cases for handling parameters, they are either
             # treated as variables or constants.
             if not init_tensor.name.strip():
@@ -7253,20 +7387,15 @@ class ONNXGraphImporter:
 
     def _check_for_unsupported_ops(self, graph: onnx.onnx_ml_pb2.GraphProto):
         convert_map = _get_convert_map()
-        # Ops handled directly in _construct_nodes rather than via the converter map.
-        directly_handled_ops = {"If"}
         unsupported_ops = set()
-        for node in graph.node:
-            op_name = node.op_type
-            if (
-                op_name not in convert_map
-                and op_name not in directly_handled_ops
-                and op_name != "Constant"
-            ):
+        for node in _iter_nodes(graph):
+            op_name = _get_op_name(node)
+            # If is handled directly by the importer.
+            if op_name != "If" and op_name not in convert_map:
                 unsupported_ops.add(op_name)
         if unsupported_ops:
             msg = "The following operators are not supported for frontend ONNX: "
-            msg += ", ".join(unsupported_ops)
+            msg += ", ".join(sorted(unsupported_ops))
             raise NotImplementedError(msg)
 
     @staticmethod
@@ -7279,7 +7408,7 @@ class ONNXGraphImporter:
     def _construct_nodes(self, graph: onnx.onnx_ml_pb2.GraphProto):
         """Nodes are stored as directed acyclic graph."""
         for node in graph.node:
-            op_name = node.op_type
+            op_name = _get_op_name(node)
             attr = self._parse_attr(node)
             # Create and populate input list.
             inputs = onnx_input()
@@ -7466,7 +7595,7 @@ class ONNXGraphImporter:
                 self._nodes[init_tensor.name] = relax.const(array)
 
             for node in graph.node:
-                op_name = node.op_type
+                op_name = _get_op_name(node)
                 attr = self._parse_attr(node)
 
                 inputs = onnx_input()
@@ -7521,7 +7650,7 @@ class ONNXGraphImporter:
 
 
 def from_onnx(
-    model: onnx.onnx_ml_pb2.GraphProto,
+    model: onnx.ModelProto,
     shape_dict: dict[str, list] | None = None,
     dtype_dict: str | dict[str, str] | None = "float32",
     opset: int | None = None,
@@ -7532,6 +7661,8 @@ def from_onnx(
     ONNX graphs are represented as Python Protobuf objects.
 
     The current implementation assumes that the input model is after ONNX v1.1.0.
+    Calls to model-local functions require onnx.inliner (ONNX 1.15 or later).
+    ONNX 1.16 or later is needed to inline calls inside subgraphs.
 
     Parameters
     ----------
@@ -7580,22 +7711,13 @@ def from_onnx(
         keep_params_in_input=keep_params_in_input,
         sanitize=sanitize_input_names,
     )
-    graph = model.graph
+    # The inliner serializes its input. Keep weights in the original graph.
+    initializers = model.graph.initializer
+    if getattr(model, "functions", None):
+        model = _inline_local_functions(model)
 
-    try:
-        opset_in_model = 1
-        if model.opset_import:
-            # TODO: for now we only really support ai.onnx op set
-            # TODO: handle other namespaces well see https://github.com/apache/tvm/issues/10950
-            for opset_identifier in model.opset_import:
-                # As per https://github.com/onnx/onnx/blob/main/docs/IR.md
-                # All operator sets except the default one must specify the operator version
-                if str(opset_identifier.domain) in ["ai.onnx", ""]:
-                    opset_in_model = opset_identifier.version
-                    break
-    except AttributeError:
-        opset_in_model = 1
-
+    default = _default_opset(model)
+    opset_in_model = default.version if default is not None else 1
     if opset is None:
         opset = opset_in_model
     elif opset < opset_in_model:
@@ -7605,5 +7727,4 @@ def from_onnx(
             f"That might cause model conversion errors."
         )
 
-    # Use the graph proto as a scope so that ops can access other nodes if needed.
-    return g.from_onnx(graph, opset)
+    return g.from_onnx(model.graph, opset, initializers)

@@ -250,6 +250,123 @@ def run_in_tvm(
     return vm.get_outputs("main")
 
 
+def _make_local_add_model():
+    return onnx.parser.parse_model(
+        """
+        <ir_version: 9, opset_import: ["": 18, "example.local": 1]>
+        local_add (float[1] x, float[1] z) => (float[1] diff, float[1] sum) {
+            diff = example.local.Add(x, z)
+            sum = Add(x, z)
+        }
+        <domain: "example.local", opset_import: ["": 18]>
+        Add (a, b) => (out) { out = Sub(a, b) }
+        """
+    )
+
+
+def test_local_function_shadows_add():
+    model = _make_local_add_model()
+    inputs = {"x": np.array([18], dtype="float32"), "z": np.array([3], dtype="float32")}
+    onnx.checker.check_model(model, full_check=True)
+    original = model.SerializeToString()
+    check_correctness(model, inputs, ir_version=None, opset=None, check_dtypes=True)
+    assert model.SerializeToString() == original
+
+
+def test_local_function_compatible_opsets():
+    # Sub has the same schema in opsets 17 and 18. Neither the initializer
+    # nor the intermediate result needs a separate value_info entry.
+    model = onnx.parser.parse_model(
+        """
+        <ir_version: 9, opset_import: ["": 18, "example.local": 1]>
+        main (float[1] x) => (float[1] y) <float[1] z = {3.0}> {
+            diff = example.local.Add(x, z)
+            y = Relu(diff)
+        }
+        <domain: "example.local", opset_import: ["": 17]>
+        Add (a, b) => (out) { out = Sub(a, b) }
+        """
+    )
+    check_correctness(model, {"x": np.array([18], dtype="float32")}, ir_version=None, opset=None)
+
+
+def test_local_function_default_opset():
+    # Only the function imports the standard opset. Softmax changed its default axis in v13.
+    model = onnx.parser.parse_model(
+        """
+        <ir_version: 9, opset_import: ["example.local": 1]>
+        main (float[1,2,3] x) => (float[1,2,3] y) { y = example.local.F(x) }
+        <domain: "example.local", opset_import: ["": 18]>
+        F (a) => (out) { out = Softmax(a) }
+        """
+    )
+    inputs = {"x": np.arange(6, dtype="float32").reshape(1, 2, 3)}
+    check_correctness(model, inputs, ir_version=None, opset=None)
+
+
+@pytest.mark.parametrize("cond", [True, False])
+def test_nested_local_function_in_if(cond):
+    # Exercise both a default attribute and an override from another function.
+    model = onnx.parser.parse_model(
+        """
+        <ir_version: 9, opset_import: ["": 18, "example.local": 1]>
+        main (bool cond, float[1] x) => (float[1] out) {
+            out = If <
+                then_branch = then_graph () => (float[1] a) { a = example.local.Neg(x) },
+                else_branch = else_graph () => (float[1] b) { b = example.local.Relu(x) }
+            > (cond)
+        }
+        <domain: "example.local", opset_import: ["": 18]>
+        Relu <slope:float = 0.25> (a) => (out) { out = LeakyRelu <alpha:float = @slope> (a) }
+        <domain: "example.local", opset_import: ["": 18, "example.local": 1]>
+        Neg (a) => (out) { out = example.local.Relu <slope = 0.5> (a) }
+        """
+    )
+    inputs = {"cond": np.array(cond), "x": np.array([-4], dtype="float32")}
+    if onnx.IR_VERSION < 10:
+        # ONNX 1.15 does not inline subgraph calls. Do not lower them as built-ins.
+        with pytest.raises(NotImplementedError, match="Could not inline"):
+            from_onnx(model)
+        return
+    check_correctness(model, inputs, ir_version=None, opset=None, check_dtypes=True)
+
+
+@pytest.mark.parametrize("domain", ["example.local", "com.microsoft"])
+def test_unknown_domain_does_not_fall_back_to_add(domain):
+    model = _make_local_add_model()
+    del model.functions[:]
+    model.graph.node[0].domain = domain
+    model.opset_import[1].domain = domain
+    # The unresolved operator has no reference output. Both importers must reject it.
+    with pytest.raises(Exception, match=f"{domain}:Add"):
+        onnxruntime.InferenceSession(model.SerializeToString(), providers=["CPUExecutionProvider"])
+    with pytest.raises(NotImplementedError, match=f"{domain}::Add"):
+        from_onnx(model)
+
+
+@pytest.mark.parametrize("domain", ["", "extra"], ids=["standard", "custom"])
+def test_local_function_incompatible_opset(domain):
+    model = _make_local_add_model()
+    if domain:
+        model.opset_import.add(domain=domain, version=2)
+        model.functions[0].opset_import.add(domain=domain, version=1)
+    else:
+        # Sub changed its schema at opset 14.
+        model.functions[0].opset_import[0].version = 13
+    with pytest.raises(NotImplementedError, match=r"example\.local::Add"):
+        from_onnx(model)
+
+
+def test_recursive_local_function():
+    model = _make_local_add_model()
+    func = model.functions[0]
+    func.opset_import.add(domain="example.local", version=1)
+    func.node[0].op_type = "Add"
+    func.node[0].domain = "example.local"
+    with pytest.raises(ValueError, match="Recursive ONNX"):
+        from_onnx(model)
+
+
 @pytest.mark.parametrize(
     "input_names, expected_names",
     [
