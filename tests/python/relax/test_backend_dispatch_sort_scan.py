@@ -69,6 +69,33 @@ def test_dispatch_scanop():
     assert_structural_equal(mod, expected_mod)
 
 
+@pytest.mark.parametrize("target", ["llvm", "cuda"])
+@pytest.mark.parametrize("axis", [0, -1])
+def test_dispatch_scalar_scan(target, axis):
+    @I.ir_module
+    class Before:
+        @R.function
+        def main(x: R.Tensor((), "float32")):
+            a = R.cumsum(x, axis=axis)
+            b = R.cumprod(x, axis=axis, dtype="float64")
+            c = R.cumsum(x, axis=axis, exclusive=True, dtype="float64")
+            d = R.cumprod(x, axis=axis, exclusive=True)
+            return a, b, c, d
+
+    @I.ir_module
+    class Expected:
+        @R.function
+        def main(x: R.Tensor((), "float32")):
+            a = x
+            b = R.astype(x, "float64")
+            c = R.zeros_like(x, dtype="float64")
+            d = R.ones_like(x)
+            return a, b, c, d
+
+    mod = DispatchSortScan(target=tvm_tirx.target.Target(target))(Before)
+    assert_structural_equal(mod, Expected)
+
+
 def test_dispatch_scanop_cuda():
     """R.cumsum and R.cumprod may be lowered with TOPI for GPU
 
