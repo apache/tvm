@@ -39,23 +39,49 @@
 namespace tvm {
 namespace relax {
 
-class UnusedTrivialBindingRemover : public ExprMutator {
+class RedundantBindingRemover : public ExprMutator {
  public:
   static Expr Apply(Expr expr) {
     struct UsedCollector : ExprVisitor {
-      void VisitExpr_(const VarObj* val) override { used.insert(val); }
+      void VisitExpr_(const SeqExprObj* seq) override {
+        // Kills in mutually exclusive branches must not invalidate each other.
+        auto outer = std::exchange(tensor_kills, {});
+        ExprVisitor::VisitExpr_(seq);
+        tensor_kills = std::move(outer);
+      }
+
+      void VisitExpr_(const VarObj* val) override {
+        used.insert(val);
+        // Canonicalization can fold separate tuple reads into the same tensor.
+        // A kill from an earlier pass is obsolete if the tensor is used again.
+        if (auto it = tensor_kills.find(val); it != tensor_kills.end()) {
+          removable.insert(it->second);
+          tensor_kills.erase(it);
+        }
+      }
+
+      void VisitBinding_(const VarBindingObj* binding, const CallObj* val) override {
+        ExprVisitor::VisitBinding_(binding, val);
+        static const Op kill_tensor = Op::Get("relax.memory.kill_tensor");
+        if (val->op.same_as(kill_tensor) && val->args.size() == 1) {
+          if (auto tensor = val->args[0].as<VarObj>()) {
+            tensor_kills[tensor] = binding->var.get();
+          }
+        }
+      }
+
       void VisitExpr_(const DataflowVarObj* val) override {
         VisitExpr_(static_cast<const VarObj*>(val));
       }
 
       void VisitBinding_(const VarBindingObj* binding, const VarObj* val) override {
-        has_trivial_binding.insert(binding->var.get());
+        removable.insert(binding->var.get());
         ExprVisitor::VisitBinding_(binding, val);
       }
       void VisitBinding_(const MatchCastObj* binding) override {
         if (binding->value.as<VarObj>() &&
             ffi::StructuralEqual()(GetType(binding->var), GetType(binding->value))) {
-          has_trivial_binding.insert(binding->var.get());
+          removable.insert(binding->var.get());
         }
         ExprVisitor::VisitBinding_(binding);
       }
@@ -63,24 +89,25 @@ class UnusedTrivialBindingRemover : public ExprMutator {
         VisitBinding_(binding, static_cast<const VarObj*>(val));
       }
 
+      std::unordered_map<const VarObj*, const VarObj*> tensor_kills;
       std::unordered_set<const VarObj*> used;
-      std::unordered_set<const VarObj*> has_trivial_binding;
+      std::unordered_set<const VarObj*> removable;
     };
 
     UsedCollector collector;
     collector(expr);
 
-    auto to_remove = std::move(collector.has_trivial_binding);
+    auto to_remove = std::move(collector.removable);
     for (const auto& used : collector.used) {
       to_remove.erase(used);
     }
 
-    UnusedTrivialBindingRemover remover(to_remove);
+    RedundantBindingRemover remover(to_remove);
     return remover(expr);
   }
 
  private:
-  explicit UnusedTrivialBindingRemover(std::unordered_set<const VarObj*> to_remove)
+  explicit RedundantBindingRemover(std::unordered_set<const VarObj*> to_remove)
       : to_remove_(std::move(to_remove)) {}
 
   void VisitBinding(const Binding& binding) override {
@@ -268,7 +295,7 @@ class KillInserter : public ExprMutator {
 
 Expr KillAfterLastUse(Expr expr) {
   expr = CanonicalizeBindings(expr);
-  expr = UnusedTrivialBindingRemover::Apply(expr);
+  expr = RedundantBindingRemover::Apply(expr);
 
   KillInserter mutator;
   return mutator(expr);
