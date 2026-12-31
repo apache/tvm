@@ -34,6 +34,7 @@
 
 #include <algorithm>
 #include <iterator>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -320,6 +321,62 @@ inline PrimExpr ProdOp(PrimExpr source, ffi::Array<IterVar> axis, ffi::Array<Pri
   return tvm::prim::prod(source, axis, init, loc);  // NOLINT(*)
 }
 
+namespace detail {
+
+// Keep small and symbolic reductions on the usual single-stage path. For long sums,
+// bound the number of consecutive float32 additions without requiring fp64 support.
+inline Tensor MakeSumPartials(Tensor data, const std::vector<int>& axes) {
+  // Each full block uses 16 pair additions and writes one partial per 32 inputs.
+  // Only pay for the extra stages when a single output reduces at least 256 KiB.
+  constexpr int kBlockSize = 32;
+  constexpr int kMinElements = 1 << 16;
+  int64_t elements = 1;
+  for (int axis : axes) {
+    const auto* dim = data->shape[axis].as<IntImmObj>();
+    if (!dim || dim->value <= 0 || dim->value > std::numeric_limits<int64_t>::max() / elements) {
+      return data;
+    }
+    elements *= static_cast<int64_t>(dim->value);
+  }
+  if (elements < kMinElements) return data;
+
+  while (elements > kBlockSize) {
+    // Shrink the longest reduced axis first to keep intermediate storage small.
+    auto extent = [&](int dim) { return GetConstInt(data->shape[dim]); };
+    int axis = *std::max_element(axes.rbegin(), axes.rend(),
+                                 [&](int a, int b) { return extent(a) < extent(b); });
+    int64_t n = extent(axis);
+    int64_t blocks = (n - 1) / kBlockSize + 1;
+    int pairs = static_cast<int>(std::min<int64_t>(kBlockSize / 2, (n - 1) / 2 + 1));
+    auto shape = data->shape;
+    auto index_type = shape[axis].ty();
+    shape.Set(axis, prim::MakeConst(index_type, blocks));
+    auto k = te::reduce_axis(Range(0, prim::MakeConst(index_type, pairs)), "k");
+    auto compute = [&](const ffi::Array<PrimVar>& indices) {
+      // Pair elements from opposite ends. Count an odd middle element only once
+      // and pad the last block with zeros.
+      PrimExpr lo = indices[axis] * pairs + k;
+      PrimExpr hi = data->shape[axis] - 1 - lo;
+      ffi::Array<PrimExpr> pos = indices;
+      pos.Set(axis, lo);
+      PrimExpr left = data(pos);
+      pos.Set(axis, hi);
+      PrimExpr right = data(pos);
+      if (n % kBlockSize != 0) {
+        PrimExpr zero = prim::MakeConst(data->dtype, 0);
+        left = if_then_else(lo <= hi, left, zero);
+        right = if_then_else(lo < hi, right, zero);
+      }
+      return prim::sum(left + right, {k});
+    };
+    data = te::compute(shape, compute, "sum_partial", kCommReduce);
+    elements = elements / n * blocks;
+  }
+  return data;
+}
+
+}  // namespace detail
+
 /*!
  * \brief Creates an operation that sums array elements over a given axis
  *
@@ -335,12 +392,14 @@ inline PrimExpr ProdOp(PrimExpr source, ffi::Array<IterVar> axis, ffi::Array<Pri
  */
 inline Tensor sum(const Tensor& data, const ffi::Optional<ffi::Array<int64_t>>& axis,
                   bool keepdims = false, bool atleast1d = false) {
-  // Reduction dispatch only depends on boolean element kind; lane encoding is irrelevant here.
   if (data->dtype.code() == DLDataTypeCode::kDLBool) {
     return CommReduce(data, axis, tvm::prim::any, keepdims, atleast1d);
-  } else {
-    return CommReduce(data, axis, tvm::prim::sum, keepdims, atleast1d);
   }
+  Tensor input = data;
+  if (!data->shape.empty() && data->dtype == PrimType::Float(32)) {
+    input = detail::MakeSumPartials(data, GetRealAxis(static_cast<int>(data->shape.size()), axis));
+  }
+  return CommReduce(input, axis, tvm::prim::sum, keepdims, atleast1d);
 }
 
 inline Tensor collapse_sum(const Tensor& data, ffi::Array<PrimExpr> target_shape) {
