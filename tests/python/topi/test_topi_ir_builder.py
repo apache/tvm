@@ -277,5 +277,22 @@ def test_topi_tan_requires_float_dtype():
         topi.tan(x)
 
 
+@pytest.mark.parametrize("dtype", ["int16", "uint8", "uint16", "uint32", "uint64"])
+def test_topi_rsqrt_promotes_integers(dtype):
+    x = te.placeholder((4,), dtype=dtype)
+    assert topi.rsqrt(x).dtype == "float32"
+
+
+@pytest.mark.skipif(not tvm_tirx.runtime.enabled("llvm"), reason="LLVM is not enabled")
+def test_topi_rsqrt_uint16_llvm():
+    data = np.array([1, 4, 16, 64, 40000], dtype="uint16")
+    x = te.placeholder(data.shape, dtype="uint16")
+    y = topi.rsqrt(x)
+    executable = tvm_tirx.tirx.compile(te.create_function([x, y]), target="llvm")
+    result = tvm_tirx.runtime.empty(data.shape, "float32")
+    executable(tvm_tirx.runtime.tensor(data), result)
+    tvm_tirx.testing.assert_allclose(result.numpy(), 1 / np.sqrt(data.astype("float32")))
+
+
 if __name__ == "__main__":
     tvm_tirx.testing.main()
