@@ -61,13 +61,25 @@ NDIntSet NDIntSetEval(ffi::Array<Range> region, PrimExpr predicate,
     var_dom.insert_or_assign(it.first, it.second.CoverRange(Range::FromMinExtent(0, 0)).value());
   }
   sym::Analyzer analyzer_ref = ffi::GetRef<sym::Analyzer>(analyzer);
-  ffi::Optional<ffi::Array<sym::IntSet>> eval_res =
+  ffi::Array<sym::IntSet> eval_res =
       sym::EstimateRegionUpperBound(region, var_dom, predicate, analyzer_ref);
+  NDIntSet result(eval_res.begin(), eval_res.end());
 
-  if (eval_res.has_value()) {
-    return NDIntSet(eval_res.value().begin(), eval_res.value().end());
+  auto uses_dom_var = [&](const PrimExpr& expr) {
+    auto walkfn = [&](const Var& var) -> ffi::Expected<ffi::WalkResult> {
+      return dom_map.find(var) != dom_map.end()
+                 ? ffi::WalkResult::Interrupt(ffi::VisitInterrupt(var))
+                 : ffi::WalkResult::Advance();
+    };
+    return ffi::StructuralWalk<ffi::WalkOrder::kPreOrder>(expr, walkfn).has_value();
+  };
+  for (const sym::IntSet& int_set : result) {
+    if ((int_set.HasLowerBound() && uses_dom_var(int_set.min())) ||
+        (int_set.HasUpperBound() && uses_dom_var(int_set.max()))) {
+      return support::NDIntSetEval(support::NDIntSetFromRegion(region), dom_map);
+    }
   }
-  return support::NDIntSetEval(support::NDIntSetFromRegion(region), dom_map);
+  return result;
 }
 
 /*!
