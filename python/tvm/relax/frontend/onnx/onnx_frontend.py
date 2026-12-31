@@ -5904,9 +5904,13 @@ class HardSigmoid(OnnxOpConverter):
         x = inputs[0]
         dtype = x.ty.dtype
         alpha = float(attr.get("alpha", 0.2))
+        beta = relax.const(float(attr.get("beta", 0.5)), dtype=dtype)
+        if alpha == 0.0:
+            # Lowering can fold 0 * x to zero even when x is NaN or infinite.
+            return relax.op.where(
+                relax.op.isfinite(x), relax.op.clip(beta, 0, 1), relax.const(_np.nan, dtype=dtype)
+            )
         alpha = relax.const(alpha, dtype=dtype)
-        beta = float(attr.get("beta", 0.5))
-        beta = relax.const(beta, dtype=dtype)
         return relax.op.clip(relax.op.add(relax.op.multiply(alpha, x), beta), 0, 1)
 
 
