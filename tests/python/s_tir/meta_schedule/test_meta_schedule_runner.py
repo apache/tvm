@@ -47,6 +47,9 @@ from tvm.s_tir.meta_schedule.runner import (
     RunnerInput,
 )
 from tvm.s_tir.meta_schedule.runner.local_runner import (
+    _worker_func as local_runner_worker_func,
+)
+from tvm.s_tir.meta_schedule.runner.local_runner import (
     default_alloc_argument as local_default_alloc_argument,
 )
 from tvm.s_tir.meta_schedule.runner.rpc_runner import (
@@ -934,6 +937,66 @@ def test_meta_schedule_local_runner_add_test():
         assert isinstance(result, float)
         assert result >= 0.0
     _clean_build(builder_result.artifact_path)
+
+
+def test_local_runner_worker_does_not_pin_candidate_modules(monkeypatch):
+    """LocalRunner loads candidate artifacts with keep_module_alive=False."""
+    import tvm.s_tir.meta_schedule.runner.local_runner as lr_mod
+
+    calls: list[tuple[str, bool]] = []
+    sentinel_mod = object()
+
+    def fake_load_module(path: str, keep_module_alive: bool = True):
+        calls.append((path, keep_module_alive))
+        return sentinel_mod
+
+    monkeypatch.setattr(lr_mod.tvm_tirx.runtime, "load_module", fake_load_module)
+    monkeypatch.setattr(
+        lr_mod.tar,
+        "normalize_file_list_by_unpacking_tars",
+        lambda _temp, paths: list(paths),
+    )
+    monkeypatch.setattr(lr_mod.cc, "create_shared", lambda _lib, _objs: None)
+
+    @register_global_func("s_tir.meta_schedule.runner.test_unload_alloc", override=True)
+    def _alloc(_device, _args_info, _repeat):
+        return [[]]
+
+    @register_global_func("s_tir.meta_schedule.runner.test_unload_eval", override=True)
+    def _eval(rt_mod, _device, _cfg, _args):
+        assert rt_mod is sentinel_mod
+        return [0.001]
+
+    evaluator_config = EvaluatorConfig(
+        number=1, repeat=1, min_repeat_ms=0, enable_cpu_cache_flush=False
+    )
+
+    costs_so = local_runner_worker_func(
+        "s_tir.meta_schedule.runner.test_unload_alloc",
+        "s_tir.meta_schedule.runner.test_unload_eval",
+        None,
+        evaluator_config,
+        1,
+        "candidate.so",
+        "cpu",
+        (),
+    )
+    costs_tar = local_runner_worker_func(
+        "s_tir.meta_schedule.runner.test_unload_alloc",
+        "s_tir.meta_schedule.runner.test_unload_eval",
+        None,
+        evaluator_config,
+        1,
+        "candidate.tar",
+        "cpu",
+        (),
+    )
+
+    assert costs_so == [0.001]
+    assert costs_tar == [0.001]
+    assert len(calls) == 2
+    assert calls[0] == ("candidate.so", False)
+    assert calls[1][0].endswith("module.so") and calls[1][1] is False
 
 
 if __name__ == "__main__":
