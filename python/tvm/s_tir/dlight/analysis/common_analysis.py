@@ -418,11 +418,12 @@ def get_root_block(sch: Schedule, func_name: str = "main") -> SBlockRV:
 
 def collect_block_iter_vars_used_in_access_region(
     block: s_tir.SBlock, region: list[ir.Range]
-) -> set[tirx.Var]:
+) -> set[tirx.Var] | None:
     """Collect the block iter variables used in the access region of a tensor region."""
     tir_vars = set()
     for expr in region:
-        assert expr.extent == 1
+        if expr.extent != 1:
+            return None
         tir_vars |= collect_vars_used_in_prim_expr(expr.begin)
     tir_vars &= set(iter_var.var for iter_var in block.iter_vars)
     return tir_vars
@@ -439,12 +440,14 @@ def collect_vars_used_in_prim_expr(expr: tirx.Expr) -> set[tirx.Var]:
     return tir_vars
 
 
-def detect_dominant_read(block: s_tir.SBlock) -> tirx.Expr:
+def detect_dominant_read(block: s_tir.SBlock) -> tirx.Expr | None:
     """Detect the dominant read indices in the block."""
     dominant_read = None
     num_read_iters = -1
     for tensor_region in block.reads:
         tir_vars = collect_block_iter_vars_used_in_access_region(block, tensor_region.region)
+        if tir_vars is None:
+            return None
         if num_read_iters < len(tir_vars):
             num_read_iters = len(tir_vars)
             dominant_read = tensor_region
@@ -477,6 +480,8 @@ def is_broadcast_epilogue(
         tir_vars = collect_block_iter_vars_used_in_access_region(
             sch.get(epilogue), tensor_region.region
         )
+        if tir_vars is None:
+            return False
         if len(tir_vars) < len(epilogue_iters):
             return True
     return False

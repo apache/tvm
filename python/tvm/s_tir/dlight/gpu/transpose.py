@@ -94,8 +94,11 @@ class Transpose(GPUScheduleRule):
         c_factor = 1
         if prologue is not None:
             block_stmt = sch.get(prologue)
+            dominant_read = detect_dominant_read(block_stmt)
+            if dominant_read is None:
+                return None
             result = sym.normalize_to_iter_sum(
-                detect_dominant_read(block_stmt),
+                dominant_read,
                 input_iters={i.var: i.dom for i in block_stmt.iter_vars},
             )
             if len(result.args) > 0:
