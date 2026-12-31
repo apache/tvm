@@ -1481,6 +1481,31 @@ def test_prelu_symbolic():
     tvm_tirx.ir.assert_structural_equal(mod, Expected)
 
 
+@pytest.mark.skipif(not tvm_tirx.runtime.enabled("llvm"), reason="LLVM is required")
+@pytest.mark.parametrize("shared_slope", [True, False], ids=["shared", "channelwise"])
+def test_prelu_symbolic_channel(shared_slope):
+    channels = T.dynamic("channels", "int64")
+    slope_shape = (1,) if shared_slope else (channels,)
+
+    @I.ir_module
+    class PRelu:
+        @R.function
+        def main(
+            x: R.Tensor((2, channels), "float32"),
+            slope: R.Tensor(slope_shape, "float32"),
+        ) -> R.Tensor((2, channels), "float32"):
+            return R.nn.prelu(x, slope, axis=1)
+
+    legalized = LegalizeOps()(PRelu)
+    device = tvm_tirx.cpu()
+    vm = relax.VirtualMachine(tvm.compile(legalized, target="llvm"), device)
+    for count in (1, 3, 7):
+        x = np.arange(2 * count, dtype="float32").reshape(2, count) - count
+        slope = np.linspace(0.25, 1.75, 1 if shared_slope else count, dtype="float32")
+        result = vm["main"](tvm_tirx.runtime.tensor(x), tvm_tirx.runtime.tensor(slope))
+        np.testing.assert_array_equal(result.numpy(), np.where(x > 0, x, x * slope))
+
+
 def test_gelu():
     # fmt: off
     @tvm_tirx.script.ir_module
