@@ -21,10 +21,12 @@
 """PyTorch ExportedProgram of Relax."""
 
 import contextlib
+import math
 from collections import ChainMap, OrderedDict
 from collections.abc import Callable
 from functools import partial
 
+import numpy as np
 import tvm_ffi
 
 try:
@@ -36,9 +38,52 @@ except ImportError as err:
     ) from err
 
 import tvm_tirx
-from tvm import relax
+from tvm import relax, te
 
 from .base_fx_graph_translator import BaseFXGraphImporter
+
+
+def _compute_aa_weights(
+    input_size: int, output_size: int
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Compute indices, normalized weights, and a mask of the actual kernel taps."""
+    if input_size <= 0 or output_size <= 0:
+        raise ValueError("Input and output sizes must be positive.")
+
+    scale = input_size / output_size
+
+    support = max(scale, 1.0)
+    invscale = 1.0 / scale if scale >= 1.0 else 1.0
+
+    max_interp_size = math.ceil(support) * 2 + 1
+
+    indices = np.zeros((output_size, max_interp_size), dtype="int64")
+    weights = np.zeros((output_size, max_interp_size), dtype="float32")
+    valid_taps = np.zeros((output_size, max_interp_size), dtype="bool")
+
+    for i in range(output_size):
+        center = scale * (i + 0.5)
+
+        xmin = max(int(center - support + 0.5), 0)
+        xmax = min(int(center + support + 0.5), input_size)
+
+        xsize = min(xmax - xmin, max_interp_size)
+        total_weight = 0.0
+
+        for j in range(xsize):
+            input_index = xmin + j
+            distance = (input_index - center + 0.5) * invscale
+            weight = max(1.0 - abs(distance), 0.0)
+
+            indices[i, j] = input_index
+            weights[i, j] = weight
+            total_weight += weight
+
+        if total_weight > 0:
+            weights[i, :xsize] /= total_weight
+        valid_taps[i, :xsize] = True
+
+    return indices, weights, valid_taps
 
 
 class ExportedProgramImporter(BaseFXGraphImporter):
@@ -333,18 +378,136 @@ class ExportedProgramImporter(BaseFXGraphImporter):
 
     def _upsample_bilinear2d_aa(self, node: fx.Node) -> relax.Var:
         x = self.env[node.args[0]]
-        size = node.args[1] if len(node.args) > 1 else node.kwargs.get("output_size", None)
+
+        size = node.args[1] if len(node.args) > 1 else node.kwargs.get("output_size")
         align_corners = (
             node.args[2] if len(node.args) > 2 else node.kwargs.get("align_corners", False)
         )
-        scale_factor = (
-            node.args[3] if len(node.args) > 3 else node.kwargs.get("scale_factors", None)
+        scales_h = node.args[3] if len(node.args) > 3 else node.kwargs.get("scales_h")
+        scales_w = node.args[4] if len(node.args) > 4 else node.kwargs.get("scales_w")
+        if scales_h is not None or scales_w is not None:
+            raise NotImplementedError(
+                "Antialiased bilinear resize with scale factors is not implemented yet."
+            )
+
+        return self._upsample_bilinear2d_aa_impl(
+            x,
+            size=size,
+            scale_factor=None,
+            align_corners=align_corners,
         )
 
-        # Note: TVM's resize2d doesn't have explicit antialias support.
-        # For upsampling, antialiasing has minimal effect, so we use regular bilinear.
-        return self._upsample_impl(
-            x, size=size, scale_factor=scale_factor, method="linear", align_corners=align_corners
+    def _upsample_bilinear2d_aa_impl(
+        self,
+        x: relax.Expr,
+        size=None,
+        scale_factor=None,
+        align_corners=False,
+    ) -> relax.Var:
+        if len(x.ty.shape) != 4:
+            raise NotImplementedError(
+                "Antialiased bilinear resize only supports 4D NCHW input tensors."
+            )
+
+        if x.ty.dtype != "float32":
+            raise NotImplementedError(
+                "Antialiased bilinear resize currently supports float32 input tensors only."
+            )
+
+        shape = x.ty.shape
+        if not all(isinstance(shape[axis], tvm_tirx.ir.IntImm) for axis in (2, 3)):
+            raise NotImplementedError(
+                "Antialiased bilinear resize requires static height and width dimensions."
+            )
+
+        if align_corners:
+            raise NotImplementedError(
+                "Antialiased bilinear resize with align_corners=True is not implemented yet."
+            )
+
+        if size is None:
+            raise NotImplementedError("Antialiased bilinear resize currently requires output size.")
+
+        if scale_factor is not None:
+            raise NotImplementedError(
+                "Antialiased bilinear resize with scale_factor is not implemented yet."
+            )
+
+        input_h = int(shape[2].value)
+        input_w = int(shape[3].value)
+
+        if len(size) != 2:
+            raise NotImplementedError(
+                "Antialiased bilinear resize requires a 2D output size (height, width)."
+            )
+        output_h, output_w = size
+
+        output_h = int(output_h)
+        output_w = int(output_w)
+
+        if output_h <= 0 or output_w <= 0:
+            raise NotImplementedError(
+                "Antialiased bilinear resize requires positive output dimensions."
+            )
+
+        if (output_h, output_w) == (input_h, input_w):
+            return self.block_builder.emit(x)
+
+        # Use the existing resize implementation when neither axis is downsampled.
+        if output_h >= input_h and output_w >= input_w:
+            return self._upsample_impl(
+                x,
+                size=(output_h, output_w),
+                scale_factor=None,
+                method="linear",
+                align_corners=False,
+            )
+
+        # Process width then height, skipping unchanged axes. In mixed scaling,
+        # the expanding axis uses the same filter with its original support.
+        if output_w != input_w:
+            x = self._apply_aa_weights(x, *_compute_aa_weights(input_w, output_w), axis=3)
+        if output_h != input_h:
+            x = self._apply_aa_weights(x, *_compute_aa_weights(input_h, output_h), axis=2)
+
+        return x
+
+    def _apply_aa_weights(
+        self,
+        x: relax.Expr,
+        indices: np.ndarray,
+        weights: np.ndarray,
+        valid_taps: np.ndarray,
+        axis: int,
+    ) -> relax.Var:
+        """Apply antialiasing weights along a given spatial axis."""
+
+        if axis not in (2, 3):
+            raise ValueError(f"Unsupported axis: {axis}. Expected 2 or 3.")
+
+        def compute(data, index, weight, valid):
+            output_size, kernel_size = weight.shape
+            output_shape = list(data.shape)
+            output_shape[axis] = output_size
+            k = te.reduce_axis((0, kernel_size), name="k")
+
+            def pixel(n, c, h, w):
+                position = w if axis == 3 else h
+                sample = index[position, k]
+                value = data[n, c, h, sample] if axis == 3 else data[n, c, sample, w]
+                # Exclude artificial padding, but keep actual zero-weight taps.
+                contribution = te.if_then_else(valid[position, k], value * weight[position, k], 0.0)
+                return te.sum(contribution, axis=k)
+
+            return te.compute(output_shape, pixel, name="aa_resize_axis")
+
+        return self.block_builder.emit_te(
+            compute,
+            x,
+            relax.const(indices, dtype="int64"),
+            relax.const(weights, dtype="float32"),
+            relax.const(valid_taps, dtype="bool"),
+            function_name_hint="aa_resize_axis",
         )
 
     def _upsample_nearest2d(self, node: fx.node) -> relax.Var:
