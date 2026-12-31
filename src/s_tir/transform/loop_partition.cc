@@ -930,7 +930,7 @@ inline Stmt LoopPartitioner::MakeFor(const ffi::Object* node, PrimExpr extent, S
   const ForObj* for_node = static_cast<const ForObj*>(node);
   TVM_FFI_ICHECK(for_node);
 
-  if (analyzer_->CanProve(extent == IntImm::Int32(1)) && !no_unroll_loop_with_extent_one_ &&
+  if (analyzer_->CanProve(extent == IntImm(extent.ty(), 1)) && !no_unroll_loop_with_extent_one_ &&
       for_node->annotations.size() ==
           for_node->annotations.count(tvm::s_tir::attr::kLoopPartitionHint.name)) {
     // If the loop extent is 1, do not create the loop anymore
