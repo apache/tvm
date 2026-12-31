@@ -517,32 +517,47 @@ class TorchFXImporter(BaseFXGraphImporter):
             else (node.kwargs["antialias"] if "antialias" in node.kwargs else False)
         )
 
-        assert recompute_scale_factor is None
+        assert recompute_scale_factor is None or (
+            size is None and method in ("nearest", "nearest-exact")
+        )
         assert antialias is False
 
         if size is None:
             shape = self.shape_of(data)
             assert isinstance(shape, relax.ShapeExpr)
-            # Determine spatial dimension indices based on layout
-            # NCHW: spatial dims are [2, 3, ...] (skip batch and channel)
-            # NHWC: spatial dims are [1, 2, ...] (skip batch, before channel)
-            if self.default_image_layout in ("NHWC", "NDHWC"):
-                spatial_start = 1
-                spatial_end = len(shape) - 1
-            else:  # NCHW or other layouts
-                spatial_start = 2
-                spatial_end = len(shape)
+            channels_last = self.default_image_layout in ("NHWC", "NDHWC")
+            spatial_dims = range(1, len(shape) - 1) if channels_last else range(2, len(shape))
+            scales = scale_factor
+            if not isinstance(scales, tuple | list):
+                scales = (scales,) * len(spatial_dims)
+            assert len(scales) == len(spatial_dims)
+            lengths = [shape[i].value for i in spatial_dims]
+            scaled_sizes = tuple(length * scale for length, scale in zip(lengths, scales))
+            size = tuple(int(value) for value in scaled_sizes)
 
-            if isinstance(scale_factor, tuple):
-                assert len(scale_factor) == spatial_end - spatial_start
-                size = tuple(
-                    int(shape[i].value * scale_factor[i - spatial_start])
-                    for i in range(spatial_start, spatial_end)
-                )
-            else:
-                size = tuple(
-                    int(shape[i].value * scale_factor) for i in range(spatial_start, spatial_end)
-                )
+            # Resize derives its scale from the truncated output size. PyTorch instead
+            # samples using the supplied scale unless recomputation was requested.
+            if (
+                method in ("nearest", "nearest-exact")
+                and not recompute_scale_factor
+                and scaled_sizes != size
+            ):
+                import numpy as np
+
+                for axis, length, scale, out in zip(spatial_dims, lengths, scales, size):
+                    # PyTorch's legacy nearest2d has identity and 2x fast paths.
+                    if method == "nearest" and data.ty.ndim == 4 and out in (length, 2 * length):
+                        scale = out / length
+                    if scale == 1:
+                        continue
+                    coords = np.arange(out, dtype="float32")
+                    if method == "nearest-exact":
+                        coords += 0.5
+                    indices = (coords * np.float32(1 / scale)).astype("int32")
+                    data = self.block_builder.emit(
+                        relax.op.take(data, relax.const(indices), axis=axis, mode="clip")
+                    )
+                return data
 
         nearest_exact = method == "nearest-exact"
         if method.startswith("nearest"):
