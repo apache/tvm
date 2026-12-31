@@ -5120,6 +5120,37 @@ def test_hardsigmoid():
     tvm_tirx.ir.assert_structural_equal(tvm_model, ExpectedCustom4D)
 
 
+@pytest.mark.parametrize("dtype", [TensorProto.FLOAT16, TensorProto.FLOAT, TensorProto.DOUBLE])
+@pytest.mark.parametrize(
+    "attrs",
+    [
+        {},
+        {"alpha": 0.125, "beta": 0.375},
+        {"alpha": 0.0, "beta": 0.3},
+        {"alpha": 0.0, "beta": 1.25},
+        {"alpha": -0.25, "beta": 0.375},
+    ],
+    ids=["default", "positive", "zero", "zero_clipped", "negative"],
+)
+def test_hardsigmoid_nonfinite(dtype, attrs):
+    from onnx.reference import ReferenceEvaluator
+
+    x = np.array(
+        [np.nan, -np.inf, -10.0, -2.5, 0.0, 2.5, 10.0, np.inf],
+        dtype=helper.tensor_dtype_to_np_dtype(dtype),
+    )
+    model = make_unary_model(
+        "HardSigmoid", [len(x)], attrs=attrs, input_dtype=dtype, output_dtype=dtype
+    )
+    inputs = {"x": x}
+    actual = run_in_tvm(model, inputs=inputs).numpy()
+    with np.errstate(invalid="ignore"):  # Zero times infinity produces NaN.
+        expected = ReferenceEvaluator(model).run(None, inputs)[0]
+
+    assert actual.dtype == x.dtype
+    np.testing.assert_allclose(actual, expected, equal_nan=True)
+
+
 def test_shrink():
     model = make_unary_model("Shrink", [2, 3])
     tvm_model = from_onnx(model, keep_params_in_input=True)
