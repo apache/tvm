@@ -64,9 +64,11 @@ def zero_pipeline(*, enable_warning: bool = False, target=None):
         """
         seq = tvm_tirx.ir.transform.Sequential(
             [
+                transform.LegalizeOps(target=target),
+                transform.FoldConstant(),
+                # Folding can resolve shapes that prevented legalization on the first pass.
                 transform.LegalizeOps(enable_warning=enable_warning, target=target),
                 transform.AnnotateTIROpPattern(),
-                transform.FoldConstant(),
                 transform.FuseOps(),
                 transform.FuseTIR(),
             ]

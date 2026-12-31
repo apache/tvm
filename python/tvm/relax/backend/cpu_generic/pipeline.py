@@ -33,8 +33,10 @@ def legalize_passes(target: tvm_tirx.target.Target):  # pylint: disable=unused-a
     """The default legalization passes for CPU backend."""
     return [
         tvm.relax.transform.LegalizeOps(target=target),
-        tvm.relax.transform.AnnotateTIROpPattern(),
         tvm.relax.transform.FoldConstant(),
+        # Folding can resolve shapes that prevented legalization on the first pass.
+        tvm.relax.transform.LegalizeOps(target=target),
+        tvm.relax.transform.AnnotateTIROpPattern(),
         tvm.relax.transform.FuseOps(),
         tvm.relax.transform.FuseTIR(),
     ]

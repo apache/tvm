@@ -23,6 +23,7 @@ import tvm_tirx
 import tvm_tirx.testing
 from tvm import relax
 from tvm.relax import script as R
+from tvm.relax.backend.cpu_generic import pipeline as cpu_pipeline
 from tvm_tirx.script import tirx as T
 from tvm_tirx.testing import env
 
@@ -57,6 +58,105 @@ def test_pipeline_compile(capsys):
     vm = relax.VirtualMachine(ex, tvm_tirx.cpu())
     z = vm["main"](x, y)
     tvm_tirx.testing.assert_allclose(z.numpy(), x_np + y_np, rtol=1e-7, atol=1e-7)
+
+
+def _apply_llvm_pipeline(mod, target, pipeline_name):
+    if pipeline_name == "zero":
+        return relax.get_pipeline("zero", target=target)(mod)
+    return relax.get_default_pipeline(target)(mod)
+
+
+@pytest.mark.skipif(not env.has_llvm(), reason="need llvm")
+@pytest.mark.parametrize("pipeline_name", ["default", "zero"])
+@pytest.mark.parametrize(
+    "consumer, reference",
+    [
+        (relax.op.add, np.add),
+        (relax.op.subtract, np.subtract),
+        (relax.op.multiply, np.multiply),
+        (relax.op.divide, np.divide),
+        (relax.op.maximum, np.maximum),
+        (relax.op.minimum, np.minimum),
+        pytest.param(lambda x, _: relax.op.permute_dims(x), lambda x, _: x.T, id="permute_dims"),
+        pytest.param(
+            lambda x, y: relax.op.concat([x, y]), lambda x, y: np.concatenate([x, y]), id="concat"
+        ),
+        pytest.param(
+            lambda x, _: relax.op.broadcast_to(x, (2, 16, 16)),
+            lambda x, _: np.broadcast_to(x, (2, 16, 16)),
+            id="broadcast_to",
+        ),
+        pytest.param(
+            lambda x, _: relax.op.collapse_sum_to(x, (16,)),
+            lambda x, _: x.sum(axis=0),
+            id="collapse_sum_to",
+        ),
+    ],
+)
+def test_legalize_reshape_consumer_after_constant_folding(pipeline_name, consumer, reference):
+    """Binding the shape inputs makes both the reshape and its consumer legalizable."""
+    target = tvm_tirx.target.Target("llvm")
+    data_np = np.arange(256, dtype="float32")
+    bias_value = 2 if consumer in (relax.op.multiply, relax.op.divide) else 1
+    bias_np = np.full((16, 16), bias_value, dtype="float32")
+
+    bb = relax.BlockBuilder()
+    data = relax.Var("data", relax.TensorType((256,), "float32"))
+    c0 = relax.Var("c0", relax.TensorType((2,), "int64"))
+    c1 = relax.Var("c1", relax.TensorType((2,), "int64"))
+    bias = relax.Var("bias", relax.TensorType((16, 16), "float32"))
+    with bb.function("main", params=[data, c0, c1, bias]):
+        with bb.dataflow():
+            doubled = bb.emit(relax.op.add(c0, c0))
+            shape_tensor = bb.emit(relax.op.multiply(doubled, c1))
+            shape = bb.emit(relax.op.tensor_to_shape(shape_tensor))
+            # A dataflow variable cannot appear in a dependent tensor type.
+            x = bb.emit(relax.op.reshape(data, shape, ty=relax.TensorType(ndim=2)))
+            gv = bb.emit_output(consumer(x, bias))
+        bb.emit_func_output(gv)
+
+    params = {
+        "c0": np.array([8, 8], dtype="int64"),
+        "c1": np.ones(2, dtype="int64"),
+        "bias": bias_np,
+    }
+    mod = relax.transform.BindParams("main", params)(bb.get())
+    mod = _apply_llvm_pipeline(mod, target, pipeline_name)
+
+    def check_legalized(expr):
+        if isinstance(expr, relax.Call) and isinstance(expr.op, tvm_tirx.ir.Op):
+            assert expr.op.name != "relax.tensor_to_shape"
+            assert expr.op.get_attr("FLegalize") is None, expr.op.name
+
+    relax.analysis.post_order_visit(mod["main"].body, check_legalized)
+    if pipeline_name == "zero":
+        # Finish VM lowering without giving LegalizeOps another chance to fix the IR.
+        mod = tvm_tirx.ir.transform.Sequential(
+            cpu_pipeline.dataflow_lower_passes(target) + cpu_pipeline.finalize_passes(target)
+        )(mod)
+    exe = relax.build(mod, target=target, relax_pipeline=None)
+    vm = relax.VirtualMachine(exe, tvm_tirx.cpu())
+    actual = vm["main"](tvm_tirx.runtime.tensor(data_np)).numpy()
+    np.testing.assert_array_equal(actual, reference(data_np.reshape(16, 16), bias_np))
+
+
+@pytest.mark.skipif(not env.has_llvm(), reason="need llvm")
+@pytest.mark.parametrize("pipeline_name", ["default", "zero"])
+def test_fold_after_legalizing_outside_dataflow(pipeline_name):
+    """Outside dataflow blocks FoldConstant needs the legalized call_tir."""
+
+    @tvm_tirx.script.ir_module
+    class Mod:
+        @R.function
+        def main(x: R.Tensor((4,), "float32")):
+            return R.add(x, x)
+
+    x = np.arange(4, dtype="float32")
+    mod = relax.transform.BindParams("main", {"x": x})(Mod)
+    mod = _apply_llvm_pipeline(mod, tvm_tirx.target.Target("llvm"), pipeline_name)
+    result = mod["main"].body.body
+    assert isinstance(result, tvm_tirx.ir.GenericConst)
+    np.testing.assert_array_equal(result.value.numpy(), x + x)
 
 
 def test_pipeline_with_kv_cache():
