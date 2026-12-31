@@ -706,6 +706,22 @@ def test_limit_one_dynamic_shape_in_combined_matmul():
     tvm_tirx.ir.assert_structural_equal(after, expected)
 
 
+def test_skip_constant_rhs_with_symbolic_batch():
+    batch = T.dynamic("batch", "int64")
+
+    @R.function(private=True)
+    def before(x: R.Tensor((batch, 3, 2), "float32"), w: R.Tensor((2, 2), "float32")):
+        with R.dataflow():
+            y0 = R.matmul(x, w)
+            y1 = R.matmul(x, R.const([[1, 0], [0, 1]], "float32"))
+            out = R.add(y0, y1)
+            R.output(out)
+        return out
+
+    after = CombineParallelMatmul()(tvm_tirx.IRModule.from_expr(before))["main"]
+    tvm_tirx.ir.assert_structural_equal(after, before)
+
+
 @pytest.mark.parametrize("float32_branch", [0, 1])
 def test_skip_matmuls_with_different_output_dtypes(float32_branch):
     if float32_branch == 0:
