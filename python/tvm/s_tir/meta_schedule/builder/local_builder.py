@@ -263,7 +263,6 @@ def default_build(
         The built Module.
     """
     # pylint: disable=import-outside-toplevel
-    import tvm.s_tir.tensor_intrin  # pylint: disable=unused-import
     from tvm.s_tir.transform import RemoveWeightLayoutRewriteBlock
     from tvm_tirx.tirx import compile as tirx_compile
 
