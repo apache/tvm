@@ -547,6 +547,8 @@ def sqrt(x):
 def rsqrt(x):
     """Take inverse square root of input x.
 
+    Signed and unsigned integer inputs are promoted to float32.
+
     Parameters
     ----------
     x : tvm.te.Tensor
@@ -557,7 +559,7 @@ def rsqrt(x):
     y : tvm.te.Tensor
         The result.
     """
-    if x.dtype.matches_code(DataTypeCode.INT):
+    if _is_integer_tensor(x):
         x = te.compute(x.shape, lambda *i: x(*i).astype("float32"))
     return te.compute(x.shape, lambda *i: te.rsqrt(x(*i)))
 
