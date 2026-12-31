@@ -1336,11 +1336,21 @@ def _bound_branch(name, values):
     return relax.SeqExpr([relax.BindingBlock([relax.VarBinding(var, value)])], var)
 
 
+def _assert_if_branch_roundtrip(mod, needs_metadata=True):
+    source = mod.script(show_meta=True)
+    assert ("load_json" in source) == needs_metadata
+    assert "load_json" not in mod.script(show_meta=False)
+    restored = tvm_tirx.script.from_source(source)
+    tvm_tirx.ir.assert_structural_equal(mod, restored)
+
+
 @pytest.mark.parametrize(
     "make_branches, needs_metadata",
     [
         pytest.param(lambda: (_const_branch(1), _const_branch(3)), False, id="scalar"),
         pytest.param(lambda: (_const_branch([1, 2]), _const_branch([3, 4])), True, id="vector"),
+        pytest.param(lambda: (_const_branch(1), _const_branch([3, 4])), True, id="scalar_vector"),
+        pytest.param(lambda: (_const_branch([1, 2]), _const_branch(3)), True, id="vector_scalar"),
         pytest.param(
             lambda: (_const_branch([1, 2]), _bound_branch("f", [3, 4])),
             True,
@@ -1354,11 +1364,35 @@ def _bound_branch(name, values):
     ],
 )
 def test_if_branch_const_metadata_roundtrip(make_branches, needs_metadata):
-    mod = _build_if_module(*make_branches())
-    source = mod.script(show_meta=True)
-    assert ("load_json" in source) == needs_metadata
-    restored = tvm_tirx.script.from_source(source, extra_vars={"I": I, "R": R, "T": T})
-    tvm_tirx.ir.assert_structural_equal(mod, restored)
+    _assert_if_branch_roundtrip(_build_if_module(*make_branches()), needs_metadata)
+
+
+def test_if_branch_const_after_binding():
+    # Only the branch body needs metadata. The preceding binding is a scalar.
+    var = relax.Var("v", relax.TensorType((), "float32"))
+    block = relax.BindingBlock([relax.VarBinding(var, relax.const(0.0))])
+    true_branch = relax.SeqExpr([block], relax.const([[1, 2]], "float32"))
+    _assert_if_branch_roundtrip(_build_if_module(true_branch, _const_branch([[3, 4]])))
+
+
+def test_nested_if_branch_const_metadata_roundtrip():
+    @I.ir_module
+    class Module:
+        @R.function
+        def main(
+            outer: R.Tensor((), "bool"), inner: R.Tensor((), "bool"), x: R.Tensor((2,), "float32")
+        ):
+            if outer:
+                if inner:
+                    value = R.const([1, 2], "float32")
+                else:
+                    value = R.const([3, 4], "float32")
+                result = value
+            else:
+                result = x
+            return result
+
+    _assert_if_branch_roundtrip(Module)
 
 
 def test_if_branch_returns_existing_var_roundtrip():
