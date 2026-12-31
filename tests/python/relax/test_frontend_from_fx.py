@@ -4082,6 +4082,47 @@ def test_addmm():
     verify_model(Addmm2(), input_info, {}, expected2)
 
 
+@pytest.mark.parametrize("op, batch", [(torch.addmm, ()), (torch.baddbmm, (5,))])
+def test_addmm_zero_alpha(op, batch):
+    """Check that a skipped matrix product still determines the output shape.
+
+    Args:
+        op: PyTorch matrix addition operator.
+        batch: Leading batch dimensions of the two operands.
+
+    Returns:
+        None.
+
+    Raises:
+        AssertionError: If the imported graph differs from the expected broadcast.
+    """
+
+    class Addmm(Module):
+        def forward(self, bias, left, right):
+            return op(bias, left, right, alpha=0)
+
+    left_shape = (*batch, 3, 4)
+    right_shape = (*batch, 4, 2)
+    out_shape = (*batch, 3, 2)
+
+    @tvm_tirx.script.ir_module
+    class Expected:
+        @R.function
+        def main(
+            bias: R.Tensor((2,), dtype="float32"),
+            left: R.Tensor(left_shape, dtype="float32"),
+            right: R.Tensor(right_shape, dtype="float32"),
+        ) -> R.Tensor(out_shape, dtype="float32"):
+            with R.dataflow():
+                lv = R.broadcast_to(bias, out_shape)
+                gv = lv
+                R.output(gv)
+            return gv
+
+    input_info = [((2,), "float32"), (left_shape, "float32"), (right_shape, "float32")]
+    verify_model(Addmm(), input_info, {}, Expected)
+
+
 def test_split():
     input_info = [([1, 3, 10, 10], "float32")]
 
