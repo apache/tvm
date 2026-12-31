@@ -18,6 +18,9 @@
 
 from __future__ import annotations
 
+import numpy as np
+import pytest
+
 import tvm
 import tvm_tirx
 import tvm_tirx.testing
@@ -2068,6 +2071,43 @@ def test_partially_used_tuple_param():
             return gv
 
     _check(Module, Expected)
+
+
+@pytest.mark.skipif(not tvm_tirx.runtime.enabled("llvm"), reason="LLVM is required")
+def test_fuse_ops_preserves_reads_before_inplace_write():
+    @I.ir_module
+    class Module:
+        @R.function
+        def main(x: R.Tensor((4,), "float32"), y0: R.Tensor((4,), "float32")):
+            with R.dataflow():
+                y = R.nn.relu(y0)
+                old_sum = R.add(x, y)
+                product = R.multiply(x, y)
+                total = R.sum(product, axis=[0], keepdims=True)
+                result = R.add(old_sum, total)
+                R.output(result)
+            return result
+
+    transform = relax.transform
+    prepared = tvm_tirx.ir.transform.Sequential(
+        [
+            transform.DataflowUseInplaceCalls(),
+            transform.LegalizeOps(),
+            transform.AnnotateTIROpPattern(),
+        ]
+    )(Module)
+    assert any(
+        isinstance(binding.value, relax.Call)
+        and binding.value.op.same_as(tvm_tirx.ir.Op.get("relax.call_tir_inplace"))
+        for binding in prepared["main"].body.blocks[0].bindings
+    )
+    fused = transform.FuseTIR()(transform.FuseOps()(prepared))
+    exe = tvm.compile(fused, target="llvm")
+    vm = relax.VirtualMachine(exe, tvm_tirx.cpu())
+    x = np.array([2, 3, 4, 5], dtype="float32")
+    y = np.array([10, 20, 30, 40], dtype="float32")
+    actual = vm["main"](tvm_tirx.runtime.tensor(x), tvm_tirx.runtime.tensor(y))
+    np.testing.assert_array_equal(actual.numpy(), (x + y) + np.sum(x * y, keepdims=True))
 
 
 def test_call_tir_inplace():
