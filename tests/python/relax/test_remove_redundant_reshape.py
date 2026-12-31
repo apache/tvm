@@ -19,6 +19,8 @@
 Test relax transform - Eliminate redundant reshape operations
 """
 
+import pytest
+
 import tvm
 import tvm_tirx.testing
 from tvm import relax
@@ -111,6 +113,40 @@ def test_remove_redundant_reshape_pass_three_arg():
             return x
 
     _run_pass_compare_output(Before, Expected)
+
+
+def test_remove_scalar_identity_reshape():
+    @I.ir_module
+    class Before:
+        @R.function(private=True)
+        def main(x: R.Tensor((), "float32")) -> R.Tensor((), "float32"):
+            with R.dataflow():
+                y = R.reshape(x, ())
+                R.output(y)
+            return y
+
+    @I.ir_module
+    class Expected:
+        @R.function(private=True)
+        def main(x: R.Tensor((), "float32")) -> R.Tensor((), "float32"):
+            return x
+
+    # A private function has no global_symbol attribute and would be removed by DCE.
+    assert not Before["main"].attrs
+    tvm_tirx.ir.assert_structural_equal(Expected, RemoveRedundantReshape()(Before))
+
+
+@pytest.mark.parametrize("input_shape, output_shape", [(None, ()), ((1,), ()), ((), (1,))])
+def test_keep_reshape_with_unknown_or_different_shape(input_shape, output_shape):
+    bb = relax.BlockBuilder()
+    x = relax.Var("x", relax.TensorType(input_shape, "float32"))
+    with bb.function("main", [x]):
+        with bb.dataflow():
+            y = bb.emit_output(relax.op.reshape(x, output_shape))
+        bb.emit_func_output(y)
+    before = bb.get()
+
+    _run_pass_compare_output(before, before)
 
 
 def _return_shape(mod):

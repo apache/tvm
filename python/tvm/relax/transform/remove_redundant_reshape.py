@@ -84,7 +84,7 @@ class RemoveRedundantReshape:
         updated_func = func
 
         # Skip primitive functions
-        if "Primitive" in func.attrs.keys() and func.attrs["Primitive"] != 0:
+        if func.attrs is not None and func.attrs.get("Primitive", 0) != 0:
             return updated_func
 
         def rewriter(expr, matches):
@@ -98,7 +98,12 @@ class RemoveRedundantReshape:
 
             elif self.no_op_reshape in matches:
                 output_shape = matches[self.no_op_reshape].args[1]
-                if arg.ty.shape and tvm_ffi.structural_equal(arg.ty.shape, output_shape):
+                arg_ty = arg.ty
+                if (
+                    isinstance(arg_ty, relax.TensorType)
+                    and arg_ty.shape is not None
+                    and tvm_ffi.structural_equal(arg_ty.shape, output_shape)
+                ):
                     return arg
             return expr
 
