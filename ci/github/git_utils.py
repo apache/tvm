@@ -31,7 +31,7 @@ DRY_RUN = object()
 
 def compress_query(query: str) -> str:
     query = query.replace("\n", "")
-    query = re.sub("\s+", " ", query)
+    query = re.sub(r"\s+", " ", query)
     return query
 
 
