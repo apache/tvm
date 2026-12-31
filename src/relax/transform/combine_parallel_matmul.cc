@@ -31,6 +31,7 @@
 #include <vector>
 
 #include "../op/nn/nn.h"
+#include "../op/op_common.h"
 #include "../op/tensor/binary.h"
 #include "../op/tensor/index.h"
 #include "../op/tensor/linear_algebra.h"
@@ -78,9 +79,32 @@ struct SplitInfo {
   Var rhs;
   ffi::Optional<Var> bias;
   PrimExpr split_size;
-  DFPattern pattern_to_replace;
+  Var output;
   DLDataType out_dtype;
 };
+
+// Each branch output will be replaced by the corresponding projection of the same split.
+// Check the order here, before normalization introduces the split and projection bindings.
+static bool IsConcatOfSplit(const Call& call, const std::vector<SplitInfo>& splits, int split_axis,
+                            const ffi::Map<Var, Expr>& bindings) {
+  static const Op& concat_op = Op::Get("relax.concat");
+  if (!call->op.same_as(concat_op)) return false;
+
+  Expr arg = call->args[0];
+  if (auto var = arg.as<Var>()) {
+    arg = bindings.Get(var.value()).value_or(arg);
+  }
+  const auto* tuple = arg.as<TupleObj>();
+  if (!tuple || tuple->fields.size() != splits.size()) return false;
+  for (size_t i = 0; i < splits.size(); ++i) {
+    if (!tuple->fields[i].same_as(splits[i].output)) return false;
+  }
+
+  auto axis = call->attrs.as<ConcatAttrs>()->axis;
+  auto ty = GetTensorType(splits.front().output);
+  return axis.has_value() && !ty->IsUnknownNdim() &&
+         NormalizeAxis(call, ty->ndim, axis.value()) == split_axis;
+}
 
 Patterns CreatePatterns(const BranchInfo& branch_info) {
   Patterns patterns;
@@ -164,10 +188,10 @@ ffi::TypedFunction<ffi::Map<Var, Expr>(ffi::Map<DFPattern, Var>, ffi::Map<Var, E
           bias = matchings[patterns.bias[index]];
         }
         PrimExpr split_size = GetTensorType(rhs)->GetShape().value()[rhs_dim - 1];
-        DFPattern pattern_to_replace = patterns_to_replace[index];
+        Var output = matchings[patterns_to_replace[index]];
         DLDataType out_dtype =
             GetTensorType(matchings[patterns.matmul[index]])->dtype.value()->dtype;
-        splits.push_back(SplitInfo{rhs, bias, split_size, pattern_to_replace, out_dtype});
+        splits.push_back(SplitInfo{rhs, bias, split_size, output, out_dtype});
       }
       // At most one dynamic output shape can be part of the combined
       // matmul, and it must be the last item in the split.  Use
@@ -249,9 +273,15 @@ ffi::TypedFunction<ffi::Map<Var, Expr>(ffi::Map<DFPattern, Var>, ffi::Map<Var, E
       auto chunks = split(matmul_combined, sections, split_axis);
 
       for (size_t i = 0; i < splits.size(); i++) {
-        const auto& split = splits[i];
-        auto bound_var = matchings[split.pattern_to_replace];
-        replacements.Set(bound_var, TupleGetItem(chunks, i));
+        replacements.Set(splits[i].output, TupleGetItem(chunks, i));
+      }
+
+      // Other users still need their individual chunks. The rewriter removes unused ones.
+      for (const auto& [var, value] : bindings) {
+        if (auto call = value.as<Call>();
+            call && IsConcatOfSplit(call.value(), splits, split_axis, bindings)) {
+          replacements.Set(var, matmul_combined);
+        }
       }
     }
 

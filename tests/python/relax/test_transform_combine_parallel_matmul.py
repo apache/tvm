@@ -34,6 +34,7 @@ def get_parallel_matmul(
     rhs_shape=(640, 640),
     with_bias=None,
     activation=None,
+    concat_axis=1,
 ):
     dtype = "float32"
 
@@ -67,7 +68,7 @@ def get_parallel_matmul(
 
                     branches.append(result)
 
-                R.output(R.emit(R.concat(branches, axis=1)))
+                R.output(R.emit(R.concat(branches, axis=concat_axis)))
 
             R.func_ret_value(frame.output_vars[0])
 
@@ -94,13 +95,8 @@ def test_simple():
         with R.dataflow():
             lv = R.concat((y, y_1, y_2), axis=1)
             lv1 = R.matmul(x, lv, out_dtype="float32")
-            lv2 = R.split(lv1, indices_or_sections=[640, 1280], axis=1)
-            lv_1 = lv2[0]
-            lv1_1 = lv2[1]
-            lv2_1 = lv2[2]
-            lv3 = R.concat((lv_1, lv1_1, lv2_1), axis=1)
-            R.output(lv3)
-        return lv3
+            R.output(lv1)
+        return lv1
 
     tvm_tirx.ir.assert_structural_equal(mod["main"], expected1.with_attr("global_symbol", "main"))
 
@@ -129,6 +125,115 @@ def test_simple():
     tvm_tirx.ir.assert_structural_equal(mod["main"], expected2.with_attr("global_symbol", "main"))
 
 
+@pytest.mark.skipif(not tvm_tirx.runtime.enabled("llvm"), reason="LLVM is required")
+@pytest.mark.parametrize("num_branches, axis", [(2, -1), (3, 2)])
+def test_ordered_concat_llvm(num_branches, axis):
+    mod = get_parallel_matmul(
+        num_branches, lhs_shape=(1, 128, 8), rhs_shape=(8, 64), concat_axis=axis
+    )
+    mod = CombineParallelMatmul()(mod)
+    target = tvm_tirx.target.Target("llvm")
+    lowered = relax.get_pipeline("default", target=target)(mod)
+
+    packed_calls = []
+    call_tir_packed = tvm_tirx.ir.Op.get("relax.call_tir_packed")
+
+    def collect_calls(expr):
+        if isinstance(expr, relax.Call) and expr.op == call_tir_packed:
+            packed_calls.append(expr.args[0].name_hint)
+
+    relax.analysis.post_order_visit(lowered["main"], collect_calls)
+    assert packed_calls == ["concatenate", "matmul"]
+
+
+@pytest.mark.parametrize("axis", [1, -1])
+def test_concat_unknown_rank(axis):
+    mod = get_parallel_matmul(2, lhs_shape=None, rhs_shape=(8, 4), concat_axis=axis)
+    func = CombineParallelMatmul()(mod)["main"]
+    output = relax.analysis.get_var2val(func)[func.body.body]
+    assert output.op == tvm_tirx.ir.Op.get("relax.concat")
+
+
+def test_concat_with_other_users():
+    @R.function(private=True)
+    def before(
+        x: R.Tensor((1, 5, 8), "float32"),
+        a: R.Tensor((8, 3), "float32"),
+        b: R.Tensor((8, 4), "float32"),
+    ):
+        with R.dataflow():
+            left = R.matmul(x, a)
+            right = R.matmul(x, b)
+            parts = (left, right)
+            joined = R.concat(parts, axis=-1)
+            reverse = R.concat((right, left), axis=-1)
+            repeated = R.concat((left, left), axis=-1)
+            out = (joined, reverse, repeated, left)
+            R.output(out)
+        return out
+
+    @R.function(private=True)
+    def expected(
+        x: R.Tensor((1, 5, 8), "float32"),
+        a: R.Tensor((8, 3), "float32"),
+        b: R.Tensor((8, 4), "float32"),
+    ):
+        with R.dataflow():
+            weights = R.concat((a, b), axis=1)
+            joined = R.matmul(x, weights, out_dtype="float32")
+            chunks = R.split(joined, indices_or_sections=[3], axis=2)
+            left = chunks[0]
+            right = chunks[1]
+            reverse = R.concat((right, left), axis=-1)
+            repeated = R.concat((left, left), axis=-1)
+            out = (joined, reverse, repeated, left)
+            R.output(out)
+        return out
+
+    after = CombineParallelMatmul()(tvm_tirx.IRModule.from_expr(before))["main"]
+    tvm_tirx.ir.assert_structural_equal(after, expected)
+
+
+def test_partial_concat():
+    @R.function(private=True)
+    def before(
+        x: R.Tensor((5, 8), "float32"),
+        a: R.Tensor((8, 3), "float32"),
+        b: R.Tensor((8, 4), "float32"),
+        c: R.Tensor((8, 5), "float32"),
+    ):
+        with R.dataflow():
+            left = R.matmul(x, a)
+            middle = R.matmul(x, b)
+            right = R.matmul(x, c)
+            prefix = R.concat((left, middle), axis=1)
+            out = (prefix, right)
+            R.output(out)
+        return out
+
+    @R.function(private=True)
+    def expected(
+        x: R.Tensor((5, 8), "float32"),
+        a: R.Tensor((8, 3), "float32"),
+        b: R.Tensor((8, 4), "float32"),
+        c: R.Tensor((8, 5), "float32"),
+    ):
+        with R.dataflow():
+            weights = R.concat((a, b, c), axis=1)
+            joined = R.matmul(x, weights, out_dtype="float32")
+            chunks = R.split(joined, indices_or_sections=[3, 7], axis=1)
+            left = chunks[0]
+            middle = chunks[1]
+            right = chunks[2]
+            prefix = R.concat((left, middle), axis=1)
+            out = (prefix, right)
+            R.output(out)
+        return out
+
+    after = CombineParallelMatmul()(tvm_tirx.IRModule.from_expr(before))["main"]
+    tvm_tirx.ir.assert_structural_equal(after, expected)
+
+
 def test_bias():
     mod = get_parallel_matmul(3, with_bias=[True, True, True])
     mod = CombineParallelMatmul()(mod)
@@ -148,13 +253,8 @@ def test_bias():
             lv1 = R.matmul(x, lv, out_dtype="float32")
             lv2 = R.concat((bias, bias_1, bias_2), axis=0)
             lv3 = R.add(lv1, lv2)
-            lv4 = R.split(lv3, indices_or_sections=[640, 1280], axis=1)
-            lv1_1 = lv4[0]
-            lv3_1 = lv4[1]
-            lv5 = lv4[2]
-            lv6 = R.concat((lv1_1, lv3_1, lv5), axis=1)
-            R.output(lv6)
-        return lv6
+            R.output(lv3)
+        return lv3
 
     tvm_tirx.ir.assert_structural_equal(mod["main"], expected1.with_attr("global_symbol", "main"))
 
@@ -201,13 +301,8 @@ def test_activation():
             lv = R.concat((y, y_1, y_2), axis=1)
             lv1 = R.matmul(x, lv, out_dtype="float32")
             lv2 = R.nn.relu(lv1)
-            lv3 = R.split(lv2, indices_or_sections=[640, 1280], axis=1)
-            lv1_1 = lv3[0]
-            lv3_1 = lv3[1]
-            lv5 = lv3[2]
-            lv6 = R.concat((lv1_1, lv3_1, lv5), axis=1)
-            R.output(lv6)
-        return lv6
+            R.output(lv2)
+        return lv2
 
     tvm_tirx.ir.assert_structural_equal(mod["main"], expected1.with_attr("global_symbol", "main"))
 
@@ -283,13 +378,8 @@ def test_bias_activation():
             lv2 = R.concat((bias, bias_1, bias_2), axis=0)
             lv3 = R.add(lv1, lv2)
             lv4 = R.nn.relu(lv3)
-            lv5 = R.split(lv4, indices_or_sections=[640, 1280], axis=1)
-            lv2_1 = lv5[0]
-            lv5_1 = lv5[1]
-            lv8 = lv5[2]
-            lv9 = R.concat((lv2_1, lv5_1, lv8), axis=1)
-            R.output(lv9)
-        return lv9
+            R.output(lv4)
+        return lv4
 
     tvm_tirx.ir.assert_structural_equal(mod["main"], expected1.with_attr("global_symbol", "main"))
 
