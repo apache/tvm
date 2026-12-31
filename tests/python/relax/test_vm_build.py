@@ -1314,5 +1314,46 @@ def test_relax_module_with_multiple_targets():
     tvm_tirx.testing.run_with_gpu_lock(run_and_check)
 
 
+def test_vm_discard_empty_tuple_from_vm_function():
+    """A VM function may discard the empty tuple returned by another VM function."""
+
+    @I.ir_module
+    class Module:
+        @R.function(pure=False)
+        def helper() -> R.Tuple:
+            R.print(format=R.str("helper"))
+            return R.tuple()
+
+        @R.function(pure=False)
+        def main(x: R.Tensor((), dtype="int32")) -> R.Tensor((), dtype="int32"):
+            Module.helper()
+            return x
+
+    ex = relax.build(Module, target="llvm")
+    vm = relax.VirtualMachine(ex, tvm_tirx.cpu())
+    res = vm["main"](tvm_tirx.runtime.tensor(np.int32(1)))
+    np.testing.assert_array_equal(res.numpy(), 1)
+
+
+def test_vm_discard_empty_tuple_from_lifted_local_function():
+    @I.ir_module
+    class Module:
+        @R.function(pure=False)
+        def main(x: R.Tensor((), dtype="int32")) -> R.Tensor((), dtype="int32"):
+            @R.function(pure=False)
+            def inner() -> R.Tuple:
+                R.print(format=R.str("inner"))
+                return R.tuple()
+
+            inner()
+            return x
+
+    mod = relax.transform.LambdaLift()(Module)
+    ex = relax.build(mod, target="llvm")
+    vm = relax.VirtualMachine(ex, tvm_tirx.cpu())
+    res = vm["main"](tvm_tirx.runtime.tensor(np.int32(1)))
+    np.testing.assert_array_equal(res.numpy(), 1)
+
+
 if __name__ == "__main__":
     tvm_tirx.testing.main()

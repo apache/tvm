@@ -800,7 +800,11 @@ void VirtualMachineImpl::RunLoop() {
           // return from a local call.
           // Update the current frame to be the parent frame.
           VMFrame* parent_frame = frames_.end()[-2].get();
-          WriteRegister(parent_frame, caller_return_register, return_value_);
+          // saving to special register is a NOP: calls that return an empty
+          // tuple use the void register as dst.
+          if (caller_return_register < Instruction::kBeginSpecialReg) {
+            WriteRegister(parent_frame, caller_return_register, return_value_);
+          }
         }
         return;
       }
