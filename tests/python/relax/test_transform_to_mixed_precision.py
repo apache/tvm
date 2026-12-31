@@ -1054,6 +1054,72 @@ def test_convert_sig():
     tvm_tirx.ir.assert_structural_equal(mod, Expected)
 
 
+def test_triu_after_matmul():
+    @I.ir_module
+    class Before:
+        @R.function
+        def main(x: R.Tensor((4, 4), "float32")):
+            with R.dataflow():
+                mm = R.matmul(x, x)
+                y = R.triu(mm, T.int64(1))
+                R.output(y)
+            return y
+
+    @I.ir_module
+    class Expected:
+        @R.function
+        def main(x: R.Tensor((4, 4), "float32")):
+            with R.dataflow():
+                x16 = R.astype(x, "float16")
+                mm = R.matmul(x16, x16, out_dtype="float32")
+                mm16 = R.astype(mm, "float16")
+                mm32 = R.astype(mm16, "float32")
+                y = R.triu(mm32, T.int64(1))
+                R.output(y)
+            return y
+
+    _assert_test(Before, Expected)
+
+
+def test_call_tir_after_matmul():
+    @I.ir_module
+    class Before:
+        @Ts.function(private=True)
+        def add1(a: T.Tensor((4, 4), "float32"), b: T.Tensor((4, 4), "float32")):
+            for i, j in T.grid(4, 4):
+                b[i, j] = a[i, j] + T.float32(1)
+
+        @R.function
+        def main(x: R.Tensor((4, 4), "float32")):
+            cls = Before
+            with R.dataflow():
+                mm = R.matmul(x, x)
+                y = R.call_tir(cls.add1, (mm,), ty_args=[R.Tensor((4, 4), "float32")])
+                R.output(y)
+            return y
+
+    @I.ir_module
+    class Expected:
+        @Ts.function(private=True)
+        def add1(a: T.Tensor((4, 4), "float32"), b: T.Tensor((4, 4), "float32")):
+            for i, j in T.grid(4, 4):
+                b[i, j] = a[i, j] + T.float32(1)
+
+        @R.function
+        def main(x: R.Tensor((4, 4), "float32")):
+            cls = Expected
+            with R.dataflow():
+                x16 = R.astype(x, "float16")
+                mm = R.matmul(x16, x16, out_dtype="float32")
+                mm16 = R.astype(mm, "float16")
+                mm32 = R.astype(mm16, "float32")
+                y = R.call_tir(cls.add1, (mm32,), ty_args=[R.Tensor((4, 4), "float32")])
+                R.output(y)
+            return y
+
+    _assert_test(Before, Expected)
+
+
 def test_call_tir_with_float16_args():
     @I.ir_module
     class Before:

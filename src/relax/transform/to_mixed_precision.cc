@@ -502,8 +502,10 @@ class ToMixedPrecisionRewriter : public ExprMutator {
         ffi::Array<Expr> new_typed_args;
         for (size_t i = 0; i < call_node->args.size(); i++) {
           auto arg = new_call->args[i];
-          auto old_ntype = NTypeFrom(call_node->args[i]);
-          new_typed_args.push_back(RewriteExpr(arg, old_ntype));
+          if (IsNestedTensor(call_node->args[i])) {
+            arg = RewriteExpr(arg, NTypeFrom(call_node->args[i]));
+          }
+          new_typed_args.push_back(arg);
         }
         new_call.CopyOnWrite()->args = new_typed_args;
       }
