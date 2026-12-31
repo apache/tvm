@@ -12565,6 +12565,282 @@ def test_optional_get_element_empty_raises():
         from_onnx(model, opset=18, keep_params_in_input=True)
 
 
+def test_if_empty_optional_branches_consumed_by_has_element():
+    tensor_type = helper.make_tensor_type_proto(TensorProto.FLOAT, [2, 3])
+    optional_type = helper.make_optional_type_proto(tensor_type)
+    then_graph = helper.make_graph(
+        [helper.make_node("Optional", [], ["then_opt"], type=tensor_type)],
+        "then_graph",
+        inputs=[],
+        outputs=[helper.make_value_info("then_opt", optional_type)],
+    )
+    else_graph = helper.make_graph(
+        [helper.make_node("Optional", [], ["else_opt"], type=tensor_type)],
+        "else_graph",
+        inputs=[],
+        outputs=[helper.make_value_info("else_opt", optional_type)],
+    )
+    if_node = helper.make_node(
+        "If", ["cond"], ["if_opt"], then_branch=then_graph, else_branch=else_graph
+    )
+    has_node = helper.make_node("OptionalHasElement", ["if_opt"], ["output"])
+    graph = helper.make_graph(
+        [if_node, has_node],
+        "test_if_empty_optional_branches_consumed_by_has_element",
+        inputs=[helper.make_tensor_value_info("cond", TensorProto.BOOL, [])],
+        outputs=[helper.make_tensor_value_info("output", TensorProto.BOOL, [])],
+    )
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 18)])
+    model.ir_version = 10
+    onnx.checker.check_model(model)
+
+    for cond_val in [True, False]:
+        check_correctness(
+            model,
+            inputs={"cond": np.array(cond_val, dtype=np.bool_)},
+            ir_version=10,
+            opset=18,
+        )
+
+
+def test_if_empty_optional_inside_branch():
+    tensor_type = helper.make_tensor_type_proto(TensorProto.FLOAT, [2, 3])
+    then_graph = helper.make_graph(
+        [
+            helper.make_node("Optional", [], ["then_opt"], type=tensor_type),
+            helper.make_node("OptionalHasElement", ["then_opt"], ["then_has"]),
+        ],
+        "then_graph",
+        inputs=[],
+        outputs=[helper.make_tensor_value_info("then_has", TensorProto.BOOL, [])],
+    )
+    else_graph = helper.make_graph(
+        [
+            helper.make_node("Optional", ["x"], ["else_opt"]),
+            helper.make_node("OptionalHasElement", ["else_opt"], ["else_has"]),
+        ],
+        "else_graph",
+        inputs=[],
+        outputs=[helper.make_tensor_value_info("else_has", TensorProto.BOOL, [])],
+    )
+    if_node = helper.make_node(
+        "If", ["cond"], ["output"], then_branch=then_graph, else_branch=else_graph
+    )
+    graph = helper.make_graph(
+        [if_node],
+        "test_if_empty_optional_inside_branch",
+        inputs=[
+            helper.make_tensor_value_info("cond", TensorProto.BOOL, []),
+            helper.make_tensor_value_info("x", TensorProto.FLOAT, [2, 3]),
+        ],
+        outputs=[helper.make_tensor_value_info("output", TensorProto.BOOL, [])],
+    )
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 18)])
+    model.ir_version = 10
+    onnx.checker.check_model(model)
+
+    x = np.ones((2, 3), dtype=np.float32)
+    for cond_val in [True, False]:
+        check_correctness(
+            model,
+            inputs={"cond": np.array(cond_val, dtype=np.bool_), "x": x},
+            ir_version=10,
+            opset=18,
+        )
+
+
+def test_if_multiple_outputs_with_empty_optional():
+    tensor_type = helper.make_tensor_type_proto(TensorProto.FLOAT, [2])
+    optional_type = helper.make_optional_type_proto(tensor_type)
+    two = helper.make_tensor("two", TensorProto.FLOAT, [1], [2.0])
+    three = helper.make_tensor("three", TensorProto.FLOAT, [1], [3.0])
+    then_graph = helper.make_graph(
+        [
+            helper.make_node("Mul", ["x", "two"], ["then_val"]),
+            helper.make_node("Optional", [], ["then_opt"], type=tensor_type),
+        ],
+        "then_graph",
+        inputs=[],
+        outputs=[
+            helper.make_tensor_value_info("then_val", TensorProto.FLOAT, [2]),
+            helper.make_value_info("then_opt", optional_type),
+        ],
+        initializer=[two],
+    )
+    else_graph = helper.make_graph(
+        [
+            helper.make_node("Mul", ["x", "three"], ["else_val"]),
+            helper.make_node("Optional", [], ["else_opt"], type=tensor_type),
+        ],
+        "else_graph",
+        inputs=[],
+        outputs=[
+            helper.make_tensor_value_info("else_val", TensorProto.FLOAT, [2]),
+            helper.make_value_info("else_opt", optional_type),
+        ],
+        initializer=[three],
+    )
+    if_node = helper.make_node(
+        "If", ["cond"], ["val", "opt"], then_branch=then_graph, else_branch=else_graph
+    )
+    has_node = helper.make_node("OptionalHasElement", ["opt"], ["has_opt"])
+    graph = helper.make_graph(
+        [if_node, has_node],
+        "test_if_multiple_outputs_with_empty_optional",
+        inputs=[
+            helper.make_tensor_value_info("cond", TensorProto.BOOL, []),
+            helper.make_tensor_value_info("x", TensorProto.FLOAT, [2]),
+        ],
+        outputs=[
+            helper.make_tensor_value_info("val", TensorProto.FLOAT, [2]),
+            helper.make_tensor_value_info("has_opt", TensorProto.BOOL, []),
+        ],
+    )
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 18)])
+    model.ir_version = 10
+    onnx.checker.check_model(model)
+
+    x = np.array([1.5, -2.5], dtype=np.float32)
+    for cond_val in [True, False]:
+        check_correctness(
+            model,
+            inputs={"cond": np.array(cond_val, dtype=np.bool_), "x": x},
+            ir_version=10,
+            opset=18,
+        )
+
+
+def test_if_nested_empty_optional_branches():
+    tensor_type = helper.make_tensor_type_proto(TensorProto.FLOAT, [2])
+    optional_type = helper.make_optional_type_proto(tensor_type)
+    inner_then = helper.make_graph(
+        [helper.make_node("Optional", [], ["it"], type=tensor_type)],
+        "inner_then",
+        inputs=[],
+        outputs=[helper.make_value_info("it", optional_type)],
+    )
+    inner_else = helper.make_graph(
+        [helper.make_node("Optional", [], ["ie"], type=tensor_type)],
+        "inner_else",
+        inputs=[],
+        outputs=[helper.make_value_info("ie", optional_type)],
+    )
+    outer_then = helper.make_graph(
+        [
+            helper.make_node(
+                "If", ["inner_cond"], ["ot"], then_branch=inner_then, else_branch=inner_else
+            )
+        ],
+        "outer_then",
+        inputs=[],
+        outputs=[helper.make_value_info("ot", optional_type)],
+    )
+    outer_else = helper.make_graph(
+        [helper.make_node("Optional", [], ["oe"], type=tensor_type)],
+        "outer_else",
+        inputs=[],
+        outputs=[helper.make_value_info("oe", optional_type)],
+    )
+    graph = helper.make_graph(
+        [
+            helper.make_node(
+                "If", ["outer_cond"], ["if_opt"], then_branch=outer_then, else_branch=outer_else
+            ),
+            helper.make_node("OptionalHasElement", ["if_opt"], ["output"]),
+        ],
+        "test_if_nested_empty_optional_branches",
+        inputs=[
+            helper.make_tensor_value_info("outer_cond", TensorProto.BOOL, []),
+            helper.make_tensor_value_info("inner_cond", TensorProto.BOOL, []),
+        ],
+        outputs=[helper.make_tensor_value_info("output", TensorProto.BOOL, [])],
+    )
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 18)])
+    model.ir_version = 10
+    onnx.checker.check_model(model)
+
+    for oc, ic in [(True, True), (True, False), (False, True)]:
+        check_correctness(
+            model,
+            inputs={
+                "outer_cond": np.array(oc, dtype=np.bool_),
+                "inner_cond": np.array(ic, dtype=np.bool_),
+            },
+            ir_version=10,
+            opset=18,
+        )
+
+
+def test_if_empty_optional_graph_output_raises():
+    tensor_type = helper.make_tensor_type_proto(TensorProto.FLOAT, [2, 3])
+    optional_type = helper.make_optional_type_proto(tensor_type)
+    then_graph = helper.make_graph(
+        [helper.make_node("Optional", [], ["then_opt"], type=tensor_type)],
+        "then_graph",
+        inputs=[],
+        outputs=[helper.make_value_info("then_opt", optional_type)],
+    )
+    else_graph = helper.make_graph(
+        [helper.make_node("Optional", [], ["else_opt"], type=tensor_type)],
+        "else_graph",
+        inputs=[],
+        outputs=[helper.make_value_info("else_opt", optional_type)],
+    )
+    graph = helper.make_graph(
+        [
+            helper.make_node(
+                "If", ["cond"], ["output"], then_branch=then_graph, else_branch=else_graph
+            )
+        ],
+        "test_if_empty_optional_graph_output_raises",
+        inputs=[helper.make_tensor_value_info("cond", TensorProto.BOOL, [])],
+        outputs=[helper.make_value_info("output", optional_type)],
+    )
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 18)])
+    model.ir_version = 10
+    onnx.checker.check_model(model)
+
+    with pytest.raises(ValueError, match="Empty optional graph outputs are not supported"):
+        from_onnx(model, opset=18, keep_params_in_input=True)
+
+
+def test_if_mixed_empty_and_nonempty_optional_raises():
+    tensor_type = helper.make_tensor_type_proto(TensorProto.FLOAT, [2, 3])
+    optional_type = helper.make_optional_type_proto(tensor_type)
+    then_graph = helper.make_graph(
+        [helper.make_node("Optional", ["x"], ["then_opt"])],
+        "then_graph",
+        inputs=[],
+        outputs=[helper.make_value_info("then_opt", optional_type)],
+    )
+    else_graph = helper.make_graph(
+        [helper.make_node("Optional", [], ["else_opt"], type=tensor_type)],
+        "else_graph",
+        inputs=[],
+        outputs=[helper.make_value_info("else_opt", optional_type)],
+    )
+    graph = helper.make_graph(
+        [
+            helper.make_node(
+                "If", ["cond"], ["if_opt"], then_branch=then_graph, else_branch=else_graph
+            ),
+            helper.make_node("OptionalHasElement", ["if_opt"], ["output"]),
+        ],
+        "test_if_mixed_empty_and_nonempty_optional_raises",
+        inputs=[
+            helper.make_tensor_value_info("cond", TensorProto.BOOL, []),
+            helper.make_tensor_value_info("x", TensorProto.FLOAT, [2, 3]),
+        ],
+        outputs=[helper.make_tensor_value_info("output", TensorProto.BOOL, [])],
+    )
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 18)])
+    model.ir_version = 10
+    onnx.checker.check_model(model)
+
+    with pytest.raises(ValueError, match="empty optional in only one branch"):
+        from_onnx(model, opset=18, keep_params_in_input=True)
+
+
 def test_symbolic_shape_deduction():
     def verify_symbolic_shape_deduction(with_reshape_flatten, expected):
         index_node = helper.make_node(
