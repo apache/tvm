@@ -67,7 +67,7 @@ struct Patterns {
 
   PatternContext ctx;
   WildcardPattern input;
-  std::vector<WildcardPattern> rhs;
+  std::vector<TypePattern> rhs;
   std::vector<WildcardPattern> bias;
   std::vector<CallPattern> matmul;
   std::vector<CallPattern> bias_add;
@@ -86,7 +86,8 @@ Patterns CreatePatterns(const BranchInfo& branch_info) {
   Patterns patterns;
 
   for (int i = 0; i < branch_info.num_branches; ++i) {
-    auto w_pat = Wildcard();
+    // An inline constant has no Var, so a symbolic dimension can otherwise match the RHS.
+    auto w_pat = Wildcard().HasType(TensorType(std::nullopt, kUnknownNDim));
     auto matmul_pat = IsOp("relax.matmul")(patterns.input, w_pat);
     patterns.rhs.push_back(w_pat);
     patterns.matmul.push_back(matmul_pat);
