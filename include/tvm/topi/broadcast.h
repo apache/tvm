@@ -307,7 +307,14 @@ TOPI_DEFINE_BCAST_OP(trunc_divide, {
  *
  * \return The result.
  */
-TOPI_DEFINE_BCAST_OP(mod, { return truncmod(a, b); });
+TOPI_DEFINE_BCAST_OP(mod, {
+  // C and CUDA codegen only support floating-point Mod in float32 and float64.
+  if (a.ty() == PrimType::Float(16) && b.ty() == PrimType::Float(16)) {
+    auto fp32 = PrimType::Float(32);
+    return prim::cast(truncmod(prim::cast(a, fp32), prim::cast(b, fp32)), a.ty());
+  }
+  return truncmod(a, b);
+});
 
 /*!
  * \fn floor mod
