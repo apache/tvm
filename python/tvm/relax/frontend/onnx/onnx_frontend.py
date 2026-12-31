@@ -57,7 +57,7 @@ except ImportError as err:
 import tvm_ffi
 
 import tvm_tirx
-from tvm import relax, topi
+from tvm import relax, te, topi
 from tvm_tirx import tirx
 from tvm_tirx.ir import Expr as TvmExpr
 from tvm_tirx.ir import IRModule
@@ -1333,6 +1333,116 @@ class Concat(OnnxOpConverter):
 class Cast(OnnxOpConverter):
     """Convert an onnx Cast node into an equivalent Relax expression."""
 
+    @staticmethod
+    def _parse_e8m0_round_mode(attr: dict[str, Any]) -> str:
+        raw = attr.get("round_mode", "up")
+        mode = raw.decode("utf-8") if isinstance(raw, bytes) else str(raw)
+        if mode not in ("up", "nearest", "down"):
+            raise ValueError(f"Unsupported round_mode for float8_e8m0fnu Cast: {mode}")
+        return mode
+
+    @staticmethod
+    def _cast_numpy_to_e8m0(arr: _np.ndarray, round_mode: str, saturate: bool) -> _np.ndarray:
+        """Convert a NumPy array to float8_e8m0fnu bytes matching ONNX Cast semantics."""
+        if arr.dtype.kind != "f" or arr.dtype.itemsize not in (4, 8):
+            arr = arr.astype(_np.float32)
+        mag = _np.abs(arr)
+        sig, bin_exp = _np.frexp(mag)
+        exp = bin_exp.astype(_np.int16) - 1
+        if round_mode == "nearest":
+            exp = exp + (sig >= 0.75).astype(_np.int16)
+        elif round_mode == "up":
+            exp = exp + (sig > 0.5).astype(_np.int16)
+        exp = _np.where(mag == 0, -127, exp)
+        exp = _np.maximum(exp, -127)
+        if saturate:
+            exp = _np.minimum(exp, 127)
+        normal = _np.isfinite(mag) & (exp <= 127)
+        out_u8 = _np.where(normal, exp + 127, 0xFF).astype(_np.uint8)
+        import ml_dtypes  # pylint: disable=import-outside-toplevel
+
+        return out_u8.view(ml_dtypes.float8_e8m0fnu)
+
+    @staticmethod
+    def _cast_tensor_to_e8m0(bb, src: relax.Expr, round_mode: str, saturate: bool) -> relax.Expr:
+        """Lower Cast(..., to=FLOAT8E8M0) honoring ONNX round_mode and saturate."""
+        src_dtype = getattr(getattr(src, "ty", None), "dtype", None) or getattr(src, "dtype", None)
+        if str(src_dtype) == "float8_e8m0fnu":
+            return src
+        if str(src_dtype) == "float64":
+
+            def _te_f64_to_e8m0(x):
+                def _elem(*idx):
+                    v = x(*idx)
+                    u = tirx.reinterpret(v, ty="uint64") & tirx.const(0x7FFFFFFFFFFFFFFF, "uint64")
+                    exp = u >> tirx.const(52, "uint64")
+                    mant = u & tirx.const(0xFFFFFFFFFFFFF, "uint64")
+                    zero_u64 = tirx.const(0, "uint64")
+                    if round_mode == "down":
+                        inc = tirx.const(0, "int32")
+                    elif round_mode == "up":
+                        inc = tirx.Select(
+                            mant > zero_u64, tirx.const(1, "int32"), tirx.const(0, "int32")
+                        )
+                    else:
+                        inc = tirx.Select(
+                            mant >= tirx.const(0x8000000000000, "uint64"),
+                            tirx.const(1, "int32"),
+                            tirx.const(0, "int32"),
+                        )
+                    e = exp.astype("int32") - tirx.const(1023, "int32") + inc
+                    e = tirx.Select(exp == zero_u64, tirx.const(-127, "int32"), e)
+                    e = tirx.Select(e < tirx.const(-127, "int32"), tirx.const(-127, "int32"), e)
+                    if saturate:
+                        e = tirx.Select(e > tirx.const(127, "int32"), tirx.const(127, "int32"), e)
+                    is_normal = (exp < tirx.const(2047, "uint64")) & (e <= tirx.const(127, "int32"))
+                    byte_val = tirx.Select(
+                        is_normal, e + tirx.const(127, "int32"), tirx.const(255, "int32")
+                    ).astype("uint8")
+                    return tirx.reinterpret(byte_val, ty="float8_e8m0fnu")
+
+                return te.compute(x.shape, _elem, name="cast_f64_to_e8m0")
+
+            return bb.emit_te(_te_f64_to_e8m0, src)
+
+        if str(src_dtype) != "float32":
+            src = bb.emit(relax.op.astype(src, "float32"))
+
+        def _te_f32_to_e8m0(x):
+            def _elem(*idx):
+                v = x(*idx)
+                u = tirx.reinterpret(v, ty="uint32") & tirx.const(0x7FFFFFFF, "uint32")
+                exp = u >> tirx.const(23, "uint32")
+                mant = u & tirx.const(0x7FFFFF, "uint32")
+                zero_u = tirx.const(0, "uint32")
+                one_u = tirx.const(1, "uint32")
+                if round_mode == "down":
+                    sub_out = zero_u
+                    norm_inc = zero_u
+                elif round_mode == "up":
+                    sub_out = tirx.Select(mant > tirx.const(0x400000, "uint32"), one_u, zero_u)
+                    norm_inc = tirx.Select(mant > zero_u, one_u, zero_u)
+                else:
+                    sub_out = tirx.Select(mant >= tirx.const(0x600000, "uint32"), one_u, zero_u)
+                    norm_inc = tirx.Select(mant >= tirx.const(0x400000, "uint32"), one_u, zero_u)
+                norm_out = exp + norm_inc
+                if saturate:
+                    norm_out = tirx.Select(
+                        norm_out > tirx.const(254, "uint32"),
+                        tirx.const(254, "uint32"),
+                        norm_out,
+                    )
+                byte_val = tirx.Select(
+                    exp == tirx.const(255, "uint32"),
+                    tirx.const(255, "uint32"),
+                    tirx.Select(exp == zero_u, sub_out, norm_out),
+                ).astype("uint8")
+                return tirx.reinterpret(byte_val, ty="float8_e8m0fnu")
+
+            return te.compute(x.shape, _elem, name="cast_f32_to_e8m0")
+
+        return bb.emit_te(_te_f32_to_e8m0, src)
+
     @classmethod
     def _impl_v13(cls, bb, inputs, attr, params):
         to_type = get_type(attr["to"])
@@ -1343,12 +1453,22 @@ class Cast(OnnxOpConverter):
                 return relax.const(shape, to_type)
             inputs = [bb.normalize(relax.op.shape_to_tensor(shape))]
         if isinstance(inputs[0], tvm_tirx.ir.GenericConst):
+            if str(to_type) == "float8_e8m0fnu":
+                round_mode = cls._parse_e8m0_round_mode(attr)
+                saturate = bool(attr.get("saturate", 1))
+                output = cls._cast_numpy_to_e8m0(inputs[0].value.numpy(), round_mode, saturate)
+                return relax.const(output, to_type)
             output = inputs[0].value.numpy().astype(to_type)
             return relax.const(output, to_type)
         if tvm_tirx.ir.is_prim_expr(inputs[0]):
             if isinstance(inputs[0], tvm_tirx.ir.IntImm | tvm_tirx.ir.FloatImm):
                 return tvm_tirx.tirx.const(inputs[0].value, to_type)
             return inputs[0].astype(to_type)
+
+        if str(to_type) == "float8_e8m0fnu":
+            round_mode = cls._parse_e8m0_round_mode(attr)
+            saturate = bool(attr.get("saturate", 1))
+            return cls._cast_tensor_to_e8m0(bb, inputs[0], round_mode, saturate)
 
         try:
             np_dst = _np.dtype(str(to_type))
@@ -1424,7 +1544,9 @@ class CastLike(OnnxOpConverter):
             )
         if target_dtype is None:
             raise ValueError(f"CastLike: unable to determine dtype from target {target}")
-        return Cast._impl_v13(bb, [data], {"to": str(target_dtype)}, params)
+        cast_attr = {k: v for k, v in attr.items() if k in ("round_mode", "saturate")}
+        cast_attr["to"] = str(target_dtype)
+        return Cast._impl_v13(bb, [data], cast_attr, params)
 
 
 def _normalize_negative_indices(bb, indices, axis_extent):
