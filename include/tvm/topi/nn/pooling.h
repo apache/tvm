@@ -32,6 +32,7 @@
 #include <tvm/topi/tags.h>
 
 #include <algorithm>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -588,9 +589,14 @@ inline Tensor pool_impl_nd(const Tensor& x, const ffi::Array<PrimExpr>& kernel_s
 
   ffi::Map<ffi::String, ffi::Any> attrs;
   if (pool_type == kMaxPool) {
-    auto temp =
-        do_pad ? pad(x, pad_before, pad_after, tvm::prim::min_value(PrimType(x->dtype)), "pad_temp")
-               : x;
+    PrimType dtype(x->dtype);
+    PrimExpr identity = dtype.MatchesCode(DLDataTypeCode::kDLFloat, DLDataTypeCode::kDLBfloat,
+                                          DLDataTypeCode::kDLFloat8_e5m2)
+                            ? FloatImm(dtype, -std::numeric_limits<double>::infinity())
+                            : min_value(dtype);
+    auto temp = do_pad ? pad(x, pad_before, pad_after, identity, "pad_temp") : x;
+    PrimVar lhs("x", dtype), rhs("y", dtype);
+    auto reducer = tvm::te::CommReducer({lhs}, {rhs}, {prim::Max(lhs, rhs)}, {identity});
     attrs.Set(tvm::s_tir::attr::kScheduleRule.name, tvm::ffi::String("meta_schedule.pool_max"));
     return tvm::te::compute(
         out_shape,
@@ -602,7 +608,7 @@ inline Tensor pool_impl_nd(const Tensor& x, const ffi::Array<PrimExpr>& kernel_s
             int ii = axis[i];
             indices.Set(ii, output[ii] * stride[i] + daxis[i] * dilation[i]);
           }
-          return tvm::max(temp(indices), daxis);
+          return tvm::te::Reduce(reducer, {temp(indices)}, daxis, IntImm::Bool(true), 0, {});
         },
         "pool_max", "pool_max", attrs);
   } else if (pool_type == kAvgPool) {

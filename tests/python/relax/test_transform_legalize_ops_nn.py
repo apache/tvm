@@ -874,7 +874,7 @@ def test_max_pool2d():
                     ax0, ax1, ax2, ax3 = Ts.axis.remap("SSSS", [i0, i1, i2, i3])
                     Ts.reads(rxplaceholder[ax0, ax1 - T.int64(1), ax2 - T.int64(1), ax3])
                     Ts.writes(pad_temp[ax0, ax1, ax2, ax3])
-                    pad_temp[ax0, ax1, ax2, ax3] = T.if_then_else(T.int64(1) <= ax1 and ax1 < T.int64(113) and T.int64(1) <= ax2 and ax2 < T.int64(113), rxplaceholder[ax0, ax1 - T.int64(1), ax2 - T.int64(1), ax3], T.float32(-3.4028234663852886e+38))
+                    pad_temp[ax0, ax1, ax2, ax3] = T.if_then_else(T.int64(1) <= ax1 and ax1 < T.int64(113) and T.int64(1) <= ax2 and ax2 < T.int64(113), rxplaceholder[ax0, ax1 - T.int64(1), ax2 - T.int64(1), ax3], T.float32("-inf"))
             for i0, i1, i2, i3, i4, i5 in T.grid(T.int64(4), T.int64(56), T.int64(56), T.int64(6), T.int64(3), T.int64(3)):
                 with Ts.sblock("pool_max"):
                     ax0, ax1, ax2, ax3, rv0, rv1 = Ts.axis.remap("SSSSRR", [i0, i1, i2, i3, i4, i5])
@@ -882,7 +882,7 @@ def test_max_pool2d():
                     Ts.writes(pool_max[ax0, ax1, ax2, ax3])
                     Ts.sblock_attr({"schedule_rule":"meta_schedule.pool_max"})
                     with Ts.init():
-                        pool_max[ax0, ax1, ax2, ax3] = T.float32(-3.4028234663852886e+38)
+                        pool_max[ax0, ax1, ax2, ax3] = T.float32("-inf")
                     pool_max[ax0, ax1, ax2, ax3] = T.max(pool_max[ax0, ax1, ax2, ax3], pad_temp[ax0, ax1 * T.int64(2) + rv0, ax2 * T.int64(2) + rv1, ax3])
     # fmt: on
 
@@ -916,7 +916,7 @@ def test_max_pool2d_NCHW16c():
                     Ts.writes(pool_max[ax0, ax1, ax2, ax3, ax4])
                     Ts.sblock_attr({"schedule_rule":"meta_schedule.pool_max"})
                     with Ts.init():
-                        pool_max[ax0, ax1, ax2, ax3, ax4] = T.float32(-3.4028234663852886e+38)
+                        pool_max[ax0, ax1, ax2, ax3, ax4] = T.float32("-inf")
                     pool_max[ax0, ax1, ax2, ax3, ax4] = T.max(pool_max[ax0, ax1, ax2, ax3, ax4], rxplaceholder[ax0, ax1, ax2 + rv0, ax3 + rv1, ax4])
     # fmt: on
 
@@ -949,7 +949,7 @@ def test_max_pool2d_ceil_mode():
                     ax0, ax1, ax2, ax3 = Ts.axis.remap("SSSS", [i0, i1, i2, i3])
                     Ts.reads(rxplaceholder[ax0, ax1, ax2 - T.int64(1), ax3 - T.int64(1)])
                     Ts.writes(pad_temp[ax0, ax1, ax2, ax3])
-                    pad_temp[ax0, ax1, ax2, ax3] = T.if_then_else(T.int64(1) <= ax2 and ax2 < T.int64(113) and T.int64(1) <= ax3 and ax3 < T.int64(113), rxplaceholder[ax0, ax1, ax2 - T.int64(1), ax3 - T.int64(1)], T.float32(-3.4028234663852886e+38))
+                    pad_temp[ax0, ax1, ax2, ax3] = T.if_then_else(T.int64(1) <= ax2 and ax2 < T.int64(113) and T.int64(1) <= ax3 and ax3 < T.int64(113), rxplaceholder[ax0, ax1, ax2 - T.int64(1), ax3 - T.int64(1)], T.float32("-inf"))
             for i0, i1, i2, i3, i4, i5 in T.grid(T.int64(4), T.int64(6), T.int64(38), T.int64(38), T.int64(3), T.int64(3)):
                 with Ts.sblock("pool_max"):
                     ax0, ax1, ax2, ax3, rv0, rv1 = Ts.axis.remap("SSSSRR", [i0, i1, i2, i3, i4, i5])
@@ -957,7 +957,7 @@ def test_max_pool2d_ceil_mode():
                     Ts.writes(pool_max[ax0, ax1, ax2, ax3])
                     Ts.sblock_attr({"schedule_rule":"meta_schedule.pool_max"})
                     with Ts.init():
-                        pool_max[ax0, ax1, ax2, ax3] = T.float32(-3.4028234663852886e+38)
+                        pool_max[ax0, ax1, ax2, ax3] = T.float32("-inf")
                     pool_max[ax0, ax1, ax2, ax3] = T.max(pool_max[ax0, ax1, ax2, ax3], pad_temp[ax0, ax1, ax2 * T.int64(3) + rv0, ax3 * T.int64(3) + rv1])
     # fmt: on
 

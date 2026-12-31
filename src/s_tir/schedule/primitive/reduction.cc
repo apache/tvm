@@ -24,6 +24,8 @@
 #include <tvm/s_tir/stmt.h>
 #include <tvm/te/operation.h>
 
+#include <limits>
+
 #include "../utils.h"
 
 namespace tvm {
@@ -384,6 +386,10 @@ struct ReducerRegistry {
                       max(x[0].as_or_throw<PrimExpr>(), y[0].as_or_throw<PrimExpr>())};
                 },
                 [](const ffi::Array<PrimExpr>& values) {
+                  if (const auto* identity = values[0].as<FloatImmObj>();
+                      identity && identity->value == -std::numeric_limits<double>::infinity()) {
+                    return ffi::Array<PrimExpr>{values[0]};
+                  }
                   return ffi::Array<PrimExpr>{min_value(values[0].ty())};
                 }),
             CreateReducerGetter(
