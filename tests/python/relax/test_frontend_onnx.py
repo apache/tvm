@@ -564,6 +564,44 @@ def test_concat_with_param_shape_value():
     from_onnx(model, keep_params_in_input=True)
 
 
+@pytest.mark.parametrize("keep_params_in_input", [False, True])
+def test_graph_inputs_with_initializers(keep_params_in_input):
+    weight = np.array([7, 8, 9], dtype=np.int64)
+    bias = np.array([0, 1, 2], dtype=np.int64)
+    graph = helper.make_graph(
+        [
+            helper.make_node("Add", ["x", "weight"], ["sum"]),
+            helper.make_node("Sub", ["sum", "bias"], ["y"]),
+        ],
+        "graph_inputs_with_initializers",
+        [
+            helper.make_tensor_value_info(name, TensorProto.INT64, [3])
+            for name in ("bias", "x", "weight")
+        ],
+        [helper.make_tensor_value_info("y", TensorProto.INT64, [3])],
+        initializer=[
+            numpy_helper.from_array(weight, "weight"),
+            numpy_helper.from_array(bias, "bias"),
+        ],
+    )
+    model = helper.make_model(graph, ir_version=9, opset_imports=[helper.make_opsetid("", 13)])
+    onnx.checker.check_model(model, full_check=True)
+
+    mod = from_onnx(model, keep_params_in_input=keep_params_in_input)
+    assert int(mod["main"].attrs["num_input"]) == 1
+    names = [param.name for param in mod["main"].params]
+    expected_names = ["x", "weight", "bias"] if keep_params_in_input else ["x"]
+    assert names == expected_names
+
+    _, params = relax.frontend.detach_params(mod)
+    if keep_params_in_input:
+        assert len(params["main"]) == 2
+        np.testing.assert_array_equal(params["main"][0].numpy(), weight)
+        np.testing.assert_array_equal(params["main"][1].numpy(), bias)
+    else:
+        assert "main" not in params
+
+
 def test_concat_with_param_tensor_keeps_runtime_param():
     """Concat(input, weight) under keep_params_in_input=True must keep `weight`
     as a runtime param, not fold it into a constant."""
