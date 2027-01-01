@@ -613,20 +613,38 @@ def _nn_batch_norm(bb: BlockBuilder, call: Call) -> Expr:
 
 @register_legalize("relax.nn.layer_norm")
 def _nn_layer_norm(bb: BlockBuilder, call: Call) -> Expr:
+    norm, hint = _norm_with_affine_flags(topi.nn.layer_norm, call.attrs, "layer_norm")
     return bb.call_te(
-        topi.nn.layer_norm,
+        norm,
         call.args[0],
         call.args[1],
         call.args[2],
         axis=call.attrs.axes,
         epsilon=call.attrs.epsilon,
+        **hint,
     )
+
+
+def _norm_with_affine_flags(norm, attrs, name):
+    """Honour `scale=False` (ignore gamma) and `center=False` (ignore beta) of a norm op."""
+    if attrs.center and attrs.scale:
+        return norm, {}
+
+    def compute(data, gamma, beta, *args, **kwargs):
+        if not attrs.scale:
+            gamma = topi.full_like(gamma, 1.0)
+        if not attrs.center:
+            beta = None
+        return norm(data, gamma, beta, *args, **kwargs)
+
+    return compute, {"function_name_hint": name}
 
 
 @register_legalize("relax.nn.group_norm")
 def _nn_group_norm(bb: BlockBuilder, call: Call) -> Expr:
+    norm, hint = _norm_with_affine_flags(topi.nn.group_norm, call.attrs, "group_norm")
     return bb.call_te(
-        topi.nn.group_norm,
+        norm,
         call.args[0],
         call.args[1],
         call.args[2],
@@ -634,19 +652,22 @@ def _nn_group_norm(bb: BlockBuilder, call: Call) -> Expr:
         call.attrs.channel_axis,
         call.attrs.axes,
         call.attrs.epsilon,
+        **hint,
     )
 
 
 @register_legalize("relax.nn.instance_norm")
 def _nn_instance_norm(bb: BlockBuilder, call: Call) -> Expr:
+    norm, hint = _norm_with_affine_flags(topi.nn.instance_norm, call.attrs, "instance_norm")
     return bb.call_te(
-        topi.nn.instance_norm,
+        norm,
         data=call.args[0],
         gamma=call.args[1],
         beta=call.args[2],
         channel_axis=call.attrs.channel_axis,
         axis=call.attrs.axes,
         epsilon=call.attrs.epsilon,
+        **hint,
     )
 
 
