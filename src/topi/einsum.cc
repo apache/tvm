@@ -109,8 +109,11 @@ PrimExpr GetBroadcastedExtent(const PrimExpr& extent1, const PrimExpr& extent2) 
   if (extent1_imm != nullptr && extent2_imm != nullptr) {
     if (extent1_imm->value == extent2_imm->value) {
       return extent1;
-    } else if (extent1_imm->value == 1 || extent2_imm->value == 1) {
-      return IntImm::Int32(std::max(extent1_imm->value, extent2_imm->value));
+    } else if (extent1_imm->value == 1) {
+      // A size-1 dimension takes the other extent, including 0.
+      return extent2;
+    } else if (extent2_imm->value == 1) {
+      return extent1;
     }
     TVM_FFI_THROW(InternalError) << "Cannot broadcast extents " << extent1 << " and " << extent2;
     throw;
