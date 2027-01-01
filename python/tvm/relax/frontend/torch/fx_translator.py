@@ -216,7 +216,7 @@ class TorchFXImporter(BaseFXGraphImporter):
         )
         # Remove added batch dim from result
         if x_ndim == 2:
-            result = relax.op.squeeze(result, axis=[0])
+            result = self.block_builder.emit(relax.op.squeeze(result, axis=[0]))
         return result
 
     def _adaptive_avg_pool2d_module(self, node: fx.Node) -> relax.Var:
@@ -232,7 +232,7 @@ class TorchFXImporter(BaseFXGraphImporter):
         )
         # Remove added batch dim from result
         if x_ndim == 3:
-            result = relax.op.squeeze(result, axis=[0])
+            result = self.block_builder.emit(relax.op.squeeze(result, axis=[0]))
         return result
 
     def _adaptive_avg_pool3d_module(self, node: fx.Node) -> relax.Var:
@@ -248,7 +248,7 @@ class TorchFXImporter(BaseFXGraphImporter):
         )
         # Remove added batch dim from result
         if x_ndim == 4:
-            result = relax.op.squeeze(result, axis=[0])
+            result = self.block_builder.emit(relax.op.squeeze(result, axis=[0]))
         return result
 
     def _avg_pool1d_module(self, node: fx.Node) -> relax.Var:

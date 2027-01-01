@@ -1922,6 +1922,40 @@ def test_adaptive_avgpool3d():
     verify_model(AdaptiveAvgPool3d(), example_args, {}, expected1)
 
 
+@pytest.mark.parametrize(
+    "pool_cls, output_size, shape",
+    [
+        (torch.nn.AdaptiveAvgPool1d, 3, (2, 6)),
+        (torch.nn.AdaptiveAvgPool1d, 3, (1, 2, 6)),
+        (torch.nn.AdaptiveAvgPool2d, (2, 2), (2, 4, 4)),
+        (torch.nn.AdaptiveAvgPool2d, (2, 2), (1, 2, 4, 4)),
+        (torch.nn.AdaptiveAvgPool3d, (2, 2, 2), (2, 4, 4, 4)),
+        (torch.nn.AdaptiveAvgPool3d, (2, 2, 2), (1, 2, 4, 4, 4)),
+    ],
+)
+def test_adaptive_avgpool_unbatched_arithmetic(pool_cls, output_size, shape):
+    class PoolScale(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.pool = pool_cls(output_size)
+
+        def forward(self, x):
+            return self.pool(x) * 2.0
+
+    class PoolMaximum(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.pool = pool_cls(output_size)
+
+        def forward(self, x, y):
+            return torch.maximum(self.pool(x), self.pool(y))
+
+    x = torch.randn(*shape, dtype=torch.float32)
+    y = torch.randn(*shape, dtype=torch.float32)
+    verify_model_numerically(PoolScale(), (x,), rtol=1e-5, atol=1e-5)
+    verify_model_numerically(PoolMaximum(), (x, y), rtol=1e-5, atol=1e-5)
+
+
 def test_addmm():
     class Addmm1(Module):
         def forward(self, x1, x2, x3):
