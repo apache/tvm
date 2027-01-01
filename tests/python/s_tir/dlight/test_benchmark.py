@@ -17,6 +17,7 @@
 # pylint: disable=missing-docstring
 # ruff: noqa: E501, F841
 
+import sys
 import tempfile
 
 import pytest
@@ -35,9 +36,22 @@ from tvm.s_tir.dlight.benchmark import (
     extract_func_info_from_function,
     extract_function,
 )
+from tvm.s_tir.dlight.benchmark.utils import print_results
 from tvm.s_tir.meta_schedule.testing.local_rpc import LocalRPC
 from tvm_tirx.script import ir as I
 from tvm_tirx.script import tirx as T
+
+@pytest.mark.parametrize(
+    "sort_by, desc, expected",
+    [("latency", True, [12, 3]), ("latency", False, [3, 12]), (None, True, [3, 12])],
+)
+def test_print_results_without_pandas(monkeypatch, capsys, sort_by, desc, expected):
+    monkeypatch.setitem(sys.modules, "pandas", None)
+    print_results([{"latency": 3}, {"latency": 12}], sort_by=sort_by, desc=desc)
+    rows = capsys.readouterr().out.strip().splitlines()
+    assert rows[1] == "latency"
+    assert list(map(int, rows[2:])) == expected
+
 
 # The test function uses an undefined symbolic var in Relax.
 # In principle, this should be attached to an argument.
