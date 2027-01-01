@@ -264,6 +264,7 @@ def test_einsum_infer_ty():
     x14 = relax.Var("x14", R.Tensor((1, 5, 3, 8, 4), "float32"))
     x15 = relax.Var("x15", R.Tensor((2, 5, 3, 6, 4), "float32"))
     x16 = relax.Var("x16", R.Tensor((5, 5), "int32", vdev0))
+    x17 = relax.Var("x17", R.Tensor((0, 4), "float32"))
 
     _check_inference(bb, relax.op.einsum((x2,), "ii"), relax.TensorType((), "int32"))
     _check_inference(bb, relax.op.einsum((x16,), "ii"), relax.TensorType((), "int32", vdev0))
@@ -297,6 +298,13 @@ def test_einsum_infer_ty():
         bb,
         relax.op.einsum((x11, x14, x15), "...ik, ...jk, ...hk -> i...jh"),
         relax.TensorType((4, 2, 5, 3, 8, 6), "float32"),
+    )
+    # A size-1 dimension broadcasts to a size-0 one, in either operand order.
+    _check_inference(
+        bb, relax.op.einsum((x17, x3), "ij,ij->ij"), relax.TensorType((0, 4), "float32")
+    )
+    _check_inference(
+        bb, relax.op.einsum((x3, x17), "ij,ij->ij"), relax.TensorType((0, 4), "float32")
     )
 
 
