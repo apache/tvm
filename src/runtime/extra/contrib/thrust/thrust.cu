@@ -119,7 +119,7 @@ void thrust_sort(DLTensor* input, DLTensor* out_values, DLTensor* out_indices, b
 
   if (size == static_cast<size_t>(input->shape[input->ndim - 1])) {
     // A fast path for single segment case
-    thrust::sequence(indices_ptr, indices_ptr + n_values);
+    thrust::sequence(policy, indices_ptr, indices_ptr + n_values);
     if (is_ascend) {
       thrust::sort_by_key(policy, values_ptr, values_ptr + n_values, indices_ptr);
     } else {
@@ -130,9 +130,24 @@ void thrust_sort(DLTensor* input, DLTensor* out_values, DLTensor* out_indices, b
     // segmented sort by key
     // Follow the back-to-back stable_sort_by_key strategy explained below
     // https://groups.google.com/g/thrust-users/c/BoLsxO6b4FY
-    thrust::device_ptr<int64_t> argsort_order(
-        static_cast<int64_t*>(mr.do_allocate(sizeof(int64_t) * size, sizeof(int64_t))));
-    thrust::sequence(argsort_order, argsort_order + size);
+    // Returns the allocation to the thrust pool, including when a later call throws.
+    struct ScopedAlloc {
+      WorkspaceMemoryResource* resource;
+      void* ptr;
+      size_t bytes;
+      size_t alignment;
+      ScopedAlloc(WorkspaceMemoryResource* resource, size_t bytes, size_t alignment)
+          : resource(resource),
+            ptr(resource->do_allocate(bytes, alignment)),
+            bytes(bytes),
+            alignment(alignment) {}
+      ~ScopedAlloc() { resource->do_deallocate(ptr, bytes, alignment); }
+      ScopedAlloc(const ScopedAlloc&) = delete;
+      ScopedAlloc& operator=(const ScopedAlloc&) = delete;
+    };
+    ScopedAlloc argsort_alloc(&mr, sizeof(int64_t) * size, sizeof(int64_t));
+    thrust::device_ptr<int64_t> argsort_order(static_cast<int64_t*>(argsort_alloc.ptr));
+    thrust::sequence(policy, argsort_order, argsort_order + size);
 
     // First, sort values and store the sorted order in argsort_order.
     if (is_ascend) {
@@ -154,8 +169,8 @@ void thrust_sort(DLTensor* input, DLTensor* out_values, DLTensor* out_indices, b
     // This will reorder indices 0, 1, 2 ... in the sorted order of values_ptr
     thrust::gather(policy, argsort_order, argsort_order + size, init_indices_iter, indices_ptr);
 
-    thrust::device_ptr<int> segment_ids(
-        static_cast<int*>(mr.do_allocate(sizeof(int) * size, sizeof(int))));
+    ScopedAlloc segment_alloc(&mr, sizeof(int) * size, sizeof(int));
+    thrust::device_ptr<int> segment_ids(static_cast<int*>(segment_alloc.ptr));
     auto linear_index_to_segment_id = [n_values] __host__ __device__(int64_t i) {
       return i / n_values;
     };  // NOLINT(*)
