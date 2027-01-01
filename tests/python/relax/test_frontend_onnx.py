@@ -11464,6 +11464,7 @@ def test_dropout():
                 ) = R.nn.dropout(x, rate=0.5)
                 lv1: R.Tensor((1, 3, 32, 32), dtype="float32") = lv[0]
                 lv2: R.Tensor((1, 3, 32, 32), dtype="float32") = lv[1]
+                lv3: R.Tensor((1, 3, 32, 32), dtype="bool") = R.astype(lv2, dtype="bool")
                 gv: R.Tensor((1, 3, 32, 32), dtype="float32") = lv1
                 R.output(gv)
             return gv
@@ -11498,11 +11499,36 @@ def test_dropout():
                 ) = R.nn.dropout(x, rate=0.30000001192092896)
                 lv1: R.Tensor((1, 3, 4, 4), dtype="float32") = lv[0]
                 lv2: R.Tensor((1, 3, 4, 4), dtype="float32") = lv[1]
+                lv3: R.Tensor((1, 3, 4, 4), dtype="bool") = R.astype(lv2, dtype="bool")
                 gv: R.Tensor((1, 3, 4, 4), dtype="float32") = lv1
                 R.output(gv)
             return gv
 
     tvm_tirx.ir.assert_structural_equal(tvm_model, ExpectedDropoutRatioInput)
+
+
+@pytest.mark.parametrize("opset, mask_dtype", [(9, "float32"), (10, "bool"), (13, "bool")])
+def test_dropout_mask_dtype(opset, mask_dtype):
+    node = helper.make_node("Dropout", ["x"], ["y", "mask"])
+    graph = helper.make_graph(
+        [node],
+        "dropout_mask_dtype",
+        inputs=[helper.make_tensor_value_info("x", TensorProto.FLOAT, [2, 3])],
+        outputs=[
+            helper.make_tensor_value_info("y", TensorProto.FLOAT, [2, 3]),
+            helper.make_tensor_value_info(
+                "mask", TensorProto.BOOL if mask_dtype == "bool" else TensorProto.FLOAT, [2, 3]
+            ),
+        ],
+    )
+    model = helper.make_model(
+        graph,
+        producer_name="dropout_mask_dtype",
+        opset_imports=[helper.make_opsetid("", opset)],
+    )
+    tvm_model = from_onnx(model, opset=opset)
+    fields = tvm_model["main"].ret_ty.fields
+    assert [str(f.dtype) for f in fields] == ["float32", mask_dtype]
 
 
 def test_flatten():

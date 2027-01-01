@@ -4057,9 +4057,22 @@ class Dropout(OnnxOpConverter):
     """Converts an onnx Dropout node into an equivalent Relax expression."""
 
     @classmethod
+    def _with_bool_mask(cls, bb, dropout):
+        # Since opset 10 the mask output is bool; relax.nn.dropout gives it the input dtype.
+        out = bb.emit(dropout)
+        data = bb.emit(relax.TupleGetItem(out, 0))
+        mask = bb.emit(relax.TupleGetItem(out, 1))
+        return relax.Tuple([data, bb.emit(relax.op.astype(mask, "bool"))])
+
+    @classmethod
     def _impl_v1(cls, bb, inputs, attr, params):
         ratio = float(attr.get("ratio", 0.5))
         return relax.op.nn.dropout(inputs[0], ratio)
+
+    @classmethod
+    def _impl_v10(cls, bb, inputs, attr, params):
+        ratio = float(attr.get("ratio", 0.5))
+        return cls._with_bool_mask(bb, relax.op.nn.dropout(inputs[0], ratio))
 
     @classmethod
     def _impl_v12(cls, bb, inputs, attr, params):
@@ -4069,7 +4082,7 @@ class Dropout(OnnxOpConverter):
             const = get_constant(inputs[1], params)
             if isinstance(const, tvm_tirx.ir.GenericConst):
                 ratio = float(const.value.numpy())
-        return relax.op.nn.dropout(inputs[0], ratio)
+        return cls._with_bool_mask(bb, relax.op.nn.dropout(inputs[0], ratio))
 
 
 def _onnx_resize_spatial_roi_vector(roi_full: relax.Expr, rank: int) -> relax.Expr:
