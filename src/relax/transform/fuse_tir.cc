@@ -17,6 +17,7 @@
  * under the License.
  */
 #include <tvm/ffi/cast.h>
+#include <tvm/ffi/extra/structural_equal.h>
 #include <tvm/ffi/extra/structural_mutate.h>
 #include <tvm/ffi/reflection/registry.h>
 #include <tvm/ir/function.h>
@@ -31,8 +32,10 @@
 #include <tvm/s_tir/stmt_functor.h>
 #include <tvm/tirx/function.h>
 
+#include <algorithm>
 #include <unordered_map>
 #include <unordered_set>
+#include <vector>
 
 namespace tvm {
 namespace tirx {
@@ -208,19 +211,26 @@ class FuseTIRTensorSubstitutor : public s_tir::StmtExprMutator {
   }
 
   ffi::Array<tvm::TensorRegion> UnionAccessRegion(const ffi::Array<TensorRegion>& regions) const {
-    // For now we only allow tensors to access the same elements.
-    // e.g. `[A[vi, vj], A[vi, vj]]` is a legal pattern but need to union to `A[vi, vj]`
-    // However, `A[vi, vj], A[vi, vj + 1]` is not allow for now.
+    // Remove duplicated regions of the same tensor, which can appear after tensor substitution
+    // maps several source tensors to the same target tensor.
+    // e.g. `[A[vi, vj], A[vi, vj]]` is unioned to `[A[vi, vj]]`.
+    // Distinct regions of the same tensor are all kept, since a block region is rectangular and
+    // merging them into a bounding box would over-approximate the access.
+    // e.g. `[A[vi, vj], A[vi, vj + 1]]` stays as is.
     // Note: the order of return region should remain the same as the first occurrence of the region
     ffi::Array<TensorRegion> ret;
-    std::unordered_map<const VarObj*, ffi::Array<Range>> tensor_region_set;
+    std::unordered_map<const VarObj*, std::vector<ffi::Array<Range>>> tensor_region_set;
+    ffi::StructuralEqual equal;
 
     for (const TensorRegion& region : regions) {
-      auto it = tensor_region_set.find(region->source.as_or_throw<tvm::tirx::TensorVar>().get());
-      if (it == tensor_region_set.end()) {
+      std::vector<ffi::Array<Range>>& kept =
+          tensor_region_set[region->source.as_or_throw<tvm::tirx::TensorVar>().get()];
+      bool duplicated = std::any_of(kept.begin(), kept.end(), [&](const ffi::Array<Range>& r) {
+        return equal(r, region->region);
+      });
+      if (!duplicated) {
         ret.push_back(region);
-        tensor_region_set[region->source.as_or_throw<tvm::tirx::TensorVar>().get()] =
-            region->region;
+        kept.push_back(region->region);
       }
     }
 
