@@ -21,7 +21,7 @@ from functools import reduce
 
 import tvm_tirx
 from tvm import s_tir
-from tvm_tirx import tirx
+from tvm_tirx import sym, tirx
 from tvm_tirx.ir import Range
 from tvm_tirx.target import Target
 
@@ -121,6 +121,8 @@ class GEMV(GPUScheduleRule):
             UNROLL,
             SUPPORT_WARP_SHUFFLE,
         ):
+            analyzer = sym.Analyzer()
+
             # rfactor: reduce to tx * vec_c
             _, s, r, c = sch.get_loops(block=gemv)
             s = sch.fuse(_, s)
@@ -235,9 +237,10 @@ class GEMV(GPUScheduleRule):
                 factors=[None, get_max_factor(TILE_S, [1, 2, 4, 8])],
                 preserve_unit_iters=True,
             )
-            assert (
-                Range.get_extent_from_begin_end(sch.get(ts_o).begin, sch.get(ts_o).end).value == 1
-            )
+            loop = sch.get(ts_o)
+            extent = Range.get_extent_from_begin_end(loop.begin, loop.end)
+            if not analyzer.can_prove_equal(extent, 1):
+                return None
             ts = sch.fuse(ts_o, ts_i)
             sch.reorder(ts, tr, tile_s, vec_s, vec_c)
             sch.bind(ts, TAG_S)
@@ -251,9 +254,10 @@ class GEMV(GPUScheduleRule):
             ts_o, ts_i, tile_s = sch.split(
                 ts_tile_s, factors=[None, TS, TILE_S], preserve_unit_iters=True
             )
-            assert (
-                Range.get_extent_from_begin_end(sch.get(ts_o).begin, sch.get(ts_o).end).value == 1
-            )
+            loop = sch.get(ts_o)
+            extent = Range.get_extent_from_begin_end(loop.begin, loop.end)
+            if not analyzer.can_prove_equal(extent, 1):
+                return None
             ts = sch.fuse(ts_o, ts_i)
             sch.reorder(tile_s, ts, tr)
             sch.bind(ts, TAG_S)
@@ -308,12 +312,10 @@ class GEMV(GPUScheduleRule):
                     ts_o, ts_i, tile_s = sch.split(
                         ts_tile_s, factors=[None, TS, TILE_S], preserve_unit_iters=True
                     )
-                    assert (
-                        Range.get_extent_from_begin_end(
-                            sch.get(ts_o).begin, sch.get(ts_o).end
-                        ).value
-                        == 1
-                    )
+                    loop = sch.get(ts_o)
+                    extent = Range.get_extent_from_begin_end(loop.begin, loop.end)
+                    if not analyzer.can_prove_equal(extent, 1):
+                        return None
                     ts = sch.fuse(ts_o, ts_i)
                     sch.bind(ts, TAG_S)
                     sch.set_scope(block, 0, "local")
