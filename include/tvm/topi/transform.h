@@ -691,6 +691,19 @@ inline PrimExpr GetLength(PrimExpr begin, PrimExpr end, PrimExpr stride, PrimExp
   }
 }
 
+inline ffi::Array<int64_t> NormalizeStridedSliceAxes(const ffi::Array<int64_t>& axes, size_t ndim) {
+  TVM_FFI_ICHECK_LE(axes.size(), ndim);
+  const int64_t rank = static_cast<int64_t>(ndim);
+  ffi::Array<int64_t> normalized_axes;
+  for (int64_t axis : axes) {
+    int64_t normalized = axis < 0 ? axis + rank : axis;
+    TVM_FFI_ICHECK(normalized >= 0 && normalized < rank)
+        << "Axis " << axis << " is out of bounds for tensor with " << rank << " dimensions";
+    normalized_axes.push_back(normalized);
+  }
+  return normalized_axes;
+}
+
 /*!
  * \brief strided_slice of a tensor where begin/end/stride can be mixed static and dynamic
  *
@@ -711,22 +724,16 @@ inline te::Tensor dynamic_strided_slice_with_axes(
     const ffi::Array<PrimExpr>& strides, const ffi::Array<int64_t>& axes,
     bool assume_inbound = true, std::string name = "T_dynamic_strided_slice_with_axes",
     std::string tag = kInjective) {
-  const size_t src_tensor_dim = x->shape.size();
   TVM_FFI_ICHECK_EQ(begin.size(), end.size());
   TVM_FFI_ICHECK_EQ(begin.size(), strides.size());
   TVM_FFI_ICHECK_EQ(begin.size(), axes.size());
-  TVM_FFI_ICHECK_LE(begin.size(), src_tensor_dim);
-
-  for (const auto& axis_imm : axes) {
-    int axis = static_cast<int>(axis_imm);
-    TVM_FFI_ICHECK_LT(axis, src_tensor_dim);
-  }
+  auto normalized_axes = NormalizeStridedSliceAxes(axes, x->shape.size());
 
   sym::Analyzer analyzer;
 
   ffi::Array<PrimExpr> out_shape = x->shape;
   for (size_t i = 0; i < begin.size(); i++) {
-    int axis = static_cast<int>(axes[i]);
+    int64_t axis = normalized_axes[i];
     PrimExpr new_shape = analyzer->Simplify(
         GetLength(begin[i], end[i], strides[i], out_shape[axis], assume_inbound));
     out_shape.Set(axis, new_shape);
@@ -739,7 +746,7 @@ inline te::Tensor dynamic_strided_slice_with_axes(
             indices.Map([](const auto& var) -> PrimExpr { return var; });
 
         for (size_t i = 0; i < begin.size(); i++) {
-          int axis = static_cast<int>(axes[i]);
+          int64_t axis = normalized_axes[i];
           PrimExpr begin_index = begin[i];
           if (!assume_inbound) {
             begin_index = CanonicalizeIndex(begin_index, x->shape[axis], strides[i]);
@@ -904,23 +911,9 @@ inline Tensor strided_slice_with_axes(
     const ffi::Array<ffi::Optional<IntImm>>& end, const ffi::Array<IntImm>& strides,
     const ffi::Array<int64_t>& axes, std::string slice_mode = "end",
     std::string name = "T_strided_slice_with_axes", std::string tag = kInjective) {
-  const int64_t src_tensor_dim = static_cast<int64_t>(x->shape.size());
-  TVM_FFI_ICHECK(static_cast<int64_t>(axes.size()) <= src_tensor_dim);
   TVM_FFI_ICHECK(axes.size() == begin.size() && axes.size() == end.size() &&
                  axes.size() == strides.size());
-
-  // Normalize negative axes
-  ffi::Array<int64_t> normalized_axes;
-  for (size_t i = 0; i < axes.size(); ++i) {
-    int64_t axis = axes[i];
-    if (axis < 0) {
-      axis += src_tensor_dim;
-    }
-    TVM_FFI_ICHECK(axis >= 0 && axis < src_tensor_dim)
-        << "Axis " << axes[i] << " is out of bounds for tensor with " << src_tensor_dim
-        << " dimensions";
-    normalized_axes.push_back(axis);
-  }
+  auto normalized_axes = NormalizeStridedSliceAxes(axes, x->shape.size());
 
   std::vector<int64_t> begin_vec, end_vec, strides_vec;
   std::tie(begin_vec, end_vec, strides_vec) = ConvertToVec(begin, end, strides, slice_mode);
