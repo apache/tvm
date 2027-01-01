@@ -76,7 +76,7 @@ def tune_tir(  # pylint: disable=too-many-locals
         The working directory. With the default JSON database, tuning reuses
         records in this directory. Use a fresh directory to start without
         prior measurements, or reuse one written only by trusted jobs for
-        the same target.
+        the same target and hardware.
     max_trials_global : int
         The maximum number of trials to run globally.
     max_trials_per_task : Optional[int]

@@ -37,7 +37,8 @@ class JSONDatabase(Database):
 
         For example, a timing recorded on a faster device can change which
         schedule is selected on another device. Use separate directories for
-        different targets and restrict write access to both files.
+        different targets and hardware, and restrict write access to both
+        files and the directories that contain them.
 
     Parameters
     ----------
