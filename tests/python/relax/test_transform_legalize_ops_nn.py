@@ -3754,7 +3754,7 @@ def test_attention():
                     v_i0, v_i1, v_i2 = Ts.axis.remap("SSS", [i0, i1, i2])
                     Ts.reads(T_reshape_3[v_i0, v_i1, v_i2])
                     Ts.writes(trilu[v_i0, v_i1, v_i2])
-                    trilu[v_i0, v_i1, v_i2] = T.Select(v_i2 <= v_i1, T_reshape_3[v_i0, v_i1, v_i2], T.float32(0.0))
+                    trilu[v_i0, v_i1, v_i2] = T.Select(v_i2 <= v_i1, T_reshape_3[v_i0, v_i1, v_i2], T.float32(-340282346638528859811704183484516925440.0))
             for ax0, ax1, ax2, k2 in T.grid(T.int64(128), T.int64(16), T.int64(1), T.int64(8)):
                 with Ts.sblock("trilu_red"):
                     v_ax0, v_ax1, v_ax2, v_k2 = Ts.axis.remap("SSSR", [ax0, ax1, ax2, k2])
@@ -3905,6 +3905,35 @@ def test_dynamic_batch_attention():
             return gv
 
     LegalizeOps()(AttentionBias)
+
+
+@pytest.mark.skipif(not tvm_tirx.runtime.enabled("llvm"), reason="LLVM is required")
+def test_causal_attention_ignores_masked_logits_in_row_max():
+    @tvm_tirx.script.ir_module
+    class Attention:
+        @R.function
+        def main(
+            q: R.Tensor((1, 2, 1, 1), "float32"),
+            k: R.Tensor((1, 2, 1, 1), "float32"),
+            v: R.Tensor((1, 2, 1, 1), "float32"),
+        ) -> R.Tensor((1, 2, 1, 1), "float32"):
+            gv: R.Tensor((1, 2, 1, 1), "float32") = R.nn.attention(
+                q, k, v, scale=T.FloatImm("float32", 1.0), causal_mask="TopLeft"
+            )
+            return gv
+
+    # Row 0 keeps only p[0, 0] = -105, so its probabilities are [1, 0]; the masked
+    # p[0, 1] = 0 must not become the row maximum and underflow exp(-105) to 0.
+    q = np.array([-105.0, 1.0], dtype="float32").reshape(1, 2, 1, 1)
+    k = np.array([1.0, 0.0], dtype="float32").reshape(1, 2, 1, 1)
+    v = np.array([2.0, 3.0], dtype="float32").reshape(1, 2, 1, 1)
+    e = np.exp(1.0)
+    expected = np.array([2.0, (2.0 * e + 3.0) / (e + 1.0)], dtype="float32").reshape(1, 2, 1, 1)
+
+    ex = tvm.compile(Attention, target="llvm")
+    vm = relax.VirtualMachine(ex, tvm_tirx.cpu())
+    out = vm["main"](*[tvm_tirx.runtime.tensor(a) for a in (q, k, v)])
+    tvm_tirx.testing.assert_allclose(out.numpy(), expected, rtol=1e-6, atol=1e-6)
 
 
 def test_nll_loss():
