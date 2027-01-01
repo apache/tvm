@@ -32,8 +32,6 @@
 
 #include <vector>
 
-#include "../op/tensor/manipulate.h"
-
 namespace tvm {
 namespace relax {
 
@@ -110,7 +108,9 @@ class DataflowReshapeRewriter : public ExprMutator {
     }
 
     TensorType res_ty = call->ty.as_or_throw<TensorType>();
-    return reshape(arg, res_ty->shape.value());
+    // Build the call directly to preserve resolved zero extents.
+    static const Op reshape_op = Op::Get("relax.reshape");
+    return Call(Type::Missing(), reshape_op, {arg, res_ty->shape.value()}, std::nullopt, {});
   }
 
   bool IsCallingTIRReshape(const CallObj* call, Expr inp) {
