@@ -1026,7 +1026,7 @@ def sliding_window(data, axis, window_shape, strides):
     return cpp.sliding_window(data, axis, window_shape, strides)
 
 
-def trilu(data, k, upper):
+def trilu(data, k, upper, fill_value=None):
     """
     Given a 2-D matrix or batches of 2-D matrices, returns the
     upper or lower triangular part of the tensor.
@@ -1044,6 +1044,9 @@ def trilu(data, k, upper):
     upper: bool
         If True, only upper triangular values of input are kept,
         if False, the lower triangular values are kept.
+
+    fill_value: Optional[PrimExpr]
+        The value of the elements that are not kept. Defaults to zero.
 
 
     Returns
@@ -1086,7 +1089,8 @@ def trilu(data, k, upper):
         other_indices = indices[:-2]
         check_position = check_op(row_index, col_index - k)
         value = data(*other_indices, row_index, col_index)
-        return tvm_tirx.tirx.Select(check_position, value, tvm_tirx.tirx.const(0, data.dtype))
+        fill = tvm_tirx.tirx.const(0, data.dtype) if fill_value is None else fill_value
+        return tvm_tirx.tirx.Select(check_position, value, fill)
 
     return te.compute(data.shape, _apply_trilu, name="trilu", tag=topi.tag.ELEMWISE)
 

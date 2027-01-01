@@ -706,7 +706,9 @@ def _te_attention(
             offset = tirx.abs(seq_len - seq_len_kv).astype("int32")
         else:
             raise NotImplementedError()
-        p_masked = topi.trilu(p, k=offset, upper=False)
+        # Masked logits must not take part in the row maximum, so they are filled
+        # with the lowest value instead of 0.0.
+        p_masked = topi.trilu(p, k=offset, upper=False, fill_value=tirx.min_value(ty=p.dtype))
         p_masked_exp = topi.trilu(
             topi.exp(p_masked - topi.max(p_masked, axis=-1, keepdims=True)), k=offset, upper=False
         )
