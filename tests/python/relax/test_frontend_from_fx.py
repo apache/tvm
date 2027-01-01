@@ -2911,18 +2911,12 @@ def test_extended_unary_ops():
         ) -> R.Tensor((1, 3, 10, 10), dtype="float32"):
             # block 0
             with R.dataflow():
-                lv: R.Tensor((1, 3, 10, 10), dtype="float32") = R.broadcast_to(
-                    inp_0, R.shape([1, 3, 10, 10])
+                lv: R.Tensor((1, 3, 10, 10), dtype="float32") = R.maximum(inp_0, inp_0)
+                lv1: R.Tensor((1, 3, 10, 10), dtype="float32") = R.minimum(lv, inp_0)
+                lv2: R.Tensor((1, 3, 10, 10), dtype="float32") = R.clip(
+                    lv1, R.prim_value(T.float64("-inf")), R.prim_value(T.float64("inf"))
                 )
-                lv1: R.Tensor((1, 3, 10, 10), dtype="float32") = R.maximum(inp_0, lv)
-                lv2: R.Tensor((1, 3, 10, 10), dtype="float32") = R.broadcast_to(
-                    inp_0, R.shape([1, 3, 10, 10])
-                )
-                lv3: R.Tensor((1, 3, 10, 10), dtype="float32") = R.minimum(lv1, lv2)
-                lv4: R.Tensor((1, 3, 10, 10), dtype="float32") = R.clip(
-                    lv3, R.prim_value(T.float64("-inf")), R.prim_value(T.float64("inf"))
-                )
-                gv: R.Tensor((1, 3, 10, 10), dtype="float32") = lv4
+                gv: R.Tensor((1, 3, 10, 10), dtype="float32") = lv2
                 R.output(gv)
             return gv
 
