@@ -4277,6 +4277,68 @@ def test_pixel_shuffle_compile_and_run():
     tvm_tirx.testing.assert_allclose(out.numpy(), expected)
 
 
+def _norm_reference(x, gamma, beta, axes, group_shape, center, scale):
+    data = x.reshape(group_shape) if group_shape else x
+    mean = data.mean(axis=axes, keepdims=True)
+    var = data.var(axis=axes, keepdims=True)
+    out = ((data - mean) / np.sqrt(var + 1e-5)).reshape(x.shape)
+    if scale:
+        out = out * gamma
+    if center:
+        out = out + beta
+    return out
+
+
+@pytest.mark.skipif(not tvm_tirx.runtime.enabled("llvm"), reason="LLVM is required")
+@pytest.mark.parametrize("center, scale", [(False, False), (True, False), (False, True)])
+@pytest.mark.parametrize("op_name", ["layer_norm", "group_norm", "instance_norm"])
+def test_norm_center_scale_compile_and_run(op_name, center, scale):
+    rng = np.random.default_rng(0)
+    if op_name == "layer_norm":
+        x_shape, affine_shape = (2, 3, 4), (4,)
+
+        def build(x, g, b):
+            return relax.op.nn.layer_norm(x, g, b, [-1], 1e-5, center, scale)
+
+        axes, group_shape, affine_view = (-1,), None, (4,)
+    elif op_name == "group_norm":
+        x_shape, affine_shape = (2, 4, 3, 2), (4,)
+
+        def build(x, g, b):
+            return relax.op.nn.group_norm(x, g, b, 2, 1, [2, 3], 1e-5, center, scale)
+
+        axes, group_shape, affine_view = (2, 3, 4), (2, 2, 2, 3, 2), (1, 4, 1, 1)
+    else:
+        x_shape, affine_shape = (2, 2, 3, 4), (2,)
+
+        def build(x, g, b):
+            return relax.op.nn.instance_norm(x, g, b, 1, [2, 3], 1e-5, center, scale)
+
+        axes, group_shape, affine_view = (2, 3), None, (1, 2, 1, 1)
+
+    x = rng.standard_normal(x_shape).astype("float32")
+    gamma = (1.5 + rng.random(affine_shape)).astype("float32")
+    beta = (0.1 + rng.random(affine_shape)).astype("float32")
+
+    bb = relax.BlockBuilder()
+    params = [
+        relax.Var(name, relax.TensorType(shape, "float32"))
+        for name, shape in (("x", x_shape), ("gamma", affine_shape), ("beta", affine_shape))
+    ]
+    with bb.function("main", params):
+        with bb.dataflow():
+            out = bb.emit_output(build(*params))
+        bb.emit_func_output(out)
+
+    ex = tvm.compile(bb.get(), target="llvm")
+    vm = relax.VirtualMachine(ex, tvm_tirx.cpu())
+    out = vm["main"](*[tvm_tirx.runtime.tensor(a) for a in (x, gamma, beta)])
+    expected = _norm_reference(
+        x, gamma.reshape(affine_view), beta.reshape(affine_view), axes, group_shape, center, scale
+    )
+    tvm_tirx.testing.assert_allclose(out.numpy(), expected, rtol=1e-5, atol=1e-5)
+
+
 def test_batch_flatten():
     # fmt: off
     @tvm_tirx.script.ir_module
