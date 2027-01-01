@@ -135,11 +135,13 @@ class PriorityScheduler(Scheduler):
     def __init__(self, key):
         self._key = key
         self._request_cnt = 0
-        self._lock = threading.Lock()
+        # Scheduling callbacks may re-enter through connection cleanup.
+        self._lock = threading.RLock()
         self._values = []
         self._requests = []
 
     def _schedule(self):
+        """Match requests and resources while holding self._lock."""
         while self._requests and self._values:
             value = self._values.pop(0)
             item = heapq.heappop(self._requests)
@@ -150,23 +152,26 @@ class PriorityScheduler(Scheduler):
                 self._values.append(value)
 
     def put(self, value):
-        self._values.append(value)
-        self._schedule()
+        with self._lock:
+            self._values.append(value)
+            self._schedule()
 
     def request(self, user, priority, callback):
         with self._lock:
             heapq.heappush(self._requests, (-priority, self._request_cnt, callback))
             self._request_cnt += 1
-        self._schedule()
+            self._schedule()
 
     def remove(self, value):
-        if value in self._values:
-            self._values.remove(value)
-            self._schedule()
+        with self._lock:
+            if value in self._values:
+                self._values.remove(value)
+                self._schedule()
 
     def summary(self):
         """Get summary information of the scheduler."""
-        return {"free": len(self._values), "pending": len(self._requests)}
+        with self._lock:
+            return {"free": len(self._values), "pending": len(self._requests)}
 
 
 class TCPEventHandler(tornado_util.TCPHandler):
