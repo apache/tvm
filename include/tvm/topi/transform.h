@@ -1073,11 +1073,11 @@ inline Tensor take(const Tensor& a, const Tensor& indices, int batch_dims,
     return compute(
         out_shape,
         [&](const ffi::Array<PrimVar>& out_index) {
-          auto idx = tvm::if_then_else(
-              indices(out_index) < 0 || indices(out_index) >= a_size,
-              tvm::FloatImm(tvm::PrimType(a->dtype), std::numeric_limits<float>::quiet_NaN()),
-              indices(out_index));
-          return a(UnravelIndex(idx, a_shape));
+          PrimExpr idx = indices(out_index);
+          PrimExpr in_bounds = idx >= 0 && idx < a_size;
+          return tvm::if_then_else(
+              in_bounds, a(UnravelIndex(idx, a_shape)),
+              tvm::prim::MakeConst(PrimType(a->dtype), std::numeric_limits<float>::quiet_NaN()));
         },
         name, tag);
   } else {  // mode == "wrap"
