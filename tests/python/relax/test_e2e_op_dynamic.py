@@ -111,6 +111,21 @@ def test_dynamic_strided_slice_symbolic(begin, end, strides):
     tvm_tirx.testing.assert_allclose(out_nd.numpy(), out_npy)
 
 
+def test_strided_slice_negative_axis_with_symbolic_batch():
+    n = T.dynamic("n", "int64")
+
+    @tvm_tirx.script.ir_module
+    class StridedSlice:
+        @R.function
+        def main(x: R.Tensor((n, 16), "float32")) -> R.Tensor((n, 10), "float32"):
+            return R.strided_slice(x, axes=[-1], begin=[6], end=[16])
+
+    vm = build(StridedSlice)
+    x = np.arange(64, dtype=np.float32).reshape(4, 16)
+    out = vm["main"](tvm_tirx.runtime.tensor(x, dev)).numpy()
+    np.testing.assert_array_equal(out, x[:, -10:])
+
+
 @pytest.mark.parametrize("begin_offset", [0, 1])
 def test_strided_slice_symbolic_out_of_bounds(begin_offset):
     dim = tirx.Var("m", "int64")
