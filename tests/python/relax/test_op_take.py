@@ -209,6 +209,32 @@ def test_take_nan_mode_OOB_indices(axis):
 
 
 @pytest.mark.skipif(not device_enabled("llvm"), reason="llvm not enabled")
+def test_take_nan_mode_OOB_indices_flattened():
+    """Test R.take with mode="nan", no axis and out-of-bounds indices."""
+    target = "llvm"
+    dev = tvm_tirx.cpu()
+
+    @I.ir_module
+    class Module:
+        @R.function
+        def main(A: R.Tensor([3, 3], "float32"), B: R.Tensor([5], "int64")):
+            output = R.take(A, B, axis=None, mode="nan")
+            return output
+
+    built = tvm.compile(Module, target=target)
+    vm = tvm.relax.VirtualMachine(built, dev)
+
+    np_input = np.arange(1, 10, dtype="float32").reshape(3, 3)
+    np_indices = np.array([0, 4, 8, 9, -1], dtype="int64")
+    tvm_output = vm["main"](
+        tvm_tirx.runtime.tensor(np_input, dev), tvm_tirx.runtime.tensor(np_indices, dev)
+    )
+    np_expected = np.array([1.0, 5.0, 9.0, np.nan, np.nan], dtype="float32")
+
+    tvm_tirx.testing.assert_allclose(tvm_output.numpy(), np_expected)
+
+
+@pytest.mark.skipif(not device_enabled("llvm"), reason="llvm not enabled")
 def test_take_wrap_mode_OOB_indices(axis):
     """Test R.take with mode="wrap" and out-of-bounds indices.
     This test checks that out-of-bounds indices wrap around to the valid range.
