@@ -16,6 +16,8 @@
 # under the License.
 # ruff: noqa: F841
 
+import pytest
+
 import tvm
 import tvm_tirx
 import tvm_tirx.testing
@@ -479,6 +481,32 @@ def test_breadth_first_break_ties_by_existing_order():
         direction="from-inputs",
     )(Before)
     tvm_tirx.ir.assert_structural_equal(After, Expected)
+
+
+@pytest.mark.parametrize("order", ["depth-first", "breadth-first"])
+@pytest.mark.parametrize("direction", ["from-inputs", "from-outputs"])
+def test_sort_preserves_match_cast_symbolic_dimensions(order, direction):
+    n = I.dynamic("n", dtype="int64")
+    m = I.dynamic("m", dtype="int64")
+
+    @I.ir_module
+    class Before:
+        @R.function
+        def main(
+            x: R.Tensor((2, 2), "float32"),
+            shape: R.Tensor((2,), "int64"),
+        ) -> R.Tensor(dtype="float32", ndim=2):
+            with R.dataflow():
+                y = R.add(x, R.const(1.0, "float32"))
+                dims = R.tensor_to_shape(shape)
+                cast = R.match_cast(dims, R.Shape([n, m]))
+                out = R.reshape(y, R.shape([n, m]))
+                R.output(out)
+            return out
+
+    tvm.relax.analysis.check_well_formed(Before)
+    after = tvm.relax.transform.TopologicalSort(order=order, direction=direction)(Before)
+    tvm.relax.analysis.check_well_formed(after)
 
 
 if __name__ == "__main__":
