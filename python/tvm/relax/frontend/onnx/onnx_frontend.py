@@ -4243,12 +4243,18 @@ class Resize(OnnxOpConverter):
             sizes = sizes[2:]
         else:
             if isinstance(sizes, tvm_tirx.ir.GenericConst):
-                sizes = sizes.value.numpy().astype("int64").tolist()[2:]
+                sizes = sizes.value.numpy().astype("int64").tolist()
             elif isinstance(sizes, relax.expr.ShapeExpr):
-                # Keep symbolic spatial extents from shape computations.
-                sizes = sizes.values[2:]
+                sizes = sizes.values
             else:
                 raise ValueError(f"Type {type(sizes)} for size is currently unsupported.")
+
+            # Relax resize operators only resize spatial dimensions.
+            if len(sizes) == ndims:
+                analyzer = tvm_tirx.sym.Analyzer()
+                if not all(analyzer.can_prove_equal(x.ty.shape[i], sizes[i]) for i in range(2)):
+                    raise ValueError("Resize sizes must preserve the batch and channel dimensions.")
+            sizes = sizes[2:]
 
         if use_dynamic_roi:
             return _emit_resize_topi_dynamic_roi(

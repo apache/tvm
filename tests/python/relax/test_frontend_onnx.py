@@ -10422,6 +10422,43 @@ def test_resize_sizes_from_shape(symbolic_spatial):
     check_correctness(model, inputs=data, opset=18)
 
 
+@pytest.mark.parametrize(
+    "opset, output_shape",
+    [
+        (12, [2, 3, 8, 10]),
+        (18, [2, 3, "H", "W"]),
+        (18, [1, 4, "H", "W"]),
+        (18, ["M", 3, "H", "W"]),
+    ],
+)
+def test_resize_rejects_non_spatial_sizes(opset, output_shape):
+    inputs = [helper.make_tensor_value_info("X", TensorProto.FLOAT, [1, 3, 4, 5])]
+    if opset == 12:
+        nodes = [helper.make_node("Resize", ["X", "roi", "scales", "sizes"], ["Y"])]
+        initializers = [
+            helper.make_tensor("roi", TensorProto.FLOAT, [0], []),
+            helper.make_tensor("scales", TensorProto.FLOAT, [0], []),
+            helper.make_tensor("sizes", TensorProto.INT64, [4], output_shape),
+        ]
+    else:
+        inputs.append(helper.make_tensor_value_info("S", TensorProto.FLOAT, output_shape))
+        nodes = [
+            helper.make_node("Shape", ["S"], ["sizes"]),
+            helper.make_node("Resize", ["X", "", "", "sizes"], ["Y"]),
+        ]
+        initializers = []
+    graph = helper.make_graph(
+        nodes,
+        "resize_non_spatial_sizes",
+        inputs=inputs,
+        initializer=initializers,
+        outputs=[helper.make_tensor_value_info("Y", TensorProto.FLOAT, output_shape)],
+    )
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", opset)])
+    with pytest.raises(ValueError, match="batch and channel"):
+        from_onnx(model)
+
+
 def test_einsum():
     eqn = "ij->i"
     einsum_node = helper.make_node("Einsum", ["x"], ["y"], equation=eqn)
