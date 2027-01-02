@@ -3918,6 +3918,79 @@ class Expand(OnnxOpConverter):
         return bb.normalize(relax.op.broadcast_to(padded_data, relax.ShapeExpr(shape_vars)))
 
 
+class RotaryEmbedding(OnnxOpConverter):
+    """Apply ONNX rotary embeddings, keeping any unrotated suffix intact."""
+
+    @classmethod
+    def _impl_v23(cls, bb, inputs, attr, params):
+        x = bb.normalize(inputs[0])
+        # The Microsoft variant places integer position IDs before the two
+        # floating-point caches. Standard ONNX has optional IDs at the end.
+        microsoft = bb.normalize(inputs[1]).ty.dtype == "int64"
+        if microsoft:
+            ids, cos, sin = inputs[1:4]
+            if attr.get("is_packed_batching", 0) or attr.get("scale", 1.0) != 1.0:
+                raise NotImplementedError("Packed or scaled RotaryEmbedding is not supported")
+        else:
+            cos, sin, ids = inputs[1:4]
+
+        shape = tuple(x.ty.shape.values)
+        if len(shape) not in (3, 4):
+            raise ValueError("RotaryEmbedding expects a rank-3 or rank-4 input")
+        if not isinstance(shape[-1], tvm_tirx.ir.IntImm):
+            raise NotImplementedError("RotaryEmbedding requires a static last dimension")
+        dim = attr.get("rotary_embedding_dim", 0)
+        if len(shape) == 3:
+            batch, seq, hidden = shape
+            heads = attr.get("num_heads", 0)
+            if not heads and microsoft and not dim:
+                half = bb.normalize(cos).ty.shape.values[-1]
+                if not isinstance(half, tvm_tirx.ir.IntImm) or int(half) <= 0:
+                    raise ValueError("Cannot infer RotaryEmbedding num_heads from cache width")
+                heads = int(hidden) // (2 * int(half))
+            if heads <= 0 or int(hidden) % heads:
+                raise ValueError("RotaryEmbedding requires num_heads dividing the hidden size")
+            width = int(hidden) // heads
+            x = relax.op.reshape(x, (batch, seq, heads, width))
+            head_axis = 2
+        else:
+            batch, heads, seq, width = shape
+            width = int(width)
+            head_axis = 1
+        dim = dim or width
+        if dim <= 0 or dim % 2 or dim > width:
+            raise ValueError("RotaryEmbedding requires an even rotation width within each head")
+
+        if ids is not None:
+            if microsoft and bb.normalize(ids).ty.ndim == 1:
+                # A single starting position is shared by the batch.
+                ids = relax.op.add(ids, relax.op.arange(0, seq, dtype="int64"))
+                ids = relax.op.expand_dims(ids, axis=0)
+            cos = relax.op.take(cos, ids, axis=0)
+            sin = relax.op.take(sin, ids, axis=0)
+        cos = relax.op.expand_dims(cos, axis=head_axis)
+        sin = relax.op.expand_dims(sin, axis=head_axis)
+
+        if dim < width:
+            parts = relax.op.split(x, [dim], axis=-1)
+            x, tail = parts[0], parts[1]
+        interleaved = attr.get("interleaved", 0)
+        if interleaved:
+            prefix = (batch, seq, heads) if head_axis == 2 else (batch, heads, seq)
+            x = relax.op.reshape(x, (*prefix, dim // 2, 2))
+            cos = relax.op.expand_dims(cos, axis=-1)
+            sin = relax.op.expand_dims(sin, axis=-1)
+        pair = relax.op.split(x, 2, axis=-1)
+        real = relax.op.subtract(relax.op.multiply(pair[0], cos), relax.op.multiply(pair[1], sin))
+        imag = relax.op.add(relax.op.multiply(pair[0], sin), relax.op.multiply(pair[1], cos))
+        out = relax.op.concat([real, imag], axis=-1)
+        if interleaved:
+            out = relax.op.reshape(out, (*prefix, dim))
+        if dim < width:
+            out = relax.op.concat([out, tail], axis=-1)
+        return relax.op.reshape(out, shape) if len(shape) == 3 else out
+
+
 class Attention(OnnxOpConverter):
     """Converts an onnx.microsoft Attention node into an equivalent Relax expression."""
 
@@ -7013,6 +7086,7 @@ def _get_convert_map():
         "ConstantOfShape": ConstantOfShape,
         "Slice": Slice,
         "Attention": Attention,
+        "RotaryEmbedding": RotaryEmbedding,
         "Pad": Pad,
         "Split": Split,
         "Tile": Tile,
