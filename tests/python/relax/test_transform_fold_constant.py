@@ -527,6 +527,51 @@ def test_skip_folding_large_creation_op():
     tvm_tirx.ir.assert_structural_equal(after, before)
 
 
+def test_preserve_call_tir_inplace_target():
+    @I.ir_module
+    class Module:
+        @R.function
+        def main(x: R.Tensor((4,), "float32")):
+            with R.dataflow():
+                z = R.broadcast_to(R.const(0.0, "float32"), R.shape([4]))
+                y = R.add(x, z)
+                R.output(y)
+            return y
+
+    mod = relax.transform.DataflowUseInplaceCalls()(Module)
+    before = relax.transform.LegalizeOps()(mod)
+    call = before["main"].body.blocks[0].bindings[-1].value
+    assert call.op.name == "relax.call_tir_inplace"
+    assert list(call.attrs.inplace_indices) == [1]
+
+    # Folding the broadcast would make the in-place add modify the constant pool.
+    after = relax.transform.FoldConstant()(before)
+    tvm_tirx.ir.assert_structural_equal(after, before)
+
+
+def test_fold_read_only_call_tir_inplace_input():
+    @I.ir_module
+    class Module:
+        @R.function
+        def main():
+            with R.dataflow():
+                a = R.broadcast_to(R.const(1.0, "float32"), R.shape([4]))
+                b = R.broadcast_to(R.const(2.0, "float32"), R.shape([4]))
+                y = R.add(a, b)
+                R.output(y)
+            return y
+
+    mod = relax.transform.DataflowUseInplaceCalls()(Module)
+    mod = relax.transform.LegalizeOps()(mod)
+    after = relax.transform.FoldConstant()(mod)
+    call = after["main"].body.blocks[0].bindings[-1].value
+    assert call.op.name == "relax.call_tir_inplace"
+    writable = call.attrs.inplace_indices[0]
+    args = call.args[1].fields
+    assert isinstance(args[writable], relax.Var)
+    assert isinstance(args[1 - writable], tvm_tirx.ir.GenericConst)
+
+
 def test_fold_small_creation_op():
     @tvm_tirx.script.ir_module
     class Module:
