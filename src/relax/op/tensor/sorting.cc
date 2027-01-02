@@ -196,9 +196,14 @@ Type InferTypeTopK(const CallObj* call_node) {
     output_tys.push_back(TensorType(indices_type, data_ty->ndim, data_ty->vdevice));
   } else {
     ffi::Array<PrimExpr> out_shape = data_shape->values;
-    const auto* int_dim = out_shape[axis].as<IntImmObj>();
-    if (k > 0 && (int_dim == nullptr || k < int_dim->value)) {
-      out_shape.Set(axis, k);
+    // A 0-D input has a known shape with no values: there is no axis to
+    // normalise and no extent to rewrite, and both outputs keep that empty
+    // shape. Indexing out_shape[axis] here is what raised IndexError.
+    if (ndim > 0) {
+      const auto* int_dim = out_shape[axis].as<IntImmObj>();
+      if (k > 0 && (int_dim == nullptr || k < int_dim->value)) {
+        out_shape.Set(axis, k);
+      }
     }
     output_tys.push_back(TensorType(ShapeExpr(out_shape), data_ty->dtype, data_ty->vdevice));
     output_tys.push_back(TensorType(ShapeExpr(out_shape), indices_type, data_ty->vdevice));

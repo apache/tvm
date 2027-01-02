@@ -251,6 +251,34 @@ def test_topk_infer_ty():
     )
 
 
+def test_topk_infer_ty_rank_zero():
+    """A 0-D input infers 0-D outputs instead of indexing an empty shape.
+
+    ``topk`` on a scalar has no axis to normalise and no extent to rewrite, but
+    the input's shape is a ShapeExpr with no values rather than nullptr, so the
+    rank-dependent branch used to index ``out_shape[axis]`` on an empty array.
+    """
+    bb = relax.BlockBuilder()
+    x = relax.Var("x", R.Tensor((), "float32"))
+    expected = relax.TupleType(
+        [
+            relax.TensorType((), "float32"),
+            relax.TensorType((), "int64"),
+        ]
+    )
+
+    # The reported case (axis=0) and the default axis (-1), which reaches the
+    # same code path because ndim == 0 skips the axis += ndim normalisation.
+    for kwargs in ({"k": 1, "axis": 0, "largest": True}, {"k": 1}):
+        ret = bb.normalize(relax.op.topk(x, ret_type="both", dtype="int64", **kwargs))
+        try:
+            tvm_tirx.ir.assert_structural_equal(ret.ty, expected)
+        except Exception as err:  # noqa: BLE001 - surface the inferred type
+            raise AssertionError(
+                f"topk with {kwargs} inferred {ret.ty}, expected {expected}"
+            ) from err
+
+
 def test_topk_infer_ty_shape_symbolic():
     bb = relax.BlockBuilder()
     a = tirx.Var("a", "int64")
