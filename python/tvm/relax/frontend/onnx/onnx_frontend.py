@@ -3795,7 +3795,6 @@ class Expand(OnnxOpConverter):
         shape = inputs[1]
         if isinstance(shape, relax.ShapeExpr):
             data_shape = list(data.ty.shape)
-            data_ndim = len(data_shape)
             target_shape = list(shape.values)
             original_data_shape = [
                 dim.value if hasattr(dim, "value") else str(dim) for dim in data_shape
@@ -3805,6 +3804,7 @@ class Expand(OnnxOpConverter):
             ]
             data_shape = [1] * (len(target_shape) - len(data_shape)) + data_shape
             assert len(data_shape) == len(target_shape)
+            needs_dynamic_tile = False
             # Apply ONNX v13 Expand broadcasting rules
             for i, s in enumerate(target_shape):
                 if isinstance(s, tvm_tirx.ir.IntImm):
@@ -3838,10 +3838,26 @@ class Expand(OnnxOpConverter):
                                 f"ONNX broadcasting requires corresponding dimensions to have "
                                 f"the same value or one of them to be 1."
                             )
-                        # For dynamic shapes, let broadcast_to handle it
-            if target_shape == data_shape and len(target_shape) == data_ndim:
+                        # A symbolic input may be one even when the target is fixed.
+                        if isinstance(data_shape[i], TvmExpr):
+                            needs_dynamic_tile = True
+                else:
+                    dim = _normalize_shape_dim(data_shape[i])
+                    if isinstance(dim, int):
+                        # A non-unit input extent is preserved for any compatible target.
+                        if dim != 1:
+                            target_shape[i] = data_shape[i]
+                    elif not tvm_ffi.structural_equal(dim, s):
+                        target_shape[i] = tirx.Select(dim == 1, s, dim)
+                        needs_dynamic_tile = True
+            if needs_dynamic_tile:
+                # Tile reads index zero on singleton input axes, which
+                # broadcast_to only detects statically.
+                return bb.emit_te(topi.dyn_tile, data, target_shape, len(target_shape))
+            output_shape = relax.ShapeExpr(target_shape)
+            if tvm_ffi.structural_equal(output_shape, data.ty.shape):
                 return data
-            return relax.op.broadcast_to(data, relax.ShapeExpr(target_shape))
+            return relax.op.broadcast_to(data, output_shape)
 
         # If possible, directly expand to constant shape.
         if isinstance(shape, tvm_tirx.ir.GenericConst):
