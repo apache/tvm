@@ -365,8 +365,25 @@ class BaseFXGraphImporter(metaclass=abc.ABCMeta):
     def _clamp(self, node: fx.Node) -> relax.Expr:
         args = self.retrieve_args(node)
         x = args[0]
-        a_min = args[1] if len(args) > 1 else node.kwargs.get("min", -math.inf)
-        a_max = args[2] if len(args) > 2 else node.kwargs.get("max", math.inf)
+        a_min = args[1] if len(args) > 1 else self._retrieve_args(node.kwargs.get("min"))
+        a_max = args[2] if len(args) > 2 else self._retrieve_args(node.kwargs.get("max"))
+
+        if any(isinstance(getattr(bound, "ty", None), PrimType) for bound in (a_min, a_max)):
+            # Apply the upper bound last, as PyTorch does when the bounds cross.
+            output_dtype = getattr(node.meta.get("val"), "dtype", None)
+            dtype = str(x.ty.dtype)
+            if output_dtype is not None:
+                dtype = self._convert_data_type(output_dtype)
+                if dtype != str(x.ty.dtype):
+                    x = self.block_builder.emit(relax.op.astype(x, dtype))
+
+            if a_min is not None:
+                a_min = self._convert_scalar_fill_value(a_min, dtype)
+                x = self.block_builder.emit(relax.op.maximum(x, a_min))
+            if a_max is not None:
+                a_max = self._convert_scalar_fill_value(a_max, dtype)
+                x = self.block_builder.emit(relax.op.minimum(x, a_max))
+            return x
 
         a_min = -math.inf if a_min is None else a_min
         a_max = math.inf if a_max is None else a_max

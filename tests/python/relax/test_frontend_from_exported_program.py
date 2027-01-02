@@ -782,6 +782,34 @@ def test_extended_unary_ops():
     verify_model(ReLU_(), example_args, {}, expected_relu_)
 
 
+@pytest.mark.skipif(not env.has_llvm(), reason="need llvm")
+@pytest.mark.parametrize("bounds", ["upper", "lower", "crossed", "promoted"])
+def test_clamp_symbolic_bounds(bounds):
+    class Clamp(Module):
+        def forward(self, x):
+            n = x.size(0)
+            if bounds == "upper":
+                return torch.clamp(x, min=0, max=n - 1)
+            if bounds == "lower":
+                return torch.clamp(x, min=1 - n, max=0)
+            if bounds == "crossed":
+                return torch.clamp(x, min=n, max=n - 1)
+            return torch.clamp(x, min=0.5, max=n - 1)
+
+    model = Clamp()
+    dtype = torch.int32 if bounds == "promoted" else torch.float32
+    example_args = (torch.linspace(-32, 32, 20, dtype=dtype),)
+    exported = export(model, args=example_args, dynamic_shapes=({0: torch.export.Dim.AUTO},))
+    mod = from_exported_program(exported)
+    ex = relax.build(mod, tvm_tirx.target.Target("llvm"))
+    vm = relax.VirtualMachine(ex, tvm_tirx.cpu())
+
+    for n in (5, 20, 29):
+        x = torch.linspace(-32, 32, n, dtype=dtype)
+        actual = vm["main"](tvm_tirx.runtime.tensor(x.numpy()))[0].numpy()
+        np.testing.assert_array_equal(actual, model(x).numpy(), strict=True)
+
+
 def test_hardtanh():
     class Hardtanh(torch.nn.Module):
         def forward(self, input):
