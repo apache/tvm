@@ -21,6 +21,7 @@ import operator
 from collections.abc import Callable
 
 import tvm
+from tvm_tirx.ir import IntImm
 from tvm_tirx.script.ir_builder import IRBuilder
 from tvm_tirx.tirx import TensorType, Var
 from tvm_tirx.tirx.script import ir_builder as T
@@ -117,42 +118,53 @@ def scanop(
 
     def gen_ir(data_buf, out_buf):
         with IRBuilder() as ib:
-            with T.parallel(0, axis_mul_before * axis_mul_after) as fused:
-                i = fused // axis_mul_after
-                j = fused % axis_mul_after
-                base_idx = i * cumsum_axis_len * axis_mul_after + j
-                if exclusive:
-                    T.tensor_store(
-                        out_buf, T.tensor_indices(out_buf, base_idx), cast(identity_value, dtype)
-                    )
-                else:
-                    T.tensor_store(
-                        out_buf,
-                        T.tensor_indices(out_buf, base_idx),
-                        maybe_cast(data_buf[T.tensor_indices(data_buf, base_idx)]),
-                    )
-                with T.serial(0, cumsum_axis_len - 1) as _k:
-                    k = _k + 1
-                    cur_idx = base_idx + k * axis_mul_after
-                    prev_idx = base_idx + (k - 1) * axis_mul_after
-                    if exclusive:
-                        T.tensor_store(
-                            out_buf,
-                            T.tensor_indices(out_buf, cur_idx),
-                            binop(
-                                out_buf[T.tensor_indices(out_buf, prev_idx)],
-                                maybe_cast(data_buf[T.tensor_indices(data_buf, prev_idx)]),
-                            ),
-                        )
-                    else:
-                        T.tensor_store(
-                            out_buf,
-                            T.tensor_indices(out_buf, cur_idx),
-                            binop(
-                                out_buf[T.tensor_indices(out_buf, prev_idx)],
-                                maybe_cast(data_buf[T.tensor_indices(data_buf, cur_idx)]),
-                            ),
-                        )
+            if isinstance(cumsum_axis_len, int | IntImm) and int(cumsum_axis_len) == 0:
+                T.evaluate(0)
+            else:
+                with T.if_(cumsum_axis_len > 0):
+                    with T.then_():
+                        with T.parallel(0, axis_mul_before * axis_mul_after) as fused:
+                            i = fused // axis_mul_after
+                            j = fused % axis_mul_after
+                            base_idx = i * cumsum_axis_len * axis_mul_after + j
+                            if exclusive:
+                                T.tensor_store(
+                                    out_buf,
+                                    T.tensor_indices(out_buf, base_idx),
+                                    cast(identity_value, dtype),
+                                )
+                            else:
+                                T.tensor_store(
+                                    out_buf,
+                                    T.tensor_indices(out_buf, base_idx),
+                                    maybe_cast(data_buf[T.tensor_indices(data_buf, base_idx)]),
+                                )
+                            with T.serial(0, cumsum_axis_len - 1) as _k:
+                                k = _k + 1
+                                cur_idx = base_idx + k * axis_mul_after
+                                prev_idx = base_idx + (k - 1) * axis_mul_after
+                                if exclusive:
+                                    T.tensor_store(
+                                        out_buf,
+                                        T.tensor_indices(out_buf, cur_idx),
+                                        binop(
+                                            out_buf[T.tensor_indices(out_buf, prev_idx)],
+                                            maybe_cast(
+                                                data_buf[T.tensor_indices(data_buf, prev_idx)]
+                                            ),
+                                        ),
+                                    )
+                                else:
+                                    T.tensor_store(
+                                        out_buf,
+                                        T.tensor_indices(out_buf, cur_idx),
+                                        binop(
+                                            out_buf[T.tensor_indices(out_buf, prev_idx)],
+                                            maybe_cast(
+                                                data_buf[T.tensor_indices(data_buf, cur_idx)]
+                                            ),
+                                        ),
+                                    )
 
             return ib.get()
 
