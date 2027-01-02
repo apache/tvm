@@ -10350,6 +10350,78 @@ def test_resize_5d_emits_relax_resize3d():
     assert seen_resize3d
 
 
+@pytest.mark.parametrize("scales", [[], [1.0, 1.0, 2.0, 2.0]])
+def test_resize_sizes_with_scales(scales):
+    # At opset 12, PyTorch exports empty roi and scales tensors for size-based Resize.
+    nodes = [
+        helper.make_node(
+            "Constant",
+            [],
+            ["scales"],
+            value=helper.make_tensor("", TensorProto.FLOAT, [len(scales)], scales),
+        ),
+        helper.make_node("Resize", ["X", "roi", "scales", "sizes"], ["Y"]),
+    ]
+    graph = helper.make_graph(
+        nodes,
+        "resize_sizes_with_scales",
+        inputs=[helper.make_tensor_value_info("X", TensorProto.FLOAT, [1, 3, 4, 5])],
+        initializer=[
+            helper.make_tensor("roi", TensorProto.FLOAT, [0], []),
+            helper.make_tensor("sizes", TensorProto.INT64, [4], [1, 3, 8, 10]),
+        ],
+        outputs=[helper.make_tensor_value_info("Y", TensorProto.FLOAT, [1, 3, 8, 10])],
+    )
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 12)])
+    if scales:
+        with pytest.raises(AssertionError, match="Only one of scales and sizes"):
+            from_onnx(model)
+    else:
+        check_correctness(model, opset=12)
+
+
+@pytest.mark.parametrize("symbolic_spatial", [False, True])
+def test_resize_sizes_from_shape(symbolic_spatial):
+    inputs = [helper.make_tensor_value_info("X", TensorProto.FLOAT, ["N", 3, 4, 5])]
+    data = {"X": generate_random_value([2, 3, 4, 5], TensorProto.FLOAT)}
+    if symbolic_spatial:
+        output_shape = ["N", 3, "H", "W"]
+        inputs.append(helper.make_tensor_value_info("S", TensorProto.FLOAT, output_shape))
+        data["S"] = generate_random_value([2, 3, 8, 10], TensorProto.FLOAT)
+        nodes = [helper.make_node("Shape", ["S"], ["sizes"])]
+        initializers = []
+    else:
+        # Preserve the symbolic batch dimension in Concat(Shape(X)[:2], spatial).
+        output_shape = ["N", 3, 8, 10]
+        nodes = [
+            helper.make_node("Shape", ["X"], ["x_shape"]),
+            helper.make_node("Slice", ["x_shape", "zero", "two"], ["nc"]),
+            helper.make_node("Concat", ["nc", "hw"], ["sizes"], axis=0),
+        ]
+        initializers = [
+            helper.make_tensor("zero", TensorProto.INT64, [1], [0]),
+            helper.make_tensor("two", TensorProto.INT64, [1], [2]),
+            helper.make_tensor("hw", TensorProto.INT64, [2], [8, 10]),
+        ]
+    nodes.append(helper.make_node("Resize", ["X", "", "", "sizes"], ["Y"]))
+    graph = helper.make_graph(
+        nodes,
+        "resize_sizes_from_shape",
+        inputs=inputs,
+        initializer=initializers,
+        outputs=[helper.make_tensor_value_info("Y", TensorProto.FLOAT, output_shape)],
+    )
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 18)])
+    func = from_onnx(model, keep_params_in_input=True)["main"]
+    out_shape = func.ret_ty.shape.values
+    tvm_tirx.ir.assert_structural_equal(out_shape[0], func.params[0].ty.shape.values[0])
+    if symbolic_spatial:
+        tvm_tirx.ir.assert_structural_equal(out_shape[2:], func.params[1].ty.shape.values[2:])
+    else:
+        assert [int(v) for v in out_shape[1:]] == [3, 8, 10]
+    check_correctness(model, inputs=data, opset=18)
+
+
 def test_einsum():
     eqn = "ij->i"
     einsum_node = helper.make_node("Einsum", ["x"], ["y"], equation=eqn)

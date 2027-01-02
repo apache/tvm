@@ -4199,6 +4199,9 @@ class Resize(OnnxOpConverter):
         ndims = len(x.ty.shape)
         assert ndims in (3, 4, 5), "Only resize1d/resize2d/resize3d are supported."
 
+        # Resize-11 uses an empty scales tensor when sizes is provided.
+        if isinstance(scales, tvm_tirx.ir.GenericConst) and scales.value.shape == (0,):
+            scales = None
         assert scales is None or sizes is None, (
             "Only one of scales and sizes can be provided in Resize."
         )
@@ -4242,7 +4245,8 @@ class Resize(OnnxOpConverter):
             if isinstance(sizes, tvm_tirx.ir.GenericConst):
                 sizes = sizes.value.numpy().astype("int64").tolist()[2:]
             elif isinstance(sizes, relax.expr.ShapeExpr):
-                sizes = [int(val.value) for val in sizes.values][2:]
+                # Keep symbolic spatial extents from shape computations.
+                sizes = sizes.values[2:]
             else:
                 raise ValueError(f"Type {type(sizes)} for size is currently unsupported.")
 
