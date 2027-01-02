@@ -76,7 +76,9 @@ class GEMV(GPUScheduleRule):
         is_inner_reduction = normalize(sch, block_info)
 
         # Step 2. Do the scheduling
-        if is_inner_reduction is None:
+        # Both schedules expect batch, spatial, reduction and grouping loops.
+        # A broadcast axis absent from the dominant read can leave an extra loop.
+        if is_inner_reduction is None or len(sch.get_loops(block)) != 4:
             return None
         elif is_inner_reduction:
             return self.sch_inner_reduction(sch, target, block, vector_input_tensors, epilogue)
