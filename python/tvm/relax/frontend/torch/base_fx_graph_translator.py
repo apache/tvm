@@ -1690,7 +1690,7 @@ class BaseFXGraphImporter(metaclass=abc.ABCMeta):
         if x_ndim == 4:
             x = relax.op.expand_dims(x, axis=0)
 
-        stride = kernel_size if stride is None else stride
+        stride = kernel_size if stride is None or stride == [] else stride
 
         result = self.block_builder.emit(
             relax.op.nn.max_pool3d(
