@@ -5242,6 +5242,78 @@ CONV_IMPORT_CONFIGS = [
 ]
 
 
+@pytest.mark.parametrize(
+    "group, offset_group, bias, mask",
+    [(1, 1, False, False), (2, 1, True, False), (1, 2, False, True), (2, 2, True, True)],
+)
+def test_deform_conv(group, offset_group, bias, mask):
+    from onnx.reference import ReferenceEvaluator
+
+    rng = np.random.default_rng(42)
+    # A 2x3 kernel with dilation (2, 1), asymmetric pads and stride (1, 2).
+    inputs = {
+        "x": rng.standard_normal((2, 4, 5, 6)).astype("float32"),
+        "w": rng.standard_normal((4, 4 // group, 2, 3)).astype("float32"),
+        "offset": rng.uniform(-1, 1, (2, 12 * offset_group, 4, 3)).astype("float32"),
+    }
+    # Sample halfway across the upper border, where only two neighbors are valid.
+    inputs["offset"][0, :2, 0, 0] = [0.5, 0.25]
+    names = list(inputs)
+    if bias:
+        inputs["bias"] = rng.standard_normal(4).astype("float32")
+        names.append("bias")
+    if mask:
+        inputs["mask"] = rng.random((2, 6 * offset_group, 4, 3)).astype("float32")
+        if not bias:
+            names.append("")
+        names.append("mask")
+    node = helper.make_node(
+        "DeformConv",
+        names,
+        ["y"],
+        group=group,
+        offset_group=offset_group,
+        dilations=[2, 1],
+        pads=[1, 0, 0, 1],
+        strides=[1, 2],
+    )
+    graph = helper.make_graph(
+        [node],
+        "deform_conv",
+        [helper.make_tensor_value_info(k, TensorProto.FLOAT, v.shape) for k, v in inputs.items()],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT, [2, 4, 4, 3])],
+    )
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 19)])
+    expected = ReferenceEvaluator(model).run(None, inputs)[0]
+    actual = run_in_tvm(model, inputs, opset=19).numpy()
+    np.testing.assert_allclose(actual, expected, rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.parametrize("offset_channels", [2, 3])
+def test_deform_conv_border(offset_channels):
+    inputs = {
+        "x": np.array([[[[4, 8], [12, 16]]]], dtype="float32"),
+        "w": np.ones((1, 1, 1, 1), dtype="float32"),
+        "offset": np.zeros((1, offset_channels, 2, 2), dtype="float32"),
+    }
+    inputs["offset"][0, 0, 0, 0] = -0.5
+    inputs["offset"][0, 1, 1, 1] = 0.5
+    node = helper.make_node("DeformConv", list(inputs), ["y"], kernel_shape=[1, 1])
+    graph = helper.make_graph(
+        [node],
+        "deform_conv_border",
+        [helper.make_tensor_value_info(k, TensorProto.FLOAT, v.shape) for k, v in inputs.items()],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 1, 2, 2])],
+    )
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 19)])
+    if offset_channels != 2:
+        with pytest.raises(ValueError, match="offset shape"):
+            from_onnx(model)
+        return
+    actual = run_in_tvm(model, inputs, opset=19).numpy()
+    np.testing.assert_array_equal(actual, [[[[2, 8], [12, 8]]]])
+
+
 def _verify_conv_import(auto_pad, stride, dilation, pad, bias, nd, groups):
     input_shape = [1, 4] + [8] * nd
     weight_shape = [4, 4 // groups] + [3] * nd
