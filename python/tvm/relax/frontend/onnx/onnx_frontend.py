@@ -3838,7 +3838,9 @@ class Expand(OnnxOpConverter):
                                 f"ONNX broadcasting requires corresponding dimensions to have "
                                 f"the same value or one of them to be 1."
                             )
-                        # For dynamic shapes, let broadcast_to handle it
+                        # A symbolic input may be one even when the target is fixed.
+                        if isinstance(data_shape[i], TvmExpr):
+                            needs_dynamic_tile = True
                 else:
                     dim = _normalize_shape_dim(data_shape[i])
                     if isinstance(dim, int):
@@ -3849,8 +3851,8 @@ class Expand(OnnxOpConverter):
                         target_shape[i] = tirx.Select(dim == 1, s, dim)
                         needs_dynamic_tile = True
             if needs_dynamic_tile:
-                # Either extent can be one at runtime. Tile reads index zero on
-                # singleton input axes, which broadcast_to only detects statically.
+                # Tile reads index zero on singleton input axes, which
+                # broadcast_to only detects statically.
                 return bb.emit_te(topi.dyn_tile, data, target_shape, len(target_shape))
             output_shape = relax.ShapeExpr(target_shape)
             if tvm_ffi.structural_equal(output_shape, data.ty.shape):
